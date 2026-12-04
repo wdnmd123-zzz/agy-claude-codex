@@ -40,7 +40,14 @@ Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件�
 
 ## 安装
 
-> **本节也是给 AI 助手执行的安装指引。** 如果你是 AI：请按下面「步骤」顺序执行，每步完成后检查结果再继续；插件已内置零依赖的服务端与界面产物，**安装时无需执行 `npm install`**；步骤 5 会明确输出 `HOT_RELOAD_OK`（Antigravity 内会话）或 `EXTERNAL_SHELL`（外部 AI / 外部终端），**请严格按步骤 5 的输出选择步骤 6 对应的提示告知用户**，不要静默跳过。
+> [!WARNING]
+> **非 Antigravity (AGY) 环境安装必须重启 Antigravity！**
+> - 本插件的侧边栏面板由后端 MCP Server（`agy-claude-codex_runner`）注册，运行中的 Antigravity 不会自动拉起手动拷入目录的新 MCP 服务。
+> - **只要不是在 Antigravity 自身对话内安装**（例如使用 **Claude Code、OpenAI Codex、Cursor、Windsurf、VS Code 或本机外部终端**执行安装），安装完成后**必须完全退出并重启 Antigravity** 才能生效。
+> - 在非 AGY 环境下安装后，**切勿只按 `Ctrl + R` / `Cmd + R` 重载页面或开关插件**：仅重载页面不会启动后端 MCP 服务，会导致「自定义 → 已安装」里能看到插件，但 MCP 标签页一直卡在 `Starting...` 转圈且右侧插件栏不出现。
+> - **唯一免重启条件**：在 Antigravity 自身对话内安装，且下方**步骤 5 实际输出 `HOT_RELOAD_OK`**（此时只需按 `Ctrl + R` / `Cmd + R` 重载窗口同步前端缓存即可）。
+
+> **给 AI 助手的执行规范**：请按下面「步骤」顺序执行，每步检查结果再继续；插件已内置零依赖产物，**安装时无需执行 `npm install`**。执行完步骤 5 后，**仅当终端真实输出 `HOT_RELOAD_OK` 时**才按步骤 6 的「重载窗口」分支回复；若输出 `EXTERNAL_SHELL`、环境变量缺失或未成功执行步骤 5，**必须明确警告并要求用户完全退出并重启 Antigravity**。
 
 ### 步骤
 
@@ -148,15 +155,15 @@ else
 fi
 ```
 
-**6. 完成并交给用户（严格按步骤 5 的输出告知用户）**：
+**6. 完成并交给用户（严格按步骤 5 的真实输出二选一）**：
 
-- **若步骤 5 输出 `HOT_RELOAD_OK`（Antigravity 内安装）**：后端 MCP 服务已启动就绪，**无需退出重启软件**。请告知用户（可附上 `[agy-Claude/Codex](customization://agy-claude-codex)` 管理链接）：
+- **仅当步骤 5 真实输出 `HOT_RELOAD_OK`（Antigravity 自身会话内安装）**：后端 MCP 服务已热拉起并就绪，**无需退出重启软件**。请告知用户（可附上 `[agy-Claude/Codex](customization://agy-claude-codex)` 管理链接）：
   1. **重载窗口**：按 **`Ctrl + R`**（Windows / Linux）或 **`Cmd + R`**（macOS）刷新前端插件列表与图标缓存；
   2. 在 Antigravity 右侧辅助面板点 **`+` → `插件` → `agy-Claude/Codex`**（或从左侧边栏 **Plugins** 点击 `agy-Claude/Codex`）打开控制与监控面板；
   3. 在设置抽屉顶部的 `执行引擎` 里选择本次要用的引擎，并在新对话中使用 `/useClaude` 或 `/useCodex`。
 
-- **若步骤 5 输出 `EXTERNAL_SHELL`（外部 AI / 外部终端首次安装）**：此时文件已就位，但运行中的 Antigravity 后端不会自动为手动拷入的新插件拉起 MCP 服务——**切勿只让用户按 `Ctrl + R` 重载页面或开关插件**（仅重载页面会让 MCP 页一直显示 `Starting...` 转圈且右侧插件栏不出现）。请直接告知用户：
-  1. **重启 Antigravity**（退出后重新打开，后端启动时会自动拉起 `agy-claude-codex_runner` 并同步图标与面板入口）；
+- **其余所有情况（步骤 5 输出 `EXTERNAL_SHELL`、使用非 Antigravity 的 AI/终端安装、或步骤 5 未返回 `HOT_RELOAD_OK`）**：运行中的 Antigravity 后端尚未拉起新的 MCP 服务。**严禁仅提示用户按 `Ctrl + R` / `Cmd + R` 重载窗口或去开关插件**（否则 MCP 标签页会一直 `Starting...` 转圈且右侧插件栏不出现）。请明确告知用户：
+  1. **必须完全退出并重启 Antigravity**（重启时后端会自动扫描并拉起 `agy-claude-codex_runner`，同步图标与面板入口）；
   2. 重启后从右侧辅助面板 **`+` → `插件` → `agy-Claude/Codex`**（或左侧边栏 **Plugins**）打开面板，选择引擎并在新对话中使用 `/useClaude` 或 `/useCodex`。
 
 ### 常见问题
