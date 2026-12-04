@@ -117,7 +117,7 @@ if ($env:ANTIGRAVITY_LS_ADDRESS -and $env:ANTIGRAVITY_CSRF_TOKEN) {
     exit 1
   }
 } else {
-  Write-Host "EXTERNAL_SHELL: 未检测到 Antigravity 会话环境变量，无法自动拉起 MCP 服务；请按步骤 6 的外部安装指引操作。"
+  Write-Host "EXTERNAL_SHELL: 未检测到 Antigravity 会话环境变量，无法自动拉起 MCP 服务；请告知用户直接重启 Antigravity 生效。"
 }
 ```
 
@@ -144,7 +144,7 @@ if [ -n "$ANTIGRAVITY_LS_ADDRESS" ] && [ -n "$ANTIGRAVITY_CSRF_TOKEN" ]; then
       }
     '
 else
-  echo "EXTERNAL_SHELL: 未检测到 Antigravity 会话环境变量，无法自动拉起 MCP 服务；请按步骤 6 的外部安装指引操作。"
+  echo "EXTERNAL_SHELL: 未检测到 Antigravity 会话环境变量，无法自动拉起 MCP 服务；请告知用户直接重启 Antigravity 生效。"
 fi
 ```
 
@@ -155,17 +155,15 @@ fi
   2. 在 Antigravity 右侧辅助面板点 **`+` → `插件` → `agy-Claude/Codex`**（或从左侧边栏 **Plugins** 点击 `agy-Claude/Codex`）打开控制与监控面板；
   3. 在设置抽屉顶部的 `执行引擎` 里选择本次要用的引擎，并在新对话中使用 `/useClaude` 或 `/useCodex`。
 
-- **若步骤 5 输出 `EXTERNAL_SHELL`（外部 AI / 外部终端安装）**：此时文件已就位，但 Antigravity 后端尚未拉起新的 MCP 服务——**切勿只让用户按 `Ctrl + R`**（仅重载页面只会刷新「自定义 → 已安装」，不会启动后端 MCP 服务，右侧插件栏不会出现）。请明确告知用户任选其一即可生效：
-  1. **不退出软件**：按 **`Ctrl + R`**（macOS **`Cmd + R`**）重载窗口后，进入 **自定义 → 已安装 → `agy-Claude/Codex`**，把插件开关**关闭再重新开启一次**（或在插件的 **MCP** 标签页点刷新/重启）；
-  2. **或直接重启 Antigravity**（重启时会自动全量扫描并拉起 MCP 服务）。
-
-  生效后再从右侧 **`+` → `插件` → `agy-Claude/Codex`** 打开面板，选择引擎并在新对话中使用 `/useClaude` 或 `/useCodex`。
+- **若步骤 5 输出 `EXTERNAL_SHELL`（外部 AI / 外部终端首次安装）**：此时文件已就位，但运行中的 Antigravity 后端不会自动为手动拷入的新插件拉起 MCP 服务——**切勿只让用户按 `Ctrl + R` 重载页面或开关插件**（仅重载页面会让 MCP 页一直显示 `Starting...` 转圈且右侧插件栏不出现）。请直接告知用户：
+  1. **重启 Antigravity**（退出后重新打开，后端启动时会自动拉起 `agy-claude-codex_runner` 并同步图标与面板入口）；
+  2. 重启后从右侧辅助面板 **`+` → `插件` → `agy-Claude/Codex`**（或左侧边栏 **Plugins**）打开面板，选择引擎并在新对话中使用 `/useClaude` 或 `/useCodex`。
 
 ### 常见问题
 
 | 现象 | 处理 |
 | :--- | :--- |
-| 「自定义 → 已安装」里有，但右侧插件栏没有 | 属于“只重载了页面，但 MCP Server 尚未拉起”（常见于通过外部 AI 或外部终端安装）。在 **自定义 → 已安装 → `agy-Claude/Codex`** 里把插件开关**关闭再重新开启**（或在 **MCP** 标签页点刷新），或者直接重启 Antigravity 即可 |
+| MCP 标签页一直显示 `Starting...` 转圈，或「已安装」里有但右侧插件栏没有 | 属于首次手动复制进插件目录后，后端 MCP 管理器尚未拉起该服务（并非插件卡死，常见于外部 AI / 外部终端安装或未跑步骤 5）。**直接重启 Antigravity** 即可恢复正常 |
 | 右侧菜单无图标，或「自定义 → 已安装」里没有 | 后端已加载但前端插件列表仍为旧缓存；按 **`Ctrl + R`**（macOS 为 **`Cmd + R`**）重载窗口即可同步显示，无需重启整个软件 |
 | 两边都找不到插件 | 确认目录名是 `agy-claude-codex` 且 `plugin.json` 直接位于其下（不是 `agy-claude-codex\agy-claude-codex\`），且 `server/dist/index.mjs` 存在 |
 | 缺少 `server/dist/index.mjs` | 说明使用了未构建的源码目录；在插件目录执行 `npm install && npm run build` 即可生成 |
