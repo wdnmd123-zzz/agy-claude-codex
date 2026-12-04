@@ -511,8 +511,12 @@ function renderEngineChrome() {
   const def = providerDef();
   document.body.dataset.provider = def.id;
   if (els.engineBadge) {
+    const nextDef = def.id === 'claude' ? PROVIDERS.codex : PROVIDERS.claude;
     els.engineBadge.dataset.provider = def.id;
     els.engineBadgeText.textContent = def.shortLabel;
+    els.engineBadge.disabled = state.switchingProvider;
+    els.engineBadge.title = `点击切换至 ${nextDef.label}`;
+    els.engineBadge.setAttribute('aria-label', `当前引擎 ${def.label}，点击切换至 ${nextDef.label}`);
   }
   if (els.btnEngineClaude) els.btnEngineClaude.classList.toggle('active', def.id === 'claude');
   if (els.btnEngineCodex) els.btnEngineCodex.classList.toggle('active', def.id === 'codex');
@@ -1918,6 +1922,11 @@ function schedulePoll(ms) {
 }
 
 // UI event bindings
+els.engineBadge?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  switchProvider(state.activeProvider === 'claude' ? 'codex' : 'claude');
+});
+
 els.btnEngineClaude.addEventListener('click', (e) => {
   e.stopPropagation();
   switchProvider('claude');
