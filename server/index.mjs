@@ -54,6 +54,18 @@ const UI_HTML_PATH =
 fs.mkdirSync(RUNS_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
+// Release the Windows directory handle on PLUGIN_ROOT (which Antigravity sets as the MCP server's
+// initial cwd) so uninstalling or upgrading the plugin never fails with EBUSY/unlinkat errors.
+try {
+  const curCwd = path.resolve(process.cwd()).toLowerCase();
+  const rootAbs = path.resolve(PLUGIN_ROOT).toLowerCase();
+  if (curCwd === rootAbs || curCwd.startsWith(rootAbs + path.sep)) {
+    process.chdir(os.homedir());
+  }
+} catch {
+  // ignore
+}
+
 const PROVIDER_IDS = ['claude', 'codex'];
 const PROVIDER_META = {
   claude: {
