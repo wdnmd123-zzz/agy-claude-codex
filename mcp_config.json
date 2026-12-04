@@ -3,7 +3,7 @@
     "runner": {
       "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/server/index.mjs",
+        "${PLUGIN_ROOT}/server/dist/index.mjs",
         "--data-dir=${PLUGIN_DATA}"
       ]
     }

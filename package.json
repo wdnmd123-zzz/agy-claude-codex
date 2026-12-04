@@ -4,8 +4,11 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "build": "node scripts/build-ui.mjs && node scripts/build-server.mjs",
     "build:ui": "node scripts/build-ui.mjs",
-    "start": "node server/index.mjs"
+    "build:server": "node scripts/build-server.mjs",
+    "start": "node server/dist/index.mjs",
+    "start:dev": "node server/index.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

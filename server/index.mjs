@@ -31,7 +31,9 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PLUGIN_ROOT = path.resolve(__dirname, '..');
+const PLUGIN_ROOT = fs.existsSync(path.join(__dirname, '..', 'plugin.json'))
+  ? path.resolve(__dirname, '..')
+  : path.resolve(__dirname, '..', '..');
 
 const APP_URI = 'ui://agy-claude-codex/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
@@ -1279,7 +1281,7 @@ async function waitForRun(runId, timeoutSec = 45) {
 
 const PLUGIN_STARTED_AT = Date.now();
 const WATCHED_PLUGIN_FILES = [
-  path.join(PLUGIN_ROOT, 'server', 'index.mjs'),
+  __filename,
   path.join(PLUGIN_ROOT, 'ui', 'dist', 'app.html'),
 ];
 
