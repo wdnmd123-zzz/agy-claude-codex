@@ -777,12 +777,29 @@ async function loadPluginStatus() {
 }
 
 // Replace the running panel document with the freshly built UI (no manual panel close/open).
+// Uses DOMParser + head/body/script replacement instead of document.open()/document.write(),
+// because document.open() strips window 'message' listeners and would break PostMessageTransport.
 async function swapToLatestUi() {
   const res = await callServer('app_get_ui_html');
   const html = res?.html;
   if (typeof html !== 'string' || html.length < 5000 || !html.includes('<html')) {
     throw new Error('读取新版界面失败');
   }
+  const parsed = new DOMParser().parseFromString(html, 'text/html');
+  const scriptText = Array.from(parsed.querySelectorAll('script'))
+    .map((s) => s.textContent || '')
+    .join('\n')
+    .trim();
+  if (!scriptText) {
+    throw new Error('新版界面缺少脚本内容');
+  }
+  const styles = Array.from(parsed.querySelectorAll('style')).map((s) => s.textContent || '');
+  parsed.querySelectorAll('script').forEach((s) => s.remove());
+  const nextBodyHtml = parsed.body?.innerHTML || '';
+  if (!nextBodyHtml) {
+    throw new Error('新版界面缺少页面内容');
+  }
+
   window.__AGY_CLAUDE_CODEX_HOST_BRIDGE__ = {
     app,
     hostContext: app.getHostContext?.() || reusedBridge?.hostContext || null,
@@ -795,10 +812,17 @@ async function swapToLatestUi() {
     } catch {
       // ignore
     }
-    document.open();
-    document.write(html);
-    document.close();
-  }, 300);
+    document.head.querySelectorAll('style').forEach((el) => el.remove());
+    for (const css of styles) {
+      const styleEl = document.createElement('style');
+      styleEl.textContent = css;
+      document.head.appendChild(styleEl);
+    }
+    document.body.innerHTML = nextBodyHtml;
+    const scriptEl = document.createElement('script');
+    scriptEl.textContent = scriptText;
+    document.body.appendChild(scriptEl);
+  }, 150);
 }
 
 async function waitForServerRestart(oldPid, timeoutMs) {
@@ -1086,7 +1110,7 @@ function renderHistoryDrawer() {
           <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(first.title)}</span>
         </div>
         <div class="history-sub">
-          <span>${escapeHtml(latest.model)}</span>
+          <span class="history-model" title="${escapeHtml(latest.model)}">${escapeHtml(latest.model)}</span>
           ${msgCountHtml}
           <span>${thread.totalTurns || 0} 轮</span>
           <span>${formatDuration(thread.totalDurationMs)}</span>
@@ -2278,8 +2302,10 @@ async function submitPrompt() {
   }
 }
 
+let disposed = false;
+
 async function pollOnce() {
-  if (state.pollInFlight) return;
+  if (disposed || state.pollInFlight) return;
   state.pollInFlight = true;
   try {
     const payload = await callServer('app_get_state', {
@@ -2288,18 +2314,22 @@ async function pollOnce() {
       knownCwd: getEffectiveCwd() || undefined,
       knownProvider: state.activeProvider,
     });
+    if (disposed) return;
     applyPayload(payload, { autoFocusLatest: true });
   } catch {
     // ignore transient poll error
   } finally {
     state.pollInFlight = false;
-    const anyRunning = state.runs.some((r) => r.status === 'running') || state.activeRun?.status === 'running';
-    schedulePoll(anyRunning ? 650 : 2200);
+    if (!disposed) {
+      const anyRunning = state.runs.some((r) => r.status === 'running') || state.activeRun?.status === 'running';
+      schedulePoll(anyRunning ? 650 : 2200);
+    }
   }
 }
 
 function schedulePoll(ms) {
   clearTimeout(state.pollTimer);
+  if (disposed) return;
   state.pollTimer = setTimeout(pollOnce, ms);
 }
 
@@ -2641,33 +2671,80 @@ els.promptInput.addEventListener('keydown', (e) => {
   }
 });
 
-document.addEventListener('click', (e) => {
-  if (Date.now() < suppressOutsideClickUntil) return;
-  if (
-    !e.target.closest('.popover') &&
-    !e.target.closest('.picker-trigger') &&
-    !e.target.closest('.mode-trigger') &&
-    !e.target.closest('.toolbar-icon-btn') &&
-    e.target !== els.promptInput
-  ) {
+const uiAbort = new AbortController();
+
+function closeAllOverlays() {
+  if (state.openPopover) {
     closePopovers();
   }
-  if (state.historyOpen && !e.target.closest('.history-drawer') && !e.target.closest('#btnHistory')) {
+  if (state.historyOpen) {
     state.historyOpen = false;
     renderHistoryDrawer();
   }
-  if (state.settingsOpen && !e.target.closest('.settings-drawer') && !e.target.closest('#btnSettings')) {
+  if (state.settingsOpen && !state.pickingCwd) {
     state.settingsOpen = false;
     renderSettingsDrawer();
   }
-});
+}
+
+document.addEventListener(
+  'click',
+  (e) => {
+    if (Date.now() < suppressOutsideClickUntil) return;
+    if (
+      !e.target.closest('.popover') &&
+      !e.target.closest('.picker-trigger') &&
+      !e.target.closest('.mode-trigger') &&
+      !e.target.closest('.toolbar-icon-btn') &&
+      e.target !== els.promptInput
+    ) {
+      closePopovers();
+    }
+    if (state.historyOpen && !e.target.closest('.history-drawer') && !e.target.closest('#btnHistory')) {
+      state.historyOpen = false;
+      renderHistoryDrawer();
+    }
+    if (state.settingsOpen && !e.target.closest('.settings-drawer') && !e.target.closest('#btnSettings')) {
+      state.settingsOpen = false;
+      renderSettingsDrawer();
+    }
+  },
+  { signal: uiAbort.signal }
+);
+
+// When user clicks back into Antigravity (outside this iframe), window loses focus:
+// automatically close any open popovers and drawers.
+window.addEventListener(
+  'blur',
+  () => {
+    if (Date.now() < suppressOutsideClickUntil) return;
+    closeAllOverlays();
+  },
+  { signal: uiAbort.signal }
+);
+
+document.addEventListener(
+  'visibilitychange',
+  () => {
+    if (document.hidden) closeAllOverlays();
+  },
+  { signal: uiAbort.signal }
+);
 
 // ---------------------------------------------------------------------------
 // Connect & Bootstrap
 // ---------------------------------------------------------------------------
 
 async function boot() {
-  if (!reusedBridge?.app) {
+  if (reusedBridge?.app) {
+    // Defensive re-attach: older builds used document.open(), which strips window 'message'
+    // listeners and leaves PostMessageTransport unable to receive replies from the host.
+    const transport = app.transport || app._transport;
+    if (transport?.messageListener) {
+      window.removeEventListener('message', transport.messageListener);
+      window.addEventListener('message', transport.messageListener);
+    }
+  } else {
     await app.connect();
     window.__AGY_CLAUDE_CODEX_HOST_BRIDGE__ = { app, hostContext: app.getHostContext?.() || null };
   }
@@ -2677,6 +2754,7 @@ async function boot() {
 
   try {
     const initial = await callServer('app_get_state', {});
+    if (disposed) return;
     applyPayload(initial, { autoFocusLatest: true });
 
     // Focus the active engine's own latest run (or its empty state) — never another engine's run.
@@ -2689,17 +2767,23 @@ async function boot() {
       renderAll();
     } else if (state.activeRun?.id !== targetRunId) {
       const focused = await callServer('app_get_state', { selectedRunId: targetRunId });
+      if (disposed) return;
       applyPayload(focused);
     }
   } catch (err) {
+    if (disposed) return;
     els.liveStatusText.textContent = '初始化失败';
     showToast(err?.message || '连接 MCP Server 失败');
   }
 
+  if (disposed) return;
   renderEngineChrome();
   schedulePoll(1000);
   liveClockTimer = setInterval(updateLiveClock, 1000);
   window.__AGY_CLAUDE_CODEX_CLEANUP__ = () => {
+    disposed = true;
+    uiAbort.abort();
+    effortSlider?.destroy?.();
     clearTimeout(state.pollTimer);
     clearTimeout(state.contextSearchTimer);
     clearInterval(liveClockTimer);

@@ -623,12 +623,15 @@
 
     /* iOS Floating History Sheet */
     .history-drawer {
+      --history-item-h: 56px;
+      --history-item-gap: 4px;
       position: absolute;
       top: 48px;
       left: 10px;
       right: 10px;
-      max-height: 62vh;
+      max-height: min(calc(var(--history-item-h) * 4 + var(--history-item-gap) * 3 + 17px), 62vh);
       overflow-y: auto;
+      overscroll-behavior: contain;
       background: var(--ios-sheet-bg);
       backdrop-filter: saturate(190%) blur(28px);
       -webkit-backdrop-filter: saturate(190%) blur(28px);
@@ -650,11 +653,13 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      height: var(--history-item-h, 56px);
       padding: 9px 11px;
       border-radius: 12px;
       cursor: pointer;
       border: 0.5px solid transparent;
-      margin-bottom: 4px;
+      margin-bottom: var(--history-item-gap, 4px);
+      box-sizing: border-box;
       transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s var(--ios-spring);
     }
 
@@ -680,6 +685,8 @@
 
     .history-title {
       font-weight: 500;
+      line-height: 18px;
+      height: 18px;
       letter-spacing: -0.01em;
       white-space: nowrap;
       overflow: hidden;
@@ -691,11 +698,29 @@
 
     .history-sub {
       font-size: 11px;
+      line-height: 16px;
+      height: 16px;
       color: var(--text-tertiary);
       display: flex;
+      align-items: center;
       gap: 8px;
       margin-top: 3px;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
+      overflow: hidden;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .history-sub > span {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .history-sub > .history-model {
+      flex: 0 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .source-tag {
@@ -708,13 +733,16 @@
     }
 
     .source-tag.antigravity {
-      background: rgba(10, 132, 255, 0.15);
-      color: var(--info);
+      background: linear-gradient(135deg, #4285f4 0%, #7c5cff 54%, #b554f6 100%);
+      color: #ffffff;
+      text-shadow: 0 0.5px 1.5px rgba(24, 16, 56, 0.22);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.32), 0 1px 3px rgba(108, 92, 231, 0.28);
     }
 
     .source-tag.user {
-      background: rgba(var(--accent-rgb), 0.15);
-      color: var(--accent);
+      background: rgba(16, 185, 129, 0.16);
+      color: #34d399;
+      box-shadow: inset 0 0 0 0.5px rgba(52, 211, 153, 0.26);
     }
 
     .source-tag.engine-claude {
@@ -727,6 +755,16 @@
       color: #38bdf8;
     }
 
+    :root[data-theme="light"] .source-tag.antigravity {
+      background: linear-gradient(135deg, #3b82f6 0%, #7357f6 54%, #a855f7 100%);
+      color: #ffffff;
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.36), 0 1px 3px rgba(99, 102, 241, 0.26);
+    }
+    :root[data-theme="light"] .source-tag.user {
+      background: rgba(16, 185, 129, 0.13);
+      color: #059669;
+      box-shadow: inset 0 0 0 0.5px rgba(5, 150, 105, 0.24);
+    }
     :root[data-theme="light"] .source-tag.engine-claude { color: #c85d38; }
     :root[data-theme="light"] .source-tag.engine-codex { color: #0284c7; }
 

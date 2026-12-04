@@ -755,5 +755,11 @@ export function createEffortSlider({
         stopCanvas();
       }
     },
+    destroy() {
+      visible = false;
+      stopCanvas();
+      stopMotion();
+      ro?.disconnect();
+    },
   };
 }
