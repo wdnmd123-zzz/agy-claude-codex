@@ -176,7 +176,7 @@ const state = {
   uploadingCount: 0,
   expandedThinking: new Set(),
   expandedTools: new Set(),
-  promptExpanded: false,
+  expandedPrompts: new Set(),
   pollInFlight: false,
   pollTimer: null,
   stickToBottom: true,
@@ -193,6 +193,7 @@ const els = {
   settingsDrawer: document.getElementById('settingsDrawer'),
   engineBadge: document.getElementById('engineBadge'),
   engineBadgeText: document.getElementById('engineBadgeText'),
+  headerRunTitle: document.getElementById('headerRunTitle'),
   btnEngineClaude: document.getElementById('btnEngineClaude'),
   btnEngineCodex: document.getElementById('btnEngineCodex'),
   btnPickCwd: document.getElementById('btnPickCwd'),
@@ -206,7 +207,12 @@ const els = {
   runSourceTag: document.getElementById('runSourceTag'),
   runTurnsChip: document.getElementById('runTurnsChip'),
   runFilesRow: document.getElementById('runFilesRow'),
+  timelineStage: document.getElementById('timelineStage'),
   timeline: document.getElementById('timeline'),
+  timelineNav: document.getElementById('timelineNav'),
+  timelineNavTooltip: document.getElementById('timelineNavTooltip'),
+  timelineNavTipTitle: document.getElementById('timelineNavTipTitle'),
+  timelineNavTipMeta: document.getElementById('timelineNavTipMeta'),
   modelPopover: document.getElementById('modelPopover'),
   modelList: document.getElementById('modelList'),
   btnReloadModels: document.getElementById('btnReloadModels'),
@@ -349,9 +355,16 @@ function syncEffortLevels() {
 }
 
 // Track user scroll position so auto-scroll doesn't fight manual reading
+let timelineNavScrollRaf = 0;
 els.timeline.addEventListener('scroll', () => {
   const el = els.timeline;
   state.stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+  if (!timelineNavScrollRaf) {
+    timelineNavScrollRaf = requestAnimationFrame(() => {
+      timelineNavScrollRaf = 0;
+      updateActiveTimelineNavTick();
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -393,6 +406,136 @@ async function callServer(name, args = {}, options = undefined) {
   return res?.structuredContent ?? null;
 }
 
+// Cache full run payloads by runId so earlier turns of the same resumed session
+// render continuously inside one conversation view without re-fetching.
+const runCache = new Map();
+const hydratingRunIds = new Set();
+
+function threadKeyForRun(r) {
+  if (!r) return '';
+  const provider = r.provider || 'claude';
+  return r.sessionId ? `${provider}:${r.sessionId}` : `run:${r.id}`;
+}
+
+function groupRunsIntoThreads(runsList) {
+  const byKey = new Map();
+  for (const r of runsList || []) {
+    const key = threadKeyForRun(r);
+    let bucket = byKey.get(key);
+    if (!bucket) {
+      bucket = [];
+      byKey.set(key, bucket);
+    }
+    bucket.push(r);
+  }
+  const threads = [];
+  for (const [key, list] of byKey) {
+    list.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const firstRun = list[0];
+    const latestRun = list[list.length - 1];
+    let totalTurns = 0;
+    let totalDurationMs = 0;
+    const files = [];
+    const seenFiles = new Set();
+    for (const r of list) {
+      totalTurns += r.numTurns || 0;
+      totalDurationMs += r.durationMs || 0;
+      const full = runCache.get(r.id);
+      const rFiles = (full?.modifiedFiles || r.modifiedFiles || []);
+      for (const fp of rFiles) {
+        if (fp && !seenFiles.has(fp)) {
+          seenFiles.add(fp);
+          files.push(fp);
+        }
+      }
+    }
+    threads.push({
+      key,
+      provider: latestRun.provider || 'claude',
+      sessionId: latestRun.sessionId || firstRun.sessionId || null,
+      runs: list,
+      firstRun,
+      latestRun,
+      totalTurns,
+      totalDurationMs,
+      modifiedFiles: files,
+    });
+  }
+  threads.sort((a, b) => (b.latestRun.createdAt || 0) - (a.latestRun.createdAt || 0));
+  return threads;
+}
+
+function getActiveThread() {
+  const run = !state.isNewDraft ? state.activeRun : null;
+  if (!run) return null;
+  const key = threadKeyForRun(run);
+  const runProvider = run.provider || 'claude';
+  const matched = (state.runs || []).filter((r) => {
+    if (run.sessionId) {
+      return r.sessionId === run.sessionId && (r.provider || 'claude') === runProvider;
+    }
+    return r.id === run.id;
+  });
+  if (!matched.some((r) => r.id === run.id)) {
+    matched.push(run);
+  }
+  matched.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  const fullRuns = matched.map((r) => {
+    if (r.id === run.id) return run;
+    const cached = runCache.get(r.id);
+    return cached || r;
+  });
+  const firstRun = fullRuns[0];
+  const latestRun = fullRuns[fullRuns.length - 1];
+  let totalTurns = 0;
+  const files = [];
+  const seenFiles = new Set();
+  for (const r of fullRuns) {
+    totalTurns += r.numTurns || 0;
+    for (const fp of r.modifiedFiles || []) {
+      if (fp && !seenFiles.has(fp)) {
+        seenFiles.add(fp);
+        files.push(fp);
+      }
+    }
+  }
+  return {
+    key,
+    provider: runProvider,
+    sessionId: run.sessionId || null,
+    runs: fullRuns,
+    firstRun,
+    latestRun,
+    totalTurns,
+    modifiedFiles: files,
+  };
+}
+
+function hydrateThreadRuns(thread) {
+  if (!thread || !thread.runs) return;
+  for (const r of thread.runs) {
+    if (r.id === state.activeRun?.id) continue;
+    const cached = runCache.get(r.id);
+    const needsFetch = !cached || !Array.isArray(cached.events) || (typeof r.revision === 'number' && (cached.revision || 0) < r.revision);
+    if (!needsFetch || hydratingRunIds.has(r.id)) continue;
+    hydratingRunIds.add(r.id);
+    callServer('app_get_state', { selectedRunId: r.id })
+      .then((res) => {
+        if (res?.activeRun && res.activeRun.id === r.id) {
+          runCache.set(r.id, res.activeRun);
+          renderRunStrip();
+          renderTimeline();
+        }
+      })
+      .catch(() => {
+        // ignore transient hydration error
+      })
+      .finally(() => {
+        hydratingRunIds.delete(r.id);
+      });
+  }
+}
+
 function applyPayload(payload, { autoFocusLatest = false } = {}) {
   if (!payload || payload.unchanged) {
     if (payload?.revision) state.revision = payload.revision;
@@ -427,14 +570,24 @@ function applyPayload(payload, { autoFocusLatest = false } = {}) {
   }
 
   if (!state.isNewDraft) {
-    if (payload.activeRun) {
+    const runProvider = payload.activeRun ? payload.activeRun.provider || 'claude' : null;
+    if (payload.activeRun && runProvider === state.activeProvider) {
       state.activeRun = payload.activeRun;
       state.selectedRunId = payload.activeRun.id;
-      if (PROVIDERS[payload.activeRun.provider]) {
-        state.activeProvider = payload.activeRun.provider;
+      runCache.set(payload.activeRun.id, payload.activeRun);
+    } else if (payload.activeRun && runProvider !== state.activeProvider) {
+      // Server fell back to the other engine's latest run (e.g. selectedRunId omitted/deleted);
+      // never let another engine's run hijack activeProvider.
+      const keepExisting =
+        state.activeRun &&
+        (state.activeRun.provider || 'claude') === state.activeProvider &&
+        state.runs.some((r) => r.id === state.activeRun.id);
+      if (!keepExisting) {
+        state.activeRun = null;
+        state.selectedRunId = state.latestRunIds?.[state.activeProvider] || null;
       }
-    } else if (!state.selectedRunId && payload.latestRunId) {
-      state.selectedRunId = payload.latestRunId;
+    } else if (!state.selectedRunId) {
+      state.selectedRunId = state.latestRunIds?.[state.activeProvider] || null;
     }
   }
 
@@ -723,7 +876,7 @@ async function refreshPlugin() {
     }
 
     try {
-      applyPayload(await callServer('app_reload_models', { provider: state.activeProvider }));
+      applyConfigResponse(await callServer('app_reload_models', { provider: state.activeProvider }));
     } catch {
       // ignore
     }
@@ -815,7 +968,7 @@ function renderControls() {
   els.selectedModeIcon.innerHTML = def.modeSvgs[m.id] || def.modeSvgs[def.modes[0].id];
   els.selectedModeText.textContent = m.label;
   renderCwdSettings();
-  els.runCount.textContent = String(state.runs.length);
+  els.runCount.textContent = String(groupRunsIntoThreads(state.runs).length);
 
   // Model Popover list
   els.modelList.innerHTML = '';
@@ -898,65 +1051,77 @@ function renderHistoryDrawer() {
   els.btnHistory.classList.toggle('active', state.historyOpen);
   if (!state.historyOpen) return;
 
-  if (state.runs.length === 0) {
-    els.historyDrawer.innerHTML = `<div style="padding:14px;text-align:center;color:var(--text-tertiary);font-size:12px;">暂无任务记录</div>`;
+  const threads = groupRunsIntoThreads(state.runs);
+  if (threads.length === 0) {
+    els.historyDrawer.innerHTML = `<div style="padding:14px;text-align:center;color:var(--text-tertiary);font-size:12px;">暂无对话记录</div>`;
     return;
   }
 
+  const activeThreadKey = !state.isNewDraft && state.activeRun ? threadKeyForRun(state.activeRun) : '';
   els.historyDrawer.innerHTML = '';
-  for (const r of state.runs) {
+  for (const thread of threads) {
+    const first = thread.firstRun;
+    const latest = thread.latestRun;
     const item = document.createElement('div');
-    const isSel = !state.isNewDraft && state.activeRun?.id === r.id;
+    const isSel = Boolean(activeThreadKey && activeThreadKey === thread.key);
     item.className = 'history-item' + (isSel ? ' selected' : '');
     const statusDotColor =
-      r.status === 'running'
+      latest.status === 'running'
         ? 'var(--accent)'
-        : r.status === 'completed'
+        : latest.status === 'completed'
         ? 'var(--success)'
-        : r.status === 'stopped'
+        : latest.status === 'stopped'
         ? 'var(--warning)'
         : 'var(--danger)';
-    const engineId = r.provider === 'codex' ? 'codex' : 'claude';
+    const engineId = thread.provider === 'codex' ? 'codex' : 'claude';
     const engineLabel = engineId === 'codex' ? 'Codex' : 'Claude';
+    const msgCountHtml = thread.runs.length > 1 ? `<span>${thread.runs.length} 条对话</span>` : '';
 
     item.innerHTML = `
       <div class="history-meta">
         <div class="history-title">
           <span style="width:7px;height:7px;border-radius:50%;background:${statusDotColor};flex-shrink:0;"></span>
           <span class="source-tag engine-${engineId}">${engineLabel}</span>
-          <span class="source-tag ${r.source === 'antigravity' ? 'antigravity' : 'user'}">${r.source === 'antigravity' ? 'Antigravity' : '手动'}</span>
-          <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(r.title)}</span>
+          <span class="source-tag ${first.source === 'antigravity' ? 'antigravity' : 'user'}">${first.source === 'antigravity' ? 'Antigravity' : '手动'}</span>
+          <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(first.title)}</span>
         </div>
         <div class="history-sub">
-          <span>${escapeHtml(r.model)}</span>
-          <span>${r.numTurns || 0} 轮</span>
-          <span>${formatDuration(r.durationMs)}</span>
-          <span>${formatTime(r.createdAt)}</span>
+          <span>${escapeHtml(latest.model)}</span>
+          ${msgCountHtml}
+          <span>${thread.totalTurns || 0} 轮</span>
+          <span>${formatDuration(thread.totalDurationMs)}</span>
+          <span>${formatTime(latest.createdAt)}</span>
         </div>
       </div>
-      <button class="icon-del" title="删除记录">×</button>
+      <button class="icon-del" title="删除对话">×</button>
     `;
 
     item.addEventListener('click', async (e) => {
       if (e.target.closest('.icon-del')) return;
       state.isNewDraft = false;
-      state.selectedRunId = r.id;
+      state.selectedRunId = latest.id;
       state.historyOpen = false;
-      state.promptExpanded = false;
       if (engineId !== state.activeProvider) {
-        // Focusing another engine's run switches the panel to that engine (and its own config).
-        await switchProvider(engineId, { focusRunId: r.id, silent: true });
+        await switchProvider(engineId, { focusRunId: latest.id, silent: true });
         return;
       }
-      const payload = await callServer('app_get_state', { selectedRunId: r.id });
+      const payload = await callServer('app_get_state', { selectedRunId: latest.id });
       applyPayload(payload);
     });
 
     item.querySelector('.icon-del').addEventListener('click', async (e) => {
       e.stopPropagation();
-      const payload = await callServer('app_delete_run', { runId: r.id });
-      if (state.selectedRunId === r.id) state.selectedRunId = null;
-      applyPayload(payload);
+      const ids = thread.runs.map((tr) => tr.id);
+      let lastPayload = null;
+      for (const id of ids) {
+        runCache.delete(id);
+        lastPayload = await callServer('app_delete_run', { runId: id });
+      }
+      if (ids.includes(state.selectedRunId) || ids.includes(state.activeRun?.id)) {
+        state.selectedRunId = null;
+        state.activeRun = null;
+      }
+      if (lastPayload) applyPayload(lastPayload);
     });
 
     els.historyDrawer.appendChild(item);
@@ -964,29 +1129,35 @@ function renderHistoryDrawer() {
 }
 
 function renderRunStrip() {
-  const run = !state.isNewDraft ? state.activeRun : null;
-  if (!run) {
+  const thread = getActiveThread();
+  const run = thread?.latestRun || null;
+  if (els.headerRunTitle) {
+    const title = thread?.firstRun?.title ? String(thread.firstRun.title).trim() : '';
+    els.headerRunTitle.textContent = title;
+    els.headerRunTitle.title = title;
+  }
+  if (!thread || !run) {
     els.runStrip.style.display = 'none';
     return;
   }
   els.runStrip.style.display = 'flex';
-  const engineId = run.provider === 'codex' ? 'codex' : 'claude';
+  const engineId = thread.provider === 'codex' ? 'codex' : 'claude';
   if (els.runEngineTag) {
     els.runEngineTag.className = `source-tag engine-${engineId}`;
     els.runEngineTag.textContent = engineId === 'codex' ? 'Codex' : 'Claude Code';
   }
-  const isAgy = run.source === 'antigravity';
-  els.runSourceTag.className = `source-tag ${isAgy ? 'antigravity' : 'user'}`;
-  els.runSourceTag.textContent = isAgy ? 'Antigravity 派发' : '手动发送';
-  els.runTurnsChip.textContent = `${run.numTurns || 0} 轮`;
+  const firstSource = thread.firstRun.source === 'antigravity';
+  els.runSourceTag.className = `source-tag ${firstSource ? 'antigravity' : 'user'}`;
+  els.runSourceTag.textContent = firstSource ? 'Antigravity 派发' : '手动发送';
+  els.runTurnsChip.textContent = `${thread.totalTurns || 0} 轮`;
 
-  const files = run.modifiedFiles || [];
-  if (state.filesExpandedRunId !== run.id) {
-    state.filesExpandedRunId = run.id;
+  const files = thread.modifiedFiles || [];
+  if (state.filesExpandedRunId !== thread.key) {
+    state.filesExpandedRunId = thread.key;
     state.filesExpanded = false;
   }
   const expanded = state.filesExpanded && files.length > 2;
-  const filesSig = `${run.id}|${expanded ? 1 : 0}|${files.join('|')}`;
+  const filesSig = `${thread.key}|${expanded ? 1 : 0}|${files.join('|')}`;
   if (els.runFilesRow.dataset.sig !== filesSig) {
     els.runFilesRow.dataset.sig = filesSig;
     if (files.length) {
@@ -1039,14 +1210,16 @@ function renderRunStrip() {
   }
 }
 
-let renderedRunId = null;
+let renderedThreadRunIds = new Set();
+let renderedEmpty = false;
 const timelineNodes = new Map();
 
 function renderTimeline() {
-  const run = !state.isNewDraft ? state.activeRun : null;
-  if (!run) {
-    if (renderedRunId !== '__empty__') {
-      renderedRunId = '__empty__';
+  const thread = getActiveThread();
+  if (!thread || !thread.runs.length) {
+    if (!renderedEmpty) {
+      renderedEmpty = true;
+      renderedThreadRunIds = new Set();
       timelineNodes.clear();
       els.timeline.innerHTML = `
         <div class="empty-state">
@@ -1056,272 +1229,301 @@ function renderTimeline() {
         </div>
       `;
     }
+    renderTimelineNav();
     return;
   }
 
+  hydrateThreadRuns(thread);
+
   const wasAtBottom = state.stickToBottom;
-  const switchedRun = renderedRunId !== run.id;
-  if (switchedRun) {
-    renderedRunId = run.id;
+  const hasOverlap = !renderedEmpty && thread.runs.some((r) => renderedThreadRunIds.has(r.id));
+  const switchedThread = !hasOverlap;
+  if (switchedThread) {
+    renderedEmpty = false;
     timelineNodes.clear();
     els.timeline.innerHTML = '';
   }
+  renderedThreadRunIds = new Set(thread.runs.map((r) => r.id));
 
   const seenKeys = new Set();
+  const orderedKeys = [];
+  const registerNode = (key, node) => {
+    seenKeys.add(key);
+    orderedKeys.push(key);
+    timelineNodes.set(key, node);
+  };
 
-  // 1. Prompt Card (in-place)
-  const promptKey = 'prompt';
-  seenKeys.add(promptKey);
-  const isLong = (run.prompt || '').length > 260;
-  let promptCard = timelineNodes.get(promptKey);
-  if (!promptCard) {
-    promptCard = document.createElement('div');
-    promptCard.className = 'prompt-card' + (run.source === 'antigravity' ? ' antigravity' : '');
-    const atts = Array.isArray(run.attachments) ? run.attachments : [];
-    const attsHtml = atts.length
-      ? `<div class="prompt-attachments">${atts
-          .map(
-            (a) =>
-              `<span class="chip clickable file-chip" data-open-att="${escapeHtml(a.path)}" title="${escapeHtml(a.path)}">${a.kind === 'upload' ? (a.isImage ? '🖼️' : '📎') : a.isDir ? '📁' : '📄'} ${escapeHtml(a.relPath || a.name)}</span>`
-          )
-          .join('')}</div>`
-      : '';
-    promptCard.innerHTML = `
-      <div class="prompt-head">
-        <span class="prompt-head-title">${run.source === 'antigravity' ? `${ANTIGRAVITY_ICON_SVG}<span>Antigravity 派发任务单</span>` : '👤 你的指令'}${run.resumeFrom ? ` · 续聊 ${escapeHtml(run.resumeFrom.slice(0, 8))}` : ''}</span>
-        <span>${formatTime(run.createdAt)}</span>
-      </div>
-      <div class="prompt-body ${state.promptExpanded || !isLong ? 'expanded' : ''}">${escapeHtml(run.prompt)}</div>
-      ${attsHtml}
-      ${isLong ? `<button class="link-btn" data-toggle-prompt="1">${state.promptExpanded ? '收起任务单' : '展开完整任务单'}</button>` : ''}
-    `;
-    promptCard.querySelectorAll('[data-open-att]').forEach((chip) => {
-      chip.addEventListener('click', () => openWorkspaceFile(chip.getAttribute('data-open-att')));
-    });
-    const toggleBtn = promptCard.querySelector('[data-toggle-prompt]');
-    if (toggleBtn) {
-      toggleBtn.addEventListener('click', () => {
-        state.promptExpanded = !state.promptExpanded;
-        renderTimeline();
+  for (let turnIdx = 0; turnIdx < thread.runs.length; turnIdx++) {
+    const run = thread.runs[turnIdx];
+    const hasFull = Array.isArray(run.events);
+
+    // 1. Prompt Card (in-place per turn)
+    const promptKey = `${run.id}:prompt`;
+    const promptText = typeof run.prompt === 'string' && run.prompt.length ? run.prompt : run.title || '';
+    const isLong = promptText.length > 260;
+    const isPromptOpen = state.expandedPrompts.has(run.id);
+    let promptCard = timelineNodes.get(promptKey);
+    const promptSig = `${promptText.length}:${Array.isArray(run.attachments) ? run.attachments.length : 0}`;
+    if (!promptCard || promptCard.dataset.sig !== promptSig) {
+      const existed = Boolean(promptCard);
+      if (!promptCard) {
+        promptCard = document.createElement('div');
+      }
+      promptCard.className = 'prompt-card' + (run.source === 'antigravity' ? ' antigravity' : '');
+      promptCard.dataset.sig = promptSig;
+      const atts = Array.isArray(run.attachments) ? run.attachments : [];
+      const attsHtml = atts.length
+        ? `<div class="prompt-attachments">${atts
+            .map(
+              (a) =>
+                `<span class="chip clickable file-chip" data-open-att="${escapeHtml(a.path)}" title="${escapeHtml(a.path)}">${a.kind === 'upload' ? (a.isImage ? '🖼️' : '📎') : a.isDir ? '📁' : '📄'} ${escapeHtml(a.relPath || a.name)}</span>`
+            )
+            .join('')}</div>`
+        : '';
+      promptCard.innerHTML = `
+        <div class="prompt-head">
+          <span class="prompt-head-title">${run.source === 'antigravity' ? `${ANTIGRAVITY_ICON_SVG}<span>Antigravity 派发任务单</span>` : '👤 你的指令'}</span>
+          <span>${formatTime(run.createdAt)}</span>
+        </div>
+        <div class="prompt-body ${isPromptOpen || !isLong ? 'expanded' : ''}">${escapeHtml(promptText)}</div>
+        ${attsHtml}
+        ${isLong ? `<button class="link-btn" data-toggle-prompt="1">${isPromptOpen ? '收起任务单' : '展开完整任务单'}</button>` : ''}
+      `;
+      promptCard.querySelectorAll('[data-open-att]').forEach((chip) => {
+        chip.addEventListener('click', () => openWorkspaceFile(chip.getAttribute('data-open-att')));
       });
-    }
-    timelineNodes.set(promptKey, promptCard);
-    els.timeline.appendChild(promptCard);
-  } else {
-    const bodyEl = promptCard.querySelector('.prompt-body');
-    if (bodyEl) bodyEl.classList.toggle('expanded', state.promptExpanded || !isLong);
-    const toggleBtn = promptCard.querySelector('[data-toggle-prompt]');
-    if (toggleBtn) toggleBtn.textContent = state.promptExpanded ? '收起任务单' : '展开完整任务单';
-  }
-
-  // Pair tool_result events by toolUseId
-  const resultsByToolId = new Map();
-  for (const ev of run.events || []) {
-    if (ev.kind === 'tool_result' && ev.toolUseId) {
-      resultsByToolId.set(ev.toolUseId, ev);
-    }
-  }
-
-  // 2. Event Stream (in-place keyed updates — never resets internal scrollTop!)
-  for (const ev of run.events || []) {
-    if (ev.kind === 'tool_result') continue;
-
-    if (ev.kind === 'system') {
-      const nodeKey = `system:${ev.seq}`;
-      seenKeys.add(nodeKey);
-      let div = timelineNodes.get(nodeKey);
-      if (!div) {
-        div = document.createElement('div');
-        div.className = 'ev-system';
-        div.textContent = `${formatTime(ev.ts)} · ${ev.text}`;
-        timelineNodes.set(nodeKey, div);
-        els.timeline.appendChild(div);
-      }
-      continue;
-    }
-
-    if (ev.kind === 'thinking') {
-      const stateKey = `${run.id}:${ev.seq}`;
-      const nodeKey = `thinking:${ev.seq}`;
-      seenKeys.add(nodeKey);
-      const isOpen = state.expandedThinking.has(stateKey);
-      const text = ev.text || '';
-      const label = ev.done ? `💭 思考过程 · ${text.length} 字` : `💭 正在思考... · ${text.length} 字`;
-
-      let card = timelineNodes.get(nodeKey);
-      if (!card) {
-        card = document.createElement('div');
-        card.className = 'ev-thinking' + (isOpen ? ' open' : '');
-        card.innerHTML = `
-          <div class="ev-thinking-head">
-            <span class="ev-thinking-label"></span>
-            <span class="ev-thinking-arrow"></span>
-          </div>
-          <div class="ev-thinking-body"></div>
-        `;
-        card.querySelector('.ev-thinking-head').addEventListener('click', () => {
-          if (state.expandedThinking.has(stateKey)) state.expandedThinking.delete(stateKey);
-          else state.expandedThinking.add(stateKey);
+      const toggleBtn = promptCard.querySelector('[data-toggle-prompt]');
+      if (toggleBtn) {
+        toggleBtn.addEventListener('click', () => {
+          if (state.expandedPrompts.has(run.id)) state.expandedPrompts.delete(run.id);
+          else state.expandedPrompts.add(run.id);
           renderTimeline();
         });
-        timelineNodes.set(nodeKey, card);
-        els.timeline.appendChild(card);
       }
+      if (!existed) els.timeline.appendChild(promptCard);
+    } else {
+      const bodyEl = promptCard.querySelector('.prompt-body');
+      if (bodyEl) bodyEl.classList.toggle('expanded', isPromptOpen || !isLong);
+      const toggleBtn = promptCard.querySelector('[data-toggle-prompt]');
+      if (toggleBtn) toggleBtn.textContent = isPromptOpen ? '收起任务单' : '展开完整任务单';
+    }
+    registerNode(promptKey, promptCard);
 
-      card.classList.toggle('open', isOpen);
-      const labelEl = card.querySelector('.ev-thinking-label');
-      const arrowEl = card.querySelector('.ev-thinking-arrow');
-      const bodyEl = card.querySelector('.ev-thinking-body');
-      if (labelEl.textContent !== label) labelEl.textContent = label;
-      arrowEl.textContent = isOpen ? '▾' : '▸';
-
-      if (bodyEl.dataset.textLen !== String(text.length) || bodyEl.textContent !== text) {
-        const savedTop = bodyEl.scrollTop;
-        bodyEl.textContent = text;
-        bodyEl.dataset.textLen = String(text.length);
-        // Preserve user's exact scroll position when reading expanded thinking block
-        bodyEl.scrollTop = savedTop;
+    if (!hasFull) {
+      const loadKey = `${run.id}:loading`;
+      let div = timelineNodes.get(loadKey);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'turn-loading';
+        div.textContent = '正在加载该轮历史输出…';
+        els.timeline.appendChild(div);
       }
+      registerNode(loadKey, div);
       continue;
     }
 
-    if (ev.kind === 'tool_use') {
-      const stateKey = `${run.id}:${ev.seq}`;
-      const nodeKey = `tool:${ev.seq}`;
-      seenKeys.add(nodeKey);
-      const isOpen = state.expandedTools.has(stateKey);
-      const resultEv = ev.toolUseId ? resultsByToolId.get(ev.toolUseId) : null;
-      const icon = TOOL_ICONS[ev.name] || '🔧';
+    // Pair tool_result events by toolUseId
+    const resultsByToolId = new Map();
+    for (const ev of run.events || []) {
+      if (ev.kind === 'tool_result' && ev.toolUseId) {
+        resultsByToolId.set(ev.toolUseId, ev);
+      }
+    }
 
-      const statusMark = !ev.done
-        ? '⏳'
-        : resultEv
-        ? resultEv.isError
-          ? '❌'
-          : '✓'
-        : run.status === 'running'
-        ? '⏳'
-        : '✓';
+    // 2. Event Stream (in-place keyed updates per turn — never resets internal scrollTop!)
+    for (const ev of run.events || []) {
+      if (ev.kind === 'tool_result') continue;
 
-      const inputStr = ev.input ? JSON.stringify(ev.input, null, 2) : ev.inputJson || '';
-      const resultStr = resultEv ? resultEv.output || '(无输出)' : '';
-      const bodySig = `${inputStr.length}:${resultStr.length}:${resultEv ? (resultEv.isError ? 'E' : 'O') : 'N'}`;
+      if (ev.kind === 'system') {
+        const nodeKey = `${run.id}:system:${ev.seq}`;
+        let div = timelineNodes.get(nodeKey);
+        if (!div) {
+          div = document.createElement('div');
+          div.className = 'ev-system';
+          div.textContent = `${formatTime(ev.ts)} · ${ev.text}`;
+          els.timeline.appendChild(div);
+        }
+        registerNode(nodeKey, div);
+        continue;
+      }
 
-      let card = timelineNodes.get(nodeKey);
-      if (!card) {
-        card = document.createElement('div');
-        card.className = 'ev-tool';
-        card.innerHTML = `
-          <div class="ev-tool-head">
-            <div class="ev-tool-left">
-              <span class="tool-badge"></span>
-              <span class="tool-summary"></span>
+      if (ev.kind === 'thinking') {
+        const stateKey = `${run.id}:${ev.seq}`;
+        const nodeKey = `${run.id}:thinking:${ev.seq}`;
+        const isOpen = state.expandedThinking.has(stateKey);
+        const text = ev.text || '';
+        const label = ev.done ? `💭 思考过程 · ${text.length} 字` : `💭 正在思考... · ${text.length} 字`;
+
+        let card = timelineNodes.get(nodeKey);
+        if (!card) {
+          card = document.createElement('div');
+          card.className = 'ev-thinking' + (isOpen ? ' open' : '');
+          card.innerHTML = `
+            <div class="ev-thinking-head">
+              <span class="ev-thinking-label"></span>
+              <span class="ev-thinking-arrow"></span>
             </div>
-            <div class="ev-tool-right">
-              <button class="open-file-btn" style="display:none;" title="在 Antigravity 中打开文件">打开</button>
-              <span class="tool-status" style="font-size:11px;"></span>
-              <span class="tool-arrow" style="font-size:11px;color:var(--text-tertiary);"></span>
+            <div class="ev-thinking-body"></div>
+          `;
+          card.querySelector('.ev-thinking-head').addEventListener('click', () => {
+            if (state.expandedThinking.has(stateKey)) state.expandedThinking.delete(stateKey);
+            else state.expandedThinking.add(stateKey);
+            renderTimeline();
+          });
+          els.timeline.appendChild(card);
+        }
+
+        card.classList.toggle('open', isOpen);
+        const labelEl = card.querySelector('.ev-thinking-label');
+        const arrowEl = card.querySelector('.ev-thinking-arrow');
+        const bodyEl = card.querySelector('.ev-thinking-body');
+        if (labelEl.textContent !== label) labelEl.textContent = label;
+        arrowEl.textContent = isOpen ? '▾' : '▸';
+
+        if (bodyEl.dataset.textLen !== String(text.length) || bodyEl.textContent !== text) {
+          const savedTop = bodyEl.scrollTop;
+          bodyEl.textContent = text;
+          bodyEl.dataset.textLen = String(text.length);
+          bodyEl.scrollTop = savedTop;
+        }
+        registerNode(nodeKey, card);
+        continue;
+      }
+
+      if (ev.kind === 'tool_use') {
+        const stateKey = `${run.id}:${ev.seq}`;
+        const nodeKey = `${run.id}:tool:${ev.seq}`;
+        const isOpen = state.expandedTools.has(stateKey);
+        const resultEv = ev.toolUseId ? resultsByToolId.get(ev.toolUseId) : null;
+        const icon = TOOL_ICONS[ev.name] || '🔧';
+
+        const statusMark = !ev.done
+          ? '⏳'
+          : resultEv
+          ? resultEv.isError
+            ? '❌'
+            : '✓'
+          : run.status === 'running'
+          ? '⏳'
+          : '✓';
+
+        const inputStr = ev.input ? JSON.stringify(ev.input, null, 2) : ev.inputJson || '';
+        const resultStr = resultEv ? resultEv.output || '(无输出)' : '';
+        const bodySig = `${inputStr.length}:${resultStr.length}:${resultEv ? (resultEv.isError ? 'E' : 'O') : 'N'}`;
+
+        let card = timelineNodes.get(nodeKey);
+        if (!card) {
+          card = document.createElement('div');
+          card.className = 'ev-tool';
+          card.innerHTML = `
+            <div class="ev-tool-head">
+              <div class="ev-tool-left">
+                <span class="tool-badge"></span>
+                <span class="tool-summary"></span>
+              </div>
+              <div class="ev-tool-right">
+                <button class="open-file-btn" style="display:none;" title="在 Antigravity 中打开文件">打开</button>
+                <span class="tool-status" style="font-size:11px;"></span>
+                <span class="tool-arrow" style="font-size:11px;color:var(--text-tertiary);"></span>
+              </div>
             </div>
-          </div>
-          <div class="ev-tool-body"></div>
-        `;
-        card.querySelector('.open-file-btn').addEventListener('click', (e) => {
-          e.stopPropagation();
-          const fp = card.dataset.filePath;
-          if (fp) openWorkspaceFile(fp);
-        });
-        card.querySelector('.ev-tool-head').addEventListener('click', () => {
-          if (state.expandedTools.has(stateKey)) state.expandedTools.delete(stateKey);
-          else state.expandedTools.add(stateKey);
-          renderTimeline();
-        });
-        timelineNodes.set(nodeKey, card);
-        els.timeline.appendChild(card);
+            <div class="ev-tool-body"></div>
+          `;
+          card.querySelector('.open-file-btn').addEventListener('click', (e) => {
+            e.stopPropagation();
+            const fp = card.dataset.filePath;
+            if (fp) openWorkspaceFile(fp);
+          });
+          card.querySelector('.ev-tool-head').addEventListener('click', () => {
+            if (state.expandedTools.has(stateKey)) state.expandedTools.delete(stateKey);
+            else state.expandedTools.add(stateKey);
+            renderTimeline();
+          });
+          els.timeline.appendChild(card);
+        }
+
+        card.classList.toggle('open', isOpen);
+        card.classList.toggle('error', Boolean(resultEv?.isError));
+        card.dataset.filePath = ev.filePath || '';
+
+        const badgeEl = card.querySelector('.tool-badge');
+        const sumEl = card.querySelector('.tool-summary');
+        const openBtn = card.querySelector('.open-file-btn');
+        const statusEl = card.querySelector('.tool-status');
+        const arrowEl = card.querySelector('.tool-arrow');
+        const bodyEl = card.querySelector('.ev-tool-body');
+
+        badgeEl.textContent = `${icon} ${ev.name}`;
+        sumEl.textContent = ev.summary || '';
+        sumEl.title = ev.summary || '';
+        openBtn.style.display = ev.filePath ? 'inline-block' : 'none';
+        statusEl.textContent = statusMark;
+        statusEl.style.color = resultEv?.isError ? 'var(--danger)' : 'var(--text-tertiary)';
+        arrowEl.textContent = isOpen ? '▾' : '▸';
+
+        if (bodyEl.dataset.sig !== bodySig) {
+          const prevScrolls = Array.from(bodyEl.querySelectorAll('.code-box')).map((b) => b.scrollTop);
+          bodyEl.innerHTML = `
+            ${inputStr ? `<div class="code-label">参数</div><pre class="code-box">${escapeHtml(inputStr)}</pre>` : ''}
+            ${resultEv ? `<div class="code-label">${resultEv.isError ? '错误输出' : '返回结果'}</div><pre class="code-box">${escapeHtml(resultStr)}</pre>` : ''}
+          `;
+          bodyEl.dataset.sig = bodySig;
+          Array.from(bodyEl.querySelectorAll('.code-box')).forEach((b, i) => {
+            if (prevScrolls[i]) b.scrollTop = prevScrolls[i];
+          });
+        }
+        registerNode(nodeKey, card);
+        continue;
       }
 
-      card.classList.toggle('open', isOpen);
-      card.classList.toggle('error', Boolean(resultEv?.isError));
-      card.dataset.filePath = ev.filePath || '';
-
-      const badgeEl = card.querySelector('.tool-badge');
-      const sumEl = card.querySelector('.tool-summary');
-      const openBtn = card.querySelector('.open-file-btn');
-      const statusEl = card.querySelector('.tool-status');
-      const arrowEl = card.querySelector('.tool-arrow');
-      const bodyEl = card.querySelector('.ev-tool-body');
-
-      badgeEl.textContent = `${icon} ${ev.name}`;
-      sumEl.textContent = ev.summary || '';
-      sumEl.title = ev.summary || '';
-      openBtn.style.display = ev.filePath ? 'inline-block' : 'none';
-      statusEl.textContent = statusMark;
-      statusEl.style.color = resultEv?.isError ? 'var(--danger)' : 'var(--text-tertiary)';
-      arrowEl.textContent = isOpen ? '▾' : '▸';
-
-      if (bodyEl.dataset.sig !== bodySig) {
-        const prevScrolls = Array.from(bodyEl.querySelectorAll('.code-box')).map((b) => b.scrollTop);
-        bodyEl.innerHTML = `
-          ${inputStr ? `<div class="code-label">参数</div><pre class="code-box">${escapeHtml(inputStr)}</pre>` : ''}
-          ${resultEv ? `<div class="code-label">${resultEv.isError ? '错误输出' : '返回结果'}</div><pre class="code-box">${escapeHtml(resultStr)}</pre>` : ''}
-        `;
-        bodyEl.dataset.sig = bodySig;
-        Array.from(bodyEl.querySelectorAll('.code-box')).forEach((b, i) => {
-          if (prevScrolls[i]) b.scrollTop = prevScrolls[i];
-        });
+      if (ev.kind === 'text') {
+        const nodeKey = `${run.id}:text:${ev.seq}`;
+        const text = ev.text || '';
+        let div = timelineNodes.get(nodeKey);
+        if (!div) {
+          div = document.createElement('div');
+          div.className = 'ev-text';
+          els.timeline.appendChild(div);
+        }
+        if (div.dataset.textLen !== String(text.length)) {
+          div.innerHTML = renderSimpleMarkdown(text);
+          div.dataset.textLen = String(text.length);
+        }
+        registerNode(nodeKey, div);
+        continue;
       }
-      continue;
-    }
 
-    if (ev.kind === 'text') {
-      const nodeKey = `text:${ev.seq}`;
-      seenKeys.add(nodeKey);
-      const text = ev.text || '';
-      let div = timelineNodes.get(nodeKey);
-      if (!div) {
-        div = document.createElement('div');
-        div.className = 'ev-text';
-        timelineNodes.set(nodeKey, div);
-        els.timeline.appendChild(div);
+      if (ev.kind === 'stderr') {
+        const nodeKey = `${run.id}:stderr:${ev.seq}`;
+        let div = timelineNodes.get(nodeKey);
+        if (!div) {
+          div = document.createElement('div');
+          div.className = 'ev-stderr';
+          div.textContent = ev.text || '';
+          els.timeline.appendChild(div);
+        }
+        registerNode(nodeKey, div);
+        continue;
       }
-      if (div.dataset.textLen !== String(text.length)) {
-        div.innerHTML = renderSimpleMarkdown(text);
-        div.dataset.textLen = String(text.length);
-      }
-      continue;
-    }
 
-    if (ev.kind === 'stderr') {
-      const nodeKey = `stderr:${ev.seq}`;
-      seenKeys.add(nodeKey);
-      let div = timelineNodes.get(nodeKey);
-      if (!div) {
-        div = document.createElement('div');
-        div.className = 'ev-stderr';
-        div.textContent = ev.text || '';
-        timelineNodes.set(nodeKey, div);
-        els.timeline.appendChild(div);
-      }
-      continue;
-    }
-
-    if (ev.kind === 'result') {
-      const nodeKey = `result:${ev.seq}`;
-      seenKeys.add(nodeKey);
-      let div = timelineNodes.get(nodeKey);
-      if (!div) {
-        div = document.createElement('div');
-        div.className = 'ev-result' + (ev.isError ? ' error' : '');
-        div.innerHTML = `
-          <span>${ev.isError ? '❌ ' : '✅ '}${escapeHtml(ev.text || (ev.isError ? '执行失败' : '已完成'))}</span>
-          <span>${ev.numTurns || 0} 轮 · ${formatDuration(ev.durationMs)}</span>
-        `;
-        timelineNodes.set(nodeKey, div);
-        els.timeline.appendChild(div);
+      if (ev.kind === 'result') {
+        const nodeKey = `${run.id}:result:${ev.seq}`;
+        let div = timelineNodes.get(nodeKey);
+        if (!div) {
+          div = document.createElement('div');
+          div.className = 'ev-result' + (ev.isError ? ' error' : '');
+          div.innerHTML = `
+            <span>${ev.isError ? '❌ ' : '✅ '}${escapeHtml(ev.text || (ev.isError ? '执行失败' : '已完成'))}</span>
+            <span>${ev.numTurns || 0} 轮 · ${formatDuration(ev.durationMs)}</span>
+          `;
+          els.timeline.appendChild(div);
+        }
+        registerNode(nodeKey, div);
       }
     }
   }
 
-  // Remove any stale nodes no longer in current run events
+  // Remove any stale nodes no longer in current thread
   for (const [k, node] of timelineNodes) {
     if (!seenKeys.has(k)) {
       node.remove();
@@ -1329,12 +1531,192 @@ function renderTimeline() {
     }
   }
 
-  if (wasAtBottom && switchedRun) {
+  // Keep DOM strictly in chronological thread order (handles async hydration of earlier turns)
+  for (let i = 0; i < orderedKeys.length; i++) {
+    const node = timelineNodes.get(orderedKeys[i]);
+    if (node && els.timeline.children[i] !== node) {
+      els.timeline.insertBefore(node, els.timeline.children[i] || null);
+    }
+  }
+
+  if (wasAtBottom && switchedThread) {
     els.timeline.scrollTop = els.timeline.scrollHeight;
   } else if (wasAtBottom && !els.timeline.querySelector('.ev-thinking.open:hover, .ev-tool.open:hover')) {
     els.timeline.scrollTop = els.timeline.scrollHeight;
   }
+  renderTimelineNav();
 }
+
+// ---------------------------------------------------------------------------
+// Right-side Antigravity-style quick-jump scrubber rail
+// ---------------------------------------------------------------------------
+
+let navItems = [];
+let navTickEls = [];
+let navRenderedSig = '';
+let navHoverIdx = -1;
+
+function navSnippet(text, fallback = '') {
+  const clean = String(text || '')
+    .replace(/[`*_#>\r]+/g, ' ')
+    .split('\n')
+    .map((l) => l.trim())
+    .find(Boolean);
+  if (!clean) return fallback;
+  return clean.length > 52 ? clean.slice(0, 52) + '…' : clean;
+}
+
+function collectTimelineNavItems(thread) {
+  if (!thread || !thread.runs.length) return [];
+  return thread.runs.map((r) => {
+    const rawText = r.title || r.prompt || '';
+    return {
+      key: `run:${r.id}`,
+      nodeKey: `${r.id}:prompt`,
+      runId: r.id,
+      title: navSnippet(rawText, r.source === 'antigravity' ? 'Antigravity 派发任务单' : '你的指令'),
+      ts: r.createdAt || 0,
+    };
+  });
+}
+
+function setTimelineNavHover(idx) {
+  navHoverIdx = idx;
+  if (!els.timelineNav || !els.timelineNavTooltip) return;
+
+  for (let i = 0; i < navTickEls.length; i++) {
+    const el = navTickEls[i];
+    if (idx < 0) {
+      el.removeAttribute('data-wave');
+    } else {
+      const dist = Math.abs(i - idx);
+      if (dist <= 2) el.dataset.wave = String(dist);
+      else el.removeAttribute('data-wave');
+    }
+  }
+
+  if (idx < 0 || !navItems[idx] || !navTickEls[idx]) {
+    els.timelineNavTooltip.classList.remove('show');
+    return;
+  }
+
+  const item = navItems[idx];
+  const timeStr = formatTime(item.ts);
+  els.timelineNavTipTitle.textContent = item.title;
+  els.timelineNavTipMeta.textContent = `#${idx + 1}${timeStr ? ` · ${timeStr}` : ''}`;
+  els.timelineNavTooltip.classList.add('show');
+
+  const stageRect = els.timelineStage.getBoundingClientRect();
+  const tickRect = navTickEls[idx].getBoundingClientRect();
+  const tipH = els.timelineNavTooltip.offsetHeight || 44;
+  const centerY = tickRect.top + tickRect.height / 2 - stageRect.top;
+  const clampedTop = Math.max(8, Math.min(stageRect.height - tipH - 8, centerY - tipH / 2));
+  els.timelineNavTooltip.style.top = `${Math.round(clampedTop)}px`;
+}
+
+function updateActiveTimelineNavTick() {
+  if (!navTickEls.length || !els.timeline) return;
+  const scroller = els.timeline;
+  const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
+  const pivot = scroller.scrollTop + Math.min(140, scroller.clientHeight * 0.35);
+
+  let activeIdx = 0;
+  for (let i = 0; i < navItems.length; i++) {
+    const node = timelineNodes.get(navItems[i].nodeKey);
+    if (node && node.offsetTop <= pivot) {
+      activeIdx = i;
+    }
+  }
+  if (atBottom && navItems.length > 0) activeIdx = navItems.length - 1;
+
+  for (let i = 0; i < navTickEls.length; i++) {
+    navTickEls[i].classList.toggle('is-active', i === activeIdx);
+  }
+}
+
+function jumpToTimelineNavItem(item) {
+  if (!item || !item.nodeKey) return;
+  const target = timelineNodes.get(item.nodeKey);
+  if (!target) return;
+  state.stickToBottom = false;
+  const top = Math.max(0, target.offsetTop - 12);
+  els.timeline.scrollTo({ top, behavior: 'smooth' });
+  target.classList.remove('tnav-flash');
+  void target.offsetWidth;
+  target.classList.add('tnav-flash');
+  setTimeout(() => target.classList.remove('tnav-flash'), 950);
+}
+
+function renderTimelineNav() {
+  if (!els.timelineStage || !els.timelineNav) return;
+  const thread = getActiveThread();
+  const nextItems = collectTimelineNavItems(thread);
+
+  if (!thread || !nextItems.length) {
+    els.timelineStage.classList.remove('has-nav');
+    if (navRenderedSig !== '') {
+      navRenderedSig = '';
+      navItems = [];
+      navTickEls = [];
+      els.timelineNav.innerHTML = '';
+      setTimelineNavHover(-1);
+    }
+    return;
+  }
+
+  els.timelineStage.classList.add('has-nav');
+  els.timelineNav.classList.toggle('dense', nextItems.length > 20);
+
+  const sig = `${thread.key}|${nextItems.map((it) => `${it.key}:${it.title}`).join('|')}`;
+  navItems = nextItems;
+  if (sig !== navRenderedSig) {
+    navRenderedSig = sig;
+    const prevHover = navHoverIdx;
+    els.timelineNav.innerHTML = '';
+    navTickEls = nextItems.map((it, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tnav-tick';
+      btn.setAttribute('aria-label', `#${idx + 1} ${it.title}`);
+      btn.innerHTML = '<span class="tnav-bar"></span>';
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        jumpToTimelineNavItem(navItems[idx]);
+      });
+      btn.addEventListener('focus', () => setTimelineNavHover(idx));
+      btn.addEventListener('blur', () => {
+        if (navHoverIdx === idx) setTimelineNavHover(-1);
+      });
+      els.timelineNav.appendChild(btn);
+      return btn;
+    });
+    if (prevHover >= 0 && prevHover < navTickEls.length) {
+      setTimelineNavHover(prevHover);
+    } else {
+      setTimelineNavHover(-1);
+    }
+  }
+  updateActiveTimelineNavTick();
+}
+
+els.timelineNav?.addEventListener('mousemove', (e) => {
+  if (!navTickEls.length) return;
+  let closest = -1;
+  let bestDist = Infinity;
+  for (let i = 0; i < navTickEls.length; i++) {
+    const r = navTickEls[i].getBoundingClientRect();
+    const d = Math.abs(e.clientY - (r.top + r.height / 2));
+    if (d < bestDist) {
+      bestDist = d;
+      closest = i;
+    }
+  }
+  if (closest !== navHoverIdx) setTimelineNavHover(closest);
+});
+
+els.timelineNav?.addEventListener('mouseleave', () => {
+  setTimelineNavHover(-1);
+});
 
 function renderAll() {
   renderEngineChrome();
@@ -1857,7 +2239,8 @@ async function submitPrompt() {
   const text = els.promptInput.value.trim();
   if (!text && state.attachments.length === 0) return;
 
-  const run = !state.isNewDraft ? state.activeRun : null;
+  const thread = getActiveThread();
+  const run = thread?.latestRun || (!state.isNewDraft ? state.activeRun : null);
   const resumeSessionId =
     run && run.sessionId && run.status !== 'running' && els.chkResume.checked ? run.sessionId : undefined;
 
@@ -1872,7 +2255,6 @@ async function submitPrompt() {
   renderAttachments();
   state.isNewDraft = false;
   state.stickToBottom = true;
-  state.promptExpanded = false;
 
   try {
     const payload = await callServer('app_start_run', {
@@ -2064,7 +2446,7 @@ els.btnModePicker.addEventListener('click', (e) => {
 els.btnReloadModels.addEventListener('click', async (e) => {
   e.stopPropagation();
   const payload = await callServer('app_reload_models', { provider: state.activeProvider });
-  applyPayload(payload);
+  applyConfigResponse(payload);
   showToast(`已重新读取 ${providerDef().label} 模型列表`);
 });
 
