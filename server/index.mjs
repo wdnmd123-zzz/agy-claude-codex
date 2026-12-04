@@ -746,6 +746,16 @@ function buildEffectivePrompt(userPrompt, attachments) {
 // Run store persistence & summaries
 // ---------------------------------------------------------------------------
 
+function recomputeLatestRunId() {
+  let best = null;
+  for (const run of runs.values()) {
+    if (run.archived) continue;
+    if (!best || (run.createdAt || 0) > (best.createdAt || 0)) best = run;
+  }
+  latestRunId = best?.id || null;
+  return latestRunId;
+}
+
 function loadPersistedRuns() {
   try {
     const files = fs.readdirSync(RUNS_DIR).filter((f) => f.endsWith('.json'));
@@ -761,6 +771,8 @@ function loadPersistedRuns() {
           }
           // Legacy runs predate the multi-provider merge and were all Claude Code.
           if (!isProviderId(data.provider)) data.provider = 'claude';
+          data.archived = Boolean(data.archived);
+          data.archivedAt = data.archived ? data.archivedAt || data.finishedAt || data.createdAt || null : null;
           data.revision = globalRevision;
           loaded.push(data);
         }
@@ -768,13 +780,18 @@ function loadPersistedRuns() {
         // skip corrupted file
       }
     }
-    loaded.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    for (const item of loaded.slice(0, 40)) {
+    const activeLoaded = loaded
+      .filter((item) => !item.archived)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      .slice(0, 60);
+    const archivedLoaded = loaded
+      .filter((item) => item.archived)
+      .sort((a, b) => (b.archivedAt || b.createdAt || 0) - (a.archivedAt || a.createdAt || 0))
+      .slice(0, 100);
+    for (const item of [...activeLoaded, ...archivedLoaded]) {
       runs.set(item.id, item);
     }
-    if (loaded.length > 0) {
-      latestRunId = loaded[0].id;
-    }
+    recomputeLatestRunId();
   } catch {
     // ignore
   }
@@ -785,6 +802,7 @@ loadPersistedRuns();
 function latestRunIdForProvider(providerId) {
   let best = null;
   for (const run of runs.values()) {
+    if (run.archived) continue;
     if (run.provider !== providerId) continue;
     if (!best || (run.createdAt || 0) > (best.createdAt || 0)) best = run;
   }
@@ -873,6 +891,19 @@ function startRun({
       .slice(0, 48) ||
     (providerId === 'codex' ? 'Codex 任务' : 'Claude Code 任务');
 
+  // Resuming an archived session brings the whole thread back into active history
+  // so earlier turns and the new turn stay together in one conversation.
+  if (resumeSessionId) {
+    for (const prev of runs.values()) {
+      if (prev.archived && prev.provider === providerId && prev.sessionId === resumeSessionId) {
+        prev.archived = false;
+        prev.archivedAt = null;
+        bumpRevision(prev);
+        persistRunNow(prev);
+      }
+    }
+  }
+
   const run = {
     id: runId,
     provider: providerId,
@@ -887,6 +918,8 @@ function startRun({
     permissionMode: effMode,
     resumeFrom: resumeSessionId || null,
     sessionId: resumeSessionId || null,
+    archived: false,
+    archivedAt: null,
     status: 'running',
     liveStatus: providerId === 'codex' ? '正在启动 Codex...' : '正在启动 Claude Code...',
     createdAt: Date.now(),
@@ -1095,11 +1128,69 @@ function deleteRun(runId) {
     // ignore
   }
   if (latestRunId === runId) {
-    const remaining = Array.from(runs.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    latestRunId = remaining[0]?.id || null;
+    recomputeLatestRunId();
   }
   globalRevision += 1;
   return { ok: true };
+}
+
+function setRunsArchived(rawRunIds, archived) {
+  const seedIds = Array.isArray(rawRunIds)
+    ? rawRunIds.filter((id) => typeof id === 'string' && id.trim())
+    : typeof rawRunIds === 'string' && rawRunIds.trim()
+    ? [rawRunIds.trim()]
+    : [];
+  if (seedIds.length === 0) {
+    return { ok: false, updatedIds: [] };
+  }
+
+  const targetRuns = new Map();
+  const sessionKeys = new Set();
+  for (const id of seedIds) {
+    const run = runs.get(id);
+    if (!run) continue;
+    targetRuns.set(run.id, run);
+    if (run.sessionId) {
+      sessionKeys.add(`${run.provider || 'claude'}:${run.sessionId}`);
+    }
+  }
+  if (sessionKeys.size > 0) {
+    for (const run of runs.values()) {
+      if (run.sessionId && sessionKeys.has(`${run.provider || 'claude'}:${run.sessionId}`)) {
+        targetRuns.set(run.id, run);
+      }
+    }
+  }
+  if (targetRuns.size === 0) {
+    return { ok: false, updatedIds: [] };
+  }
+
+  const nextArchived = Boolean(archived);
+  if (nextArchived) {
+    for (const run of targetRuns.values()) {
+      if (run.status === 'running') {
+        throw new Error('运行中的对话暂不可归档，请等待完成或先停止');
+      }
+    }
+  }
+
+  const now = Date.now();
+  const updatedIds = [];
+  for (const run of targetRuns.values()) {
+    const wasArchived = Boolean(run.archived);
+    if (wasArchived === nextArchived) continue;
+    run.archived = nextArchived;
+    run.archivedAt = nextArchived ? now : null;
+    bumpRevision(run);
+    persistRunNow(run);
+    updatedIds.push(run.id);
+  }
+
+  recomputeLatestRunId();
+  if (updatedIds.length > 0) {
+    globalRevision += 1;
+  }
+  return { ok: true, updatedIds };
 }
 
 function summarizeRun(run) {
@@ -1113,6 +1204,8 @@ function summarizeRun(run) {
     effort: run.effort,
     permissionMode: run.permissionMode,
     sessionId: run.sessionId,
+    archived: Boolean(run.archived),
+    archivedAt: run.archived ? run.archivedAt || null : null,
     status: run.status,
     liveStatus: run.liveStatus,
     createdAt: run.createdAt,
@@ -1143,8 +1236,17 @@ function serializeFullRun(run) {
 
 function listRunSummaries() {
   return Array.from(runs.values())
+    .filter((run) => !run.archived)
     .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-    .slice(0, 30)
+    .slice(0, 40)
+    .map(summarizeRun);
+}
+
+function listArchivedRunSummaries() {
+  return Array.from(runs.values())
+    .filter((run) => Boolean(run.archived))
+    .sort((a, b) => (b.archivedAt || b.createdAt || 0) - (a.archivedAt || a.createdAt || 0))
+    .slice(0, 100)
     .map(summarizeRun);
 }
 
@@ -1604,8 +1706,28 @@ const TOOLS = [
       type: 'object',
       properties: {
         runId: { type: 'string' },
+        keepSelectedRunId: { type: 'string' },
       },
       required: ['runId'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_archive_runs',
+    title: 'App Archive Runs',
+    description: 'Archive or unarchive one or more runs (and all runs sharing the same conversation session).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runIds: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        runId: { type: 'string' },
+        archived: { type: 'boolean' },
+        keepSelectedRunId: { type: 'string' },
+      },
+      required: ['archived'],
     },
     _meta: APP_ONLY_META,
   },
@@ -1766,6 +1888,7 @@ function buildUiPayload(selectedRunId, convId = '') {
     availableModels: discoveredSettings[activeProvider]?.availableModels || [],
     skills: providerSkills(activeProvider, resolvedConfig.effectiveCwd),
     runs: listRunSummaries(),
+    archivedRuns: listArchivedRunSummaries(),
     activeRun,
     latestRunId,
     latestRunIds: latestRunIdsByProvider(),
@@ -2093,11 +2216,44 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
 
   if (name === 'app_delete_run') {
     deleteRun(args.runId);
-    const payload = buildUiPayload(null, convId);
+    const keepId =
+      typeof args.keepSelectedRunId === 'string' && runs.has(args.keepSelectedRunId)
+        ? args.keepSelectedRunId
+        : null;
+    const payload = buildUiPayload(keepId, convId);
     return {
       content: [{ type: 'text', text: 'deleted' }],
       structuredContent: payload,
     };
+  }
+
+  if (name === 'app_archive_runs') {
+    const ids = Array.isArray(args.runIds)
+      ? args.runIds
+      : typeof args.runId === 'string' && args.runId.trim()
+      ? [args.runId.trim()]
+      : [];
+    const archived = Boolean(args.archived);
+    try {
+      const res = setRunsArchived(ids, archived);
+      const keepId =
+        typeof args.keepSelectedRunId === 'string' && runs.has(args.keepSelectedRunId)
+          ? args.keepSelectedRunId
+          : null;
+      const payload = buildUiPayload(keepId, convId);
+      return {
+        content: [{ type: 'text', text: archived ? 'archived' : 'unarchived' }],
+        structuredContent: {
+          ...payload,
+          updatedIds: res.updatedIds,
+        },
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: err?.message || (archived ? '归档失败' : '取消归档失败') }],
+      };
+    }
   }
 
   if (name === 'app_get_plugin_status') {

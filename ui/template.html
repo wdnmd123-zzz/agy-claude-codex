@@ -507,6 +507,30 @@
       padding: 0;
     }
 
+    /* History button: a quiet pulse dot tells the user a background task is alive
+       even after they switch to a new conversation. */
+    #btnHistory {
+      position: relative;
+    }
+
+    #btnHistory.has-running {
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+
+    #btnHistory.has-running::after {
+      content: '';
+      position: absolute;
+      top: -2px;
+      right: -2px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 0 1.5px var(--ios-bar-bg), 0 0 7px rgba(var(--accent-rgb), 0.7);
+      animation: historyBtnPulse 1.6s ease-in-out infinite;
+    }
+
     /* iOS Floating Frosted Settings Sheet */
     .settings-drawer {
       position: absolute;
@@ -514,6 +538,7 @@
       right: 10px;
       left: 10px;
       max-width: 400px;
+      max-height: calc(100vh - 64px);
       margin-left: auto;
       background: var(--ios-sheet-bg);
       backdrop-filter: saturate(190%) blur(28px);
@@ -530,6 +555,214 @@
     .settings-drawer.open {
       display: flex;
       animation: iosSheetIn 0.22s var(--ios-spring);
+    }
+
+    .settings-view {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      max-height: inherit;
+      overflow: hidden;
+    }
+
+    .settings-drawer[data-view="archive"] #settingsMainView {
+      display: none;
+    }
+
+    .settings-drawer:not([data-view="archive"]) #settingsArchiveView {
+      display: none;
+    }
+
+    .archive-entry-section {
+      border-top: 0.5px solid var(--ios-hairline);
+      padding-top: 10px;
+      margin-top: 2px;
+    }
+
+    .archive-entry-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8.5px 10px;
+      border-radius: 11px;
+      border: 0.5px solid var(--ios-hairline-soft);
+      background: var(--ios-fill-tertiary);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      box-shadow: var(--ios-specular);
+      transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s var(--ios-spring);
+    }
+
+    .archive-entry-btn:hover {
+      background: var(--ios-fill-secondary);
+      border-color: var(--ios-hairline);
+    }
+
+    .archive-entry-btn:active {
+      transform: scale(0.985);
+    }
+
+    .archive-entry-left,
+    .archive-entry-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .archive-entry-icon {
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .archive-count-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 20px;
+      height: 18px;
+      padding: 0 6px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-secondary);
+      background: var(--ios-fill-secondary);
+    }
+
+    .archive-count-pill.has-items {
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .archive-chevron {
+      color: var(--text-tertiary);
+      flex-shrink: 0;
+    }
+
+    .settings-archive-header {
+      justify-content: flex-start;
+      gap: 8px;
+      padding: 8px 12px;
+    }
+
+    .settings-back-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 3.5px 8px 3.5px 5px;
+      border-radius: 999px;
+      border: 0.5px solid var(--ios-hairline-soft);
+      background: var(--ios-fill-tertiary);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, transform 0.12s var(--ios-spring);
+    }
+
+    .settings-back-btn:hover {
+      background: var(--ios-fill-secondary);
+      color: var(--text-primary);
+    }
+
+    .settings-back-btn:active {
+      transform: scale(0.95);
+    }
+
+    .settings-archive-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+
+    .archive-list {
+      --history-item-h: 56px;
+      --history-item-gap: 4px;
+      padding: 8px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      max-height: min(calc(var(--history-item-h) * 5 + var(--history-item-gap) * 4 + 17px), calc(100vh - 122px));
+    }
+
+    /* Sits inside the 16px-radius settings sheet; keep the thumb clear of the bottom arc. */
+    .archive-list::-webkit-scrollbar-track {
+      margin-block: 8px;
+    }
+
+    .archive-empty {
+      padding: 24px 14px;
+      text-align: center;
+      color: var(--text-tertiary);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    .archive-empty-sub {
+      margin-top: 4px;
+      font-size: 11px;
+      opacity: 0.8;
+    }
+
+    .archived-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 9px;
+      border-radius: 10px;
+      background: var(--ios-fill-tertiary);
+      border: 0.5px solid var(--ios-hairline-soft);
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .archived-banner-text {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .archived-banner-text svg {
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .archived-banner-btn {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 0.5px solid var(--accent-border);
+      border-radius: 999px;
+      padding: 2px 9px;
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 0.14s ease, transform 0.12s var(--ios-spring);
+    }
+
+    .archived-banner-btn:hover {
+      background: rgba(var(--accent-rgb), 0.24);
+    }
+
+    .archived-banner-btn:active {
+      transform: scale(0.95);
     }
 
     .settings-row {
@@ -643,7 +876,7 @@
       top: 48px;
       left: 10px;
       right: 10px;
-      max-height: min(calc(var(--history-item-h) * 4 + var(--history-item-gap) * 3 + 17px), 62vh);
+      max-height: min(calc(var(--history-item-h) * 5 + var(--history-item-gap) * 4 + 17px), 72vh);
       overflow-y: auto;
       overscroll-behavior: contain;
       background: var(--ios-sheet-bg);
@@ -662,19 +895,25 @@
       animation: iosSheetIn 0.22s var(--ios-spring);
     }
 
+    /* 16px corner radius: inset the track so the thumb never gets clipped at either end. */
+    .history-drawer::-webkit-scrollbar-track {
+      margin-block: 10px;
+    }
+
     .history-item {
+      position: relative;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
       height: var(--history-item-h, 56px);
-      padding: 9px 11px;
+      padding: 8px 10px;
       border-radius: 12px;
       cursor: pointer;
-      border: 0.5px solid transparent;
+      border: 1.5px solid transparent;
       margin-bottom: var(--history-item-gap, 4px);
       box-sizing: border-box;
-      transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s var(--ios-spring);
+      transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, transform 0.12s var(--ios-spring);
     }
 
     .history-item:last-child { margin-bottom: 0; }
@@ -687,9 +926,209 @@
       transform: scale(0.99);
     }
 
+    /* Visual grammar (orthogonal states):
+       - Selected = crisp high-contrast neutral focus border (never colored gradient)
+       - Running  = borderless engine-tinted gradient + living sheen + badge
+       - Both     = engine gradient + crisp focus border */
     .history-item.selected {
-      background: var(--accent-soft);
-      border-color: var(--accent-border);
+      background: rgba(255, 255, 255, 0.075);
+      border-color: rgba(255, 255, 255, 0.42);
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.24);
+    }
+
+    :root[data-theme="light"] .history-item.selected {
+      background: rgba(60, 60, 67, 0.065);
+      border-color: rgba(28, 28, 30, 0.34);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.07);
+    }
+
+    /* A conversation still running in the background — borderless engine-tinted gradient
+       with a gentle living sheen, never affected by which engine is currently active. */
+    .history-item.is-running {
+      --run-color: #e68866;
+      --run-color-rgb: 217, 119, 87;
+      overflow: hidden;
+      isolation: isolate;
+      background: linear-gradient(
+        108deg,
+        rgba(217, 119, 87, 0.26) 0%,
+        rgba(245, 162, 112, 0.14) 48%,
+        rgba(217, 119, 87, 0.05) 100%
+      );
+      border-color: transparent;
+      box-shadow: inset 0 0.5px 0 rgba(255, 224, 210, 0.16);
+    }
+
+    .history-item.is-running[data-engine="codex"] {
+      --run-color: #56ccf8;
+      --run-color-rgb: 56, 189, 248;
+      background: linear-gradient(
+        108deg,
+        rgba(56, 189, 248, 0.25) 0%,
+        rgba(105, 128, 255, 0.14) 54%,
+        rgba(56, 189, 248, 0.05) 100%
+      );
+      border-color: transparent;
+      box-shadow: inset 0 0.5px 0 rgba(210, 242, 255, 0.16);
+    }
+
+    .history-item.is-running::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      background: linear-gradient(
+        105deg,
+        transparent 18%,
+        rgba(var(--run-color-rgb), 0.16) 46%,
+        rgba(255, 255, 255, 0.09) 52%,
+        rgba(var(--run-color-rgb), 0.12) 58%,
+        transparent 82%
+      );
+      transform: translateX(-120%);
+      animation: historyRunSheen 3.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+
+    .history-item.is-running > * {
+      position: relative;
+      z-index: 1;
+    }
+
+    .history-item.is-running:hover {
+      background: linear-gradient(
+        108deg,
+        rgba(217, 119, 87, 0.32) 0%,
+        rgba(245, 162, 112, 0.19) 48%,
+        rgba(217, 119, 87, 0.09) 100%
+      );
+    }
+
+    .history-item.is-running[data-engine="codex"]:hover {
+      background: linear-gradient(
+        108deg,
+        rgba(56, 189, 248, 0.31) 0%,
+        rgba(105, 128, 255, 0.19) 54%,
+        rgba(56, 189, 248, 0.09) 100%
+      );
+    }
+
+    /* Selected + running: engine gradient + crisp focus border */
+    .history-item.is-running.selected {
+      background: linear-gradient(
+        108deg,
+        rgba(217, 119, 87, 0.33) 0%,
+        rgba(245, 162, 112, 0.2) 50%,
+        rgba(217, 119, 87, 0.09) 100%
+      );
+      border-color: rgba(255, 255, 255, 0.58);
+      box-shadow: 0 4px 16px rgba(var(--run-color-rgb), 0.22);
+    }
+
+    .history-item.is-running[data-engine="codex"].selected {
+      background: linear-gradient(
+        108deg,
+        rgba(56, 189, 248, 0.31) 0%,
+        rgba(105, 128, 255, 0.2) 54%,
+        rgba(56, 189, 248, 0.09) 100%
+      );
+      border-color: rgba(255, 255, 255, 0.58);
+      box-shadow: 0 4px 16px rgba(var(--run-color-rgb), 0.22);
+    }
+
+    :root[data-theme="light"] .history-item.is-running {
+      --run-color: #c2522d;
+      --run-color-rgb: 200, 93, 56;
+      background: linear-gradient(
+        108deg,
+        rgba(234, 118, 72, 0.22) 0%,
+        rgba(251, 178, 128, 0.15) 50%,
+        rgba(255, 241, 232, 0.65) 100%
+      );
+      border-color: transparent;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
+    }
+
+    :root[data-theme="light"] .history-item.is-running[data-engine="codex"] {
+      --run-color: #0277b6;
+      --run-color-rgb: 2, 132, 199;
+      background: linear-gradient(
+        108deg,
+        rgba(14, 165, 233, 0.21) 0%,
+        rgba(99, 102, 241, 0.11) 54%,
+        rgba(239, 248, 255, 0.7) 100%
+      );
+      border-color: transparent;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.82);
+    }
+
+    :root[data-theme="light"] .history-item.is-running::before {
+      background: linear-gradient(
+        105deg,
+        transparent 18%,
+        rgba(255, 255, 255, 0.45) 48%,
+        rgba(var(--run-color-rgb), 0.1) 56%,
+        transparent 82%
+      );
+    }
+
+    :root[data-theme="light"] .history-item.is-running:hover {
+      background: linear-gradient(
+        108deg,
+        rgba(234, 118, 72, 0.28) 0%,
+        rgba(251, 178, 128, 0.2) 50%,
+        rgba(255, 238, 226, 0.74) 100%
+      );
+    }
+
+    :root[data-theme="light"] .history-item.is-running[data-engine="codex"]:hover {
+      background: linear-gradient(
+        108deg,
+        rgba(14, 165, 233, 0.27) 0%,
+        rgba(99, 102, 241, 0.15) 54%,
+        rgba(232, 245, 255, 0.8) 100%
+      );
+    }
+
+    :root[data-theme="light"] .history-item.is-running.selected {
+      background: linear-gradient(
+        108deg,
+        rgba(234, 118, 72, 0.29) 0%,
+        rgba(251, 178, 128, 0.21) 50%,
+        rgba(255, 234, 220, 0.76) 100%
+      );
+      border-color: rgba(28, 28, 30, 0.46);
+      box-shadow: 0 3px 12px rgba(var(--run-color-rgb), 0.16);
+    }
+
+    :root[data-theme="light"] .history-item.is-running[data-engine="codex"].selected {
+      background: linear-gradient(
+        108deg,
+        rgba(14, 165, 233, 0.27) 0%,
+        rgba(99, 102, 241, 0.16) 54%,
+        rgba(226, 242, 255, 0.8) 100%
+      );
+      border-color: rgba(28, 28, 30, 0.46);
+      box-shadow: 0 3px 12px rgba(var(--run-color-rgb), 0.16);
+    }
+
+    @keyframes historyRunSheen {
+      0% { transform: translateX(-120%); }
+      55%, 100% { transform: translateX(130%); }
+    }
+
+    @keyframes historyDotPing {
+      0% { transform: scale(1); opacity: 0.55; }
+      70%, 100% { transform: scale(2.6); opacity: 0; }
+    }
+
+    @keyframes historyBtnPulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(0.72); opacity: 0.55; }
+    }
+
+    @keyframes historySpin {
+      to { transform: rotate(360deg); }
     }
 
     .history-meta {
@@ -701,13 +1140,89 @@
       font-weight: 500;
       line-height: 18px;
       height: 18px;
+      min-width: 0;
       letter-spacing: -0.01em;
       white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      overflow: visible;
       display: flex;
       align-items: center;
       gap: 6px;
+    }
+
+    .history-item-title {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .history-status-dot {
+      position: relative;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--danger);
+    }
+
+    .history-status-dot.completed { background: var(--success); }
+    .history-status-dot.stopped { background: var(--warning); }
+    .history-status-dot.failed { background: var(--danger); }
+
+    .history-status-dot.running {
+      background: var(--run-color, var(--accent));
+    }
+
+    .history-status-dot.running::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      background: var(--run-color, var(--accent));
+      animation: historyDotPing 1.8s var(--ios-spring) infinite;
+    }
+
+    .history-right {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .history-running-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px 2px 5px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      color: var(--run-color, var(--accent));
+      background: rgba(var(--run-color-rgb, var(--accent-rgb)), 0.14);
+      box-shadow: inset 0 0 0 0.5px rgba(var(--run-color-rgb, var(--accent-rgb)), 0.32);
+    }
+
+    :root[data-theme="light"] .history-running-badge {
+      background: rgba(255, 255, 255, 0.78);
+      box-shadow: inset 0 0 0 0.5px rgba(var(--run-color-rgb, var(--accent-rgb)), 0.38);
+    }
+
+    .history-running-spinner {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(var(--run-color-rgb, var(--accent-rgb)), 0.3);
+      border-top-color: var(--run-color, var(--accent));
+      animation: historySpin 0.8s linear infinite;
+    }
+
+    .history-live-dur {
+      color: var(--run-color, var(--accent));
+      font-variant-numeric: tabular-nums;
+      font-weight: 500;
     }
 
     .history-sub {
@@ -782,7 +1297,9 @@
     :root[data-theme="light"] .source-tag.engine-claude { color: #c85d38; }
     :root[data-theme="light"] .source-tag.engine-codex { color: #0284c7; }
 
-    .icon-del {
+    .icon-del,
+    .icon-archive,
+    .icon-unarchive {
       background: transparent;
       border: none;
       color: var(--text-tertiary);
@@ -794,12 +1311,29 @@
       justify-content: center;
       border-radius: 999px;
       font-size: 14px;
-      transition: background 0.14s ease, color 0.14s ease;
+      padding: 0;
+      transition: background 0.14s ease, color 0.14s ease, transform 0.12s var(--ios-spring);
     }
 
     .icon-del:hover {
       color: var(--danger);
       background: rgba(255, 69, 58, 0.14);
+    }
+
+    .icon-archive:hover {
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .icon-unarchive:hover {
+      color: var(--success);
+      background: rgba(48, 209, 88, 0.15);
+    }
+
+    .icon-del:active,
+    .icon-archive:active,
+    .icon-unarchive:active {
+      transform: scale(0.9);
     }
 
     /* Run Info Strip */
@@ -1504,9 +2038,16 @@
       display: none;
       flex-wrap: wrap;
       gap: 6px;
-      padding: 9px 12px 2px;
+      /* Top/right breathing room lives on the box so the scrollbar clears the
+         20px top-right arc; right inset 5px => arc depth only ~6.8px at y=8px. */
+      margin: 8px 5px 0 0;
+      padding: 2px 7px 2px 12px;
       max-height: 92px;
       overflow-y: auto;
+    }
+
+    .composer-attachments::-webkit-scrollbar-track {
+      margin-block: 2px;
     }
 
     .composer-attachments.has-items {
@@ -1644,8 +2185,16 @@
 
     .composer-editor-wrap {
       position: relative;
-      width: 100%;
+      /* Auto block width + margins (never width:100% with margin-right, that overflows).
+         The 10px top / 5px right insets move the textarea's native scrollbar out of the
+         20px top-right arc (at x=5px the arc is only ~6.8px deep). */
+      margin: 10px 5px 0 0;
       display: block;
+    }
+
+    /* Attachments already provide the visual gap, so keep the editor snug beneath them. */
+    .composer-attachments.has-items + .composer-editor-wrap {
+      margin-top: 2px;
     }
 
     .composer-highlight,
@@ -1662,7 +2211,9 @@
       white-space: pre-wrap;
       overflow-wrap: break-word;
       word-break: break-word;
-      padding: 11px 14px 8px;
+      /* Top/right insets moved to .composer-editor-wrap's margins, so the shared
+         text box keeps 14px left and 5+9=14px right visual breathing room. */
+      padding: 2px 9px 8px 14px;
       margin: 0;
       border: none;
       box-sizing: border-box;
@@ -1687,8 +2238,9 @@
       z-index: 2;
       display: block;
       width: 100%;
-      min-height: 58px;
-      max-height: 140px;
+      /* 50 + 10px wrap margin-top = the old 60px outer height; 130 + 10 = old 140px cap. */
+      min-height: 50px;
+      max-height: 130px;
       resize: none;
       outline: none;
       background: transparent;
@@ -1701,6 +2253,12 @@
     .composer-textarea::placeholder {
       color: var(--text-tertiary);
       -webkit-text-fill-color: var(--text-tertiary);
+    }
+
+    /* Thin native scrollbar: keep its rounded ends off the box's bottom divider
+       and inside the top-right arc cleared by the editor-wrap insets. */
+    .composer-textarea::-webkit-scrollbar-track {
+      margin-block: 2px;
     }
 
     .composer-textarea::selection {
@@ -1901,6 +2459,13 @@
       display: flex;
       flex-direction: column;
       gap: 11px;
+      overflow-y: auto;
+      min-height: 0;
+    }
+
+    /* Scrolls inside the 16px-radius settings sheet; clear its bottom arc. */
+    .extra-section::-webkit-scrollbar-track {
+      margin-block: 8px;
     }
 
     .extra-label {
@@ -1950,6 +2515,11 @@
       max-height: 244px;
       overflow-y: auto;
       padding: 6px;
+    }
+
+    /* The list is the last child of a 16px-radius popover; inset the track's bottom end. */
+    .popover-list::-webkit-scrollbar-track {
+      margin-block: 6px;
     }
 
     .popover-item {
@@ -2475,42 +3045,68 @@
     <div id="historyDrawer" class="history-drawer"></div>
 
     <!-- Settings Drawer (Header gear icon) -->
-    <div id="settingsDrawer" class="settings-drawer">
-      <div class="popover-header">
-        <span>工作目录与会话设置</span>
-      </div>
-      <div class="extra-section">
-        <div class="engine-switch">
-          <div class="engine-switch-label">执行引擎</div>
-          <div id="engineSegmented" class="engine-segmented" role="group" aria-label="执行引擎">
-            <button id="btnEngineClaude" class="engine-seg-btn" data-engine="claude" type="button"><span class="engine-dot"></span>Claude Code</button>
-            <button id="btnEngineCodex" class="engine-seg-btn" data-engine="codex" type="button"><span class="engine-dot"></span>Codex</button>
-          </div>
+    <div id="settingsDrawer" class="settings-drawer" data-view="main">
+      <div id="settingsMainView" class="settings-view">
+        <div class="popover-header">
+          <span>工作目录与会话设置</span>
         </div>
-        <div>
-          <label class="resume-toggle" style="margin-bottom:4px;">
-            <input id="chkFollowCwd" type="checkbox" checked />
-            <span>自动跟随当前对话工作目录</span>
+        <div class="extra-section">
+          <div class="engine-switch">
+            <div class="engine-switch-label">执行引擎</div>
+            <div id="engineSegmented" class="engine-segmented" role="group" aria-label="执行引擎">
+              <button id="btnEngineClaude" class="engine-seg-btn" data-engine="claude" type="button"><span class="engine-dot"></span>Claude Code</button>
+              <button id="btnEngineCodex" class="engine-seg-btn" data-engine="codex" type="button"><span class="engine-dot"></span>Codex</button>
+            </div>
+          </div>
+          <div>
+            <label class="resume-toggle" style="margin-bottom:4px;">
+              <input id="chkFollowCwd" type="checkbox" checked />
+              <span>自动跟随当前对话工作目录</span>
+            </label>
+            <div id="cwdStatusHint" class="cwd-hint">正在检测当前对话目录…</div>
+            <div class="cwd-picker-wrap">
+              <input id="cwdInput" class="cwd-input" placeholder="点击右侧图标选择文件夹，或直接输入路径..." />
+              <button id="btnPickCwd" class="btn-pick-folder" type="button" title="打开系统文件夹选择器" aria-label="打开系统文件夹选择器">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              </button>
+            </div>
+          </div>
+          <label id="resumeWrap" class="resume-toggle" style="display:none;">
+            <input id="chkResume" type="checkbox" checked />
+            <span id="resumeLabel">续聊当前会话</span>
           </label>
-          <div id="cwdStatusHint" class="cwd-hint">正在检测当前对话目录…</div>
-          <div class="cwd-picker-wrap">
-            <input id="cwdInput" class="cwd-input" placeholder="点击右侧图标选择文件夹，或直接输入路径..." />
-            <button id="btnPickCwd" class="btn-pick-folder" type="button" title="打开系统文件夹选择器" aria-label="打开系统文件夹选择器">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <div class="archive-entry-section">
+            <button id="btnOpenArchived" class="archive-entry-btn" type="button" title="查看已归档的历史对话">
+              <span class="archive-entry-left">
+                <span class="archive-entry-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5" rx="1.2"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
+                </span>
+                <span>已归档对话</span>
+              </span>
+              <span class="archive-entry-right">
+                <span id="archivedCountBadge" class="archive-count-pill">0</span>
+                <svg class="archive-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+              </span>
             </button>
           </div>
-        </div>
-        <label id="resumeWrap" class="resume-toggle" style="display:none;">
-          <input id="chkResume" type="checkbox" checked />
-          <span id="resumeLabel">续聊当前会话</span>
-        </label>
-        <div class="plugin-section">
-          <div class="extra-label" style="margin-bottom:4px;">插件 / MCP 服务</div>
-          <div id="pluginStatusLine" class="plugin-status">读取中…</div>
-          <div class="settings-row" style="margin-top:6px;">
-            <button id="btnPluginRefresh" class="btn-save-inline" title="重新加载模型/Skill，并让宿主重启本插件的 MCP 服务以应用更新">↻ 刷新插件</button>
+          <div class="plugin-section">
+            <div class="extra-label" style="margin-bottom:4px;">插件 / MCP 服务</div>
+            <div id="pluginStatusLine" class="plugin-status">读取中…</div>
+            <div class="settings-row" style="margin-top:6px;">
+              <button id="btnPluginRefresh" class="btn-save-inline" title="重新加载模型/Skill，并让宿主重启本插件的 MCP 服务以应用更新">↻ 刷新插件</button>
+            </div>
           </div>
         </div>
+      </div>
+      <div id="settingsArchiveView" class="settings-view">
+        <div class="popover-header settings-archive-header">
+          <button id="btnBackSettings" class="settings-back-btn" type="button" title="返回设置">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+            <span>设置</span>
+          </button>
+          <span id="archiveViewTitle" class="settings-archive-title">已归档对话</span>
+        </div>
+        <div id="archivedList" class="archive-list"></div>
       </div>
     </div>
 
@@ -2522,6 +3118,13 @@
         <span id="runSourceTag" class="source-tag antigravity">Antigravity 派发</span>
         <span id="runTurnsChip" class="chip" style="flex-shrink:0;white-space:nowrap;">0 轮</span>
         <span id="liveStatusPill" class="status-pill"><span class="pulse-dot"></span><span id="liveStatusText">连接中...</span></span>
+      </div>
+      <div id="runArchivedBanner" class="archived-banner" style="display:none;">
+        <span class="archived-banner-text">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5" rx="1.2"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
+          <span>此对话已归档（续聊将自动恢复到历史列表）</span>
+        </span>
+        <button id="btnUnarchiveActive" class="archived-banner-btn" type="button">取消归档</button>
       </div>
       <div id="runFilesRow" class="run-files-row" style="display:none;"></div>
     </div>

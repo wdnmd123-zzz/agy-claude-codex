@@ -91,6 +91,12 @@ const ANTIGRAVITY_ICON_SVG =
   '</g>' +
   '</svg>';
 
+const ARCHIVE_ICON_SVG =
+  '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5" rx="1.2"/><line x1="10" y1="12" x2="14" y2="12"/></svg>';
+
+const UNARCHIVE_ICON_SVG =
+  '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5" rx="1.2"/><polyline points="9.5 14.5 12 12 14.5 14.5"/><line x1="12" y1="12" x2="12" y2="17.5"/></svg>';
+
 const TOOL_ICONS = {
   // Claude Code tools
   Write: '📝',
@@ -159,12 +165,14 @@ const state = {
   skills: [],
   attachments: [],
   runs: [],
+  archivedRuns: [],
   activeRun: null,
   selectedRunId: null,
   isNewDraft: false,
   switchingProvider: false,
   historyOpen: false,
   settingsOpen: false,
+  settingsView: 'main', // 'main' | 'archive'
   filesExpanded: false,
   filesExpandedRunId: null,
   pickingCwd: false,
@@ -191,6 +199,15 @@ const state = {
   pollInFlight: false,
   pollTimer: null,
   stickToBottom: true,
+  // Focus-race guards: which runs we've already seen, and a monotonic epoch bumped
+  // whenever the user deliberately changes the view (new draft / history pick / engine).
+  knownRunIds: new Set(),
+  hasInitializedRuns: false,
+  viewEpoch: 0,
+  // ArrowUp / ArrowDown prompt history: -1 means the live draft is showing.
+  promptHistoryIdx: -1,
+  promptHistoryDraft: '',
+  promptHistorySnapshot: [],
 };
 
 const els = {
@@ -202,6 +219,11 @@ const els = {
   btnNew: document.getElementById('btnNew'),
   historyDrawer: document.getElementById('historyDrawer'),
   settingsDrawer: document.getElementById('settingsDrawer'),
+  btnOpenArchived: document.getElementById('btnOpenArchived'),
+  archivedCountBadge: document.getElementById('archivedCountBadge'),
+  btnBackSettings: document.getElementById('btnBackSettings'),
+  archiveViewTitle: document.getElementById('archiveViewTitle'),
+  archivedList: document.getElementById('archivedList'),
   engineBadge: document.getElementById('engineBadge'),
   engineBadgeText: document.getElementById('engineBadgeText'),
   headerRunTitle: document.getElementById('headerRunTitle'),
@@ -217,6 +239,8 @@ const els = {
   runEngineTag: document.getElementById('runEngineTag'),
   runSourceTag: document.getElementById('runSourceTag'),
   runTurnsChip: document.getElementById('runTurnsChip'),
+  runArchivedBanner: document.getElementById('runArchivedBanner'),
+  btnUnarchiveActive: document.getElementById('btnUnarchiveActive'),
   runFilesRow: document.getElementById('runFilesRow'),
   timelineStage: document.getElementById('timelineStage'),
   timeline: document.getElementById('timeline'),
@@ -464,7 +488,7 @@ function threadKeyForRun(r) {
   return r.sessionId ? `${provider}:${r.sessionId}` : `run:${r.id}`;
 }
 
-function groupRunsIntoThreads(runsList) {
+function groupRunsIntoThreads(runsList, { sortByArchivedAt = false } = {}) {
   const byKey = new Map();
   for (const r of runsList || []) {
     const key = threadKeyForRun(r);
@@ -482,11 +506,13 @@ function groupRunsIntoThreads(runsList) {
     const latestRun = list[list.length - 1];
     let totalTurns = 0;
     let totalDurationMs = 0;
+    let archivedAt = 0;
     const files = [];
     const seenFiles = new Set();
     for (const r of list) {
       totalTurns += r.numTurns || 0;
       totalDurationMs += r.durationMs || 0;
+      archivedAt = Math.max(archivedAt, r.archivedAt || r.createdAt || 0);
       const full = runCache.get(r.id);
       const rFiles = (full?.modifiedFiles || r.modifiedFiles || []);
       for (const fp of rFiles) {
@@ -506,10 +532,34 @@ function groupRunsIntoThreads(runsList) {
       totalTurns,
       totalDurationMs,
       modifiedFiles: files,
+      archivedAt,
+      isArchived: list.every((r) => Boolean(r.archived)),
+      isRunning: list.some((r) => r.status === 'running'),
+      runningRun: list.find((r) => r.status === 'running') || null,
     });
   }
-  threads.sort((a, b) => (b.latestRun.createdAt || 0) - (a.latestRun.createdAt || 0));
+  if (sortByArchivedAt) {
+    threads.sort((a, b) => (b.archivedAt || 0) - (a.archivedAt || 0));
+  } else {
+    // Running conversations float to the top so a background task is always visible
+    // on the first page; within each group keep newest activity first.
+    threads.sort((a, b) => {
+      if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
+      return (b.latestRun.createdAt || 0) - (a.latestRun.createdAt || 0);
+    });
+  }
   return threads;
+}
+
+function getAllKnownRuns() {
+  const byId = new Map();
+  for (const r of state.runs || []) {
+    if (r?.id) byId.set(r.id, r);
+  }
+  for (const r of state.archivedRuns || []) {
+    if (r?.id && !byId.has(r.id)) byId.set(r.id, r);
+  }
+  return Array.from(byId.values());
 }
 
 function getActiveThread() {
@@ -517,7 +567,7 @@ function getActiveThread() {
   if (!run) return null;
   const key = threadKeyForRun(run);
   const runProvider = run.provider || 'claude';
-  const matched = (state.runs || []).filter((r) => {
+  const matched = getAllKnownRuns().filter((r) => {
     if (run.sessionId) {
       return r.sessionId === run.sessionId && (r.provider || 'claude') === runProvider;
     }
@@ -555,6 +605,7 @@ function getActiveThread() {
     latestRun,
     totalTurns,
     modifiedFiles: files,
+    isArchived: Boolean(run.archived || fullRuns.every((r) => Boolean(r.archived))),
   };
 }
 
@@ -583,20 +634,38 @@ function hydrateThreadRuns(thread) {
   }
 }
 
-function applyPayload(payload, { autoFocusLatest = false } = {}) {
+function applyPayload(payload, { autoFocusLatest = false, expectedEpoch = null } = {}) {
   if (!payload || payload.unchanged) {
     if (payload?.revision) state.revision = payload.revision;
     updateLiveClock();
     return;
   }
-  if (typeof payload.revision === 'number') state.revision = payload.revision;
-  if (payload.activeProvider && PROVIDERS[payload.activeProvider]) {
-    state.activeProvider = payload.activeProvider;
+
+  // Detect a genuinely new latest run BEFORE merging knownRunIds. The server keeps
+  // returning the same running run on every 650ms poll, so comparing against
+  // state.activeRun (which becomes undefined after "+ 新对话") used to drag the user
+  // back into the old conversation on every tick.
+  const isBrandNewLatest = Boolean(
+    state.hasInitializedRuns && payload.latestRunId && !state.knownRunIds.has(payload.latestRunId)
+  );
+  if (Array.isArray(payload.runs)) {
+    for (const r of payload.runs) {
+      if (r?.id) state.knownRunIds.add(r.id);
+    }
   }
-  if (payload.config) state.config = payload.config;
-  if (Array.isArray(payload.availableModels)) state.availableModels = payload.availableModels;
-  if (Array.isArray(payload.skills)) state.skills = payload.skills;
+  if (Array.isArray(payload.archivedRuns)) {
+    for (const r of payload.archivedRuns) {
+      if (r?.id) state.knownRunIds.add(r.id);
+    }
+  }
+  if (payload.latestRunId) state.knownRunIds.add(payload.latestRunId);
+  if (payload.activeRun?.id) state.knownRunIds.add(payload.activeRun.id);
+  state.hasInitializedRuns = true;
+
+  // Background data is always safe to merge, even for stale responses.
+  if (typeof payload.revision === 'number') state.revision = payload.revision;
   if (Array.isArray(payload.runs)) state.runs = payload.runs;
+  if (Array.isArray(payload.archivedRuns)) state.archivedRuns = payload.archivedRuns;
   if (payload.latestRunIds && typeof payload.latestRunIds === 'object') {
     state.latestRunIds = {
       claude: payload.latestRunIds.claude || null,
@@ -604,19 +673,44 @@ function applyPayload(payload, { autoFocusLatest = false } = {}) {
     };
   }
 
-  // If a brand-new running task of the active engine appeared (e.g. Antigravity just
-  // dispatched one!), auto-focus it — never steal focus for the other engine's runs.
-  const prevLatestId = state.activeRun?.id;
-  if (autoFocusLatest && payload.latestRunId && payload.latestRunId !== prevLatestId) {
-    const newest = payload.runs?.find((r) => r.id === payload.latestRunId);
-    const newestProvider = newest?.provider || 'claude';
-    if (newest && newest.status === 'running' && newestProvider === state.activeProvider) {
-      state.isNewDraft = false;
-      state.selectedRunId = newest.id;
-    }
+  // Only a genuinely brand-new running task of the active engine (e.g. Antigravity
+  // just dispatched one) may steal focus — never the other engine's runs, and never
+  // a run we already knew about.
+  const newest = isBrandNewLatest ? payload.runs?.find((r) => r.id === payload.latestRunId) : null;
+  const newestProvider = newest?.provider || 'claude';
+  const shouldAutoFocus = Boolean(
+    autoFocusLatest &&
+      isBrandNewLatest &&
+      newest &&
+      newest.status === 'running' &&
+      newestProvider === state.activeProvider
+  );
+
+  // A response issued before the user deliberately changed the view (new draft,
+  // history pick, engine switch) must never overwrite that view. The one exception
+  // is a genuinely brand-new running task — that is real news, not a stale focus.
+  const stale = expectedEpoch !== null && expectedEpoch !== state.viewEpoch;
+  if (stale && !shouldAutoFocus) {
+    renderControls();
+    renderHistoryDrawer();
+    renderSettingsDrawer();
+    return;
   }
 
-  if (!state.isNewDraft) {
+  if (payload.activeProvider && PROVIDERS[payload.activeProvider]) {
+    state.activeProvider = payload.activeProvider;
+  }
+  if (payload.config) state.config = payload.config;
+  if (Array.isArray(payload.availableModels)) state.availableModels = payload.availableModels;
+  if (Array.isArray(payload.skills)) state.skills = payload.skills;
+
+  if (shouldAutoFocus) {
+    state.isNewDraft = false;
+    state.selectedRunId = newest.id;
+    const isNewestActive = payload.activeRun && payload.activeRun.id === newest.id;
+    state.activeRun = isNewestActive ? payload.activeRun : newest;
+    if (isNewestActive) runCache.set(newest.id, payload.activeRun);
+  } else if (!state.isNewDraft) {
     const runProvider = payload.activeRun ? payload.activeRun.provider || 'claude' : null;
     if (payload.activeRun && runProvider === state.activeProvider) {
       state.activeRun = payload.activeRun;
@@ -628,7 +722,8 @@ function applyPayload(payload, { autoFocusLatest = false } = {}) {
       const keepExisting =
         state.activeRun &&
         (state.activeRun.provider || 'claude') === state.activeProvider &&
-        state.runs.some((r) => r.id === state.activeRun.id);
+        (state.runs.some((r) => r.id === state.activeRun.id) ||
+          state.archivedRuns.some((r) => r.id === state.activeRun.id));
       if (!keepExisting) {
         state.activeRun = null;
         state.selectedRunId = state.latestRunIds?.[state.activeProvider] || null;
@@ -666,6 +761,9 @@ app.ontoolinput = () => {
 
 app.ontoolresult = (result) => {
   if (result?.structuredContent) {
+    // Explicit host-driven focus: bump the epoch so in-flight responses from before
+    // this moment can't overwrite the view this result establishes.
+    state.viewEpoch += 1;
     state.isNewDraft = false;
     if (result.structuredContent.activeRun?.id) {
       state.selectedRunId = result.structuredContent.activeRun.id;
@@ -688,6 +786,7 @@ app.onhostcontextchanged = (ctx) => {
 // ---------------------------------------------------------------------------
 
 function updateLiveClock() {
+  updateHistoryLiveDurations();
   const run = state.activeRun;
   if (!run || state.isNewDraft) {
     els.liveStatusPill.className = 'status-pill';
@@ -779,12 +878,32 @@ function renderCwdSettings() {
   els.btnPickCwd.disabled = state.pickingCwd;
 }
 
+function renderArchivedCountBadge() {
+  const count = groupRunsIntoThreads(state.archivedRuns, { sortByArchivedAt: true }).length;
+  if (els.archivedCountBadge) {
+    els.archivedCountBadge.textContent = String(count);
+    els.archivedCountBadge.classList.toggle('has-items', count > 0);
+  }
+  if (els.archiveViewTitle) {
+    els.archiveViewTitle.textContent = count > 0 ? `已归档对话 (${count})` : '已归档对话';
+  }
+}
+
 function renderSettingsDrawer() {
+  if (!state.settingsOpen) {
+    state.settingsView = 'main';
+    if (els.archivedList) delete els.archivedList.dataset.renderSig;
+  }
+  els.settingsDrawer.dataset.view = state.settingsView;
   els.settingsDrawer.classList.toggle('open', state.settingsOpen);
   els.btnSettings.classList.toggle('active', state.settingsOpen);
+  renderArchivedCountBadge();
   if (state.settingsOpen) {
     renderCwdSettings();
     renderEngineChrome();
+    if (state.settingsView === 'archive') {
+      renderArchivedList();
+    }
   }
 }
 
@@ -1033,10 +1152,20 @@ function removeAttachment(id) {
   }
 }
 
+function updateHistoryRunningBadge() {
+  if (!els.btnHistory) return;
+  const runningCount = groupRunsIntoThreads(state.runs).filter((t) => t.isRunning).length;
+  els.btnHistory.classList.toggle('has-running', runningCount > 0);
+  els.btnHistory.title =
+    runningCount > 0 ? `历史任务（${runningCount} 个运行中）` : '历史任务';
+  els.btnHistory.setAttribute('aria-label', els.btnHistory.title);
+}
+
 function renderControls() {
   const cfg = state.config;
   const def = providerDef();
   renderEngineChrome();
+  updateHistoryRunningBadge();
 
   els.selectedModelText.textContent = cfg.model || '选择模型';
   renderUltracodeState();
@@ -1123,33 +1252,154 @@ function renderControls() {
   }
 }
 
-function renderHistoryDrawer() {
-  els.historyDrawer.classList.toggle('open', state.historyOpen);
-  els.btnHistory.classList.toggle('active', state.historyOpen);
+// Live "running" duration in the history sheet: refreshed once per second in place,
+// so the pulse / spinner animations and the scroll position are never disturbed.
+function updateHistoryLiveDurations() {
   if (!state.historyOpen) return;
+  const nodes = els.historyDrawer.querySelectorAll('.history-live-dur');
+  if (!nodes.length) return;
+  const now = Date.now();
+  for (const node of nodes) {
+    const base = Number(node.dataset.baseMs) || 0;
+    const startedAt = Number(node.dataset.startedAt) || now;
+    node.textContent = formatDuration(base + Math.max(0, now - startedAt));
+  }
+}
 
-  const threads = groupRunsIntoThreads(state.runs);
+function historyRenderSignature(threads, activeThreadKey) {
+  const parts = threads.map((t) => {
+    const latest = t.latestRun;
+    const tail = t.isRunning ? 'R' : String(t.totalDurationMs || 0);
+    return [
+      t.key,
+      latest.id,
+      latest.status,
+      latest.model,
+      t.firstRun.title,
+      t.runs.length,
+      t.totalTurns,
+      tail,
+    ].join('~');
+  });
+  return `${activeThreadKey}|${parts.join('|')}`;
+}
+
+async function openThreadInPanel(thread, { closeHistory = false, closeSettings = false } = {}) {
+  const latest = thread?.latestRun;
+  if (!latest) return;
+  const engineId = thread.provider === 'codex' ? 'codex' : 'claude';
+  // The prompt history snapshot belongs to the conversation being left behind.
+  resetPromptHistoryNav();
+  // User picked a conversation: any response still in flight predates this choice.
+  const epoch = ++state.viewEpoch;
+  state.isNewDraft = false;
+  state.selectedRunId = latest.id;
+  if (closeHistory) state.historyOpen = false;
+  if (closeSettings) {
+    state.settingsOpen = false;
+    state.settingsView = 'main';
+  }
+  if (engineId !== state.activeProvider) {
+    await switchProvider(engineId, { focusRunId: latest.id, silent: true });
+    return;
+  }
+  renderHistoryDrawer();
+  renderSettingsDrawer();
+  const payload = await callServer('app_get_state', { selectedRunId: latest.id });
+  applyPayload(payload, { expectedEpoch: epoch });
+}
+
+async function archiveThread(thread, archived) {
+  if (!thread?.runs?.length) return;
+  if (archived && thread.isRunning) {
+    showToast('运行中的对话暂不可归档，请等待完成或先停止');
+    return;
+  }
+  const ids = thread.runs.map((tr) => tr.id);
+  const isCurrent =
+    !state.isNewDraft && (ids.includes(state.selectedRunId) || ids.includes(state.activeRun?.id));
+  const keepSelectedRunId =
+    !state.isNewDraft && (!archived || !isCurrent) ? state.selectedRunId || state.activeRun?.id || undefined : undefined;
+  const epoch = archived && isCurrent ? ++state.viewEpoch : state.viewEpoch;
+  try {
+    const payload = await callServer('app_archive_runs', {
+      runIds: ids,
+      archived: Boolean(archived),
+      keepSelectedRunId,
+    });
+    for (const id of ids) {
+      const cached = runCache.get(id);
+      if (cached) {
+        cached.archived = Boolean(archived);
+        cached.archivedAt = archived ? Date.now() : null;
+      }
+    }
+    if (archived && isCurrent) {
+      resetPromptHistoryNav();
+      state.isNewDraft = true;
+      state.selectedRunId = null;
+      state.activeRun = null;
+    }
+    if (payload) applyPayload(payload, { expectedEpoch: epoch });
+    showToast(archived ? '已归档对话，可在设置中查看' : '已取消归档，对话已移回历史列表');
+  } catch (err) {
+    showToast((archived ? '归档失败: ' : '取消归档失败: ') + (err?.message || err));
+  }
+}
+
+async function deleteThread(thread, { fromArchive = false } = {}) {
+  if (!thread?.runs?.length) return;
+  const ids = thread.runs.map((tr) => tr.id);
+  const isCurrent =
+    !state.isNewDraft && (ids.includes(state.selectedRunId) || ids.includes(state.activeRun?.id));
+  const keepSelectedRunId =
+    !state.isNewDraft && !isCurrent ? state.selectedRunId || state.activeRun?.id || undefined : undefined;
+  const epoch = isCurrent ? ++state.viewEpoch : state.viewEpoch;
+  let lastPayload = null;
+  for (const id of ids) {
+    runCache.delete(id);
+    lastPayload = await callServer('app_delete_run', { runId: id, keepSelectedRunId });
+  }
+  if (isCurrent) {
+    resetPromptHistoryNav();
+    state.selectedRunId = null;
+    state.activeRun = null;
+    if (fromArchive) {
+      state.isNewDraft = true;
+    }
+  }
+  if (lastPayload) applyPayload(lastPayload, { expectedEpoch: epoch });
+  if (fromArchive) showToast('已彻底删除归档对话');
+}
+
+function renderArchivedList() {
+  if (!els.archivedList) return;
+  const threads = groupRunsIntoThreads(state.archivedRuns, { sortByArchivedAt: true });
+  renderArchivedCountBadge();
   if (threads.length === 0) {
-    els.historyDrawer.innerHTML = `<div style="padding:14px;text-align:center;color:var(--text-tertiary);font-size:12px;">暂无对话记录</div>`;
+    delete els.archivedList.dataset.renderSig;
+    els.archivedList.innerHTML = `
+      <div class="archive-empty">
+        <div>暂无已归档对话</div>
+        <div class="archive-empty-sub">在历史列表中点击归档图标，可将不常用的对话收纳到这里</div>
+      </div>
+    `;
     return;
   }
 
   const activeThreadKey = !state.isNewDraft && state.activeRun ? threadKeyForRun(state.activeRun) : '';
-  els.historyDrawer.innerHTML = '';
+  const sig = `arch|${historyRenderSignature(threads, activeThreadKey)}`;
+  if (els.archivedList.dataset.renderSig === sig) return;
+  els.archivedList.dataset.renderSig = sig;
+
+  const prevScrollTop = els.archivedList.scrollTop;
+  els.archivedList.innerHTML = '';
   for (const thread of threads) {
     const first = thread.firstRun;
     const latest = thread.latestRun;
     const item = document.createElement('div');
     const isSel = Boolean(activeThreadKey && activeThreadKey === thread.key);
-    item.className = 'history-item' + (isSel ? ' selected' : '');
-    const statusDotColor =
-      latest.status === 'running'
-        ? 'var(--accent)'
-        : latest.status === 'completed'
-        ? 'var(--success)'
-        : latest.status === 'stopped'
-        ? 'var(--warning)'
-        : 'var(--danger)';
+    item.className = 'history-item archive-item' + (isSel ? ' selected' : '');
     const engineId = thread.provider === 'codex' ? 'codex' : 'claude';
     const engineLabel = engineId === 'codex' ? 'Codex' : 'Claude';
     const msgCountHtml = thread.runs.length > 1 ? `<span>${thread.runs.length} 条对话</span>` : '';
@@ -1157,52 +1407,154 @@ function renderHistoryDrawer() {
     item.innerHTML = `
       <div class="history-meta">
         <div class="history-title">
-          <span style="width:7px;height:7px;border-radius:50%;background:${statusDotColor};flex-shrink:0;"></span>
+          <span class="history-status-dot ${
+            latest.status === 'completed' ? 'completed' : latest.status === 'stopped' ? 'stopped' : 'failed'
+          }"></span>
           <span class="source-tag engine-${engineId}">${engineLabel}</span>
           <span class="source-tag ${first.source === 'antigravity' ? 'antigravity' : 'user'}">${first.source === 'antigravity' ? 'Antigravity' : '手动'}</span>
-          <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(first.title)}</span>
+          <span class="history-item-title">${escapeHtml(first.title)}</span>
         </div>
         <div class="history-sub">
           <span class="history-model" title="${escapeHtml(latest.model)}">${escapeHtml(latest.model)}</span>
           ${msgCountHtml}
           <span>${thread.totalTurns || 0} 轮</span>
           <span>${formatDuration(thread.totalDurationMs)}</span>
-          <span>${formatTime(latest.createdAt)}</span>
+          <span>${formatTime(thread.archivedAt || latest.createdAt)}</span>
         </div>
       </div>
-      <button class="icon-del" title="删除对话">×</button>
+      <div class="history-right">
+        <button class="icon-unarchive" type="button" title="取消归档" aria-label="取消归档">${UNARCHIVE_ICON_SVG}</button>
+        <button class="icon-del" type="button" title="彻底删除" aria-label="彻底删除">×</button>
+      </div>
     `;
 
     item.addEventListener('click', async (e) => {
-      if (e.target.closest('.icon-del')) return;
-      state.isNewDraft = false;
-      state.selectedRunId = latest.id;
-      state.historyOpen = false;
-      if (engineId !== state.activeProvider) {
-        await switchProvider(engineId, { focusRunId: latest.id, silent: true });
-        return;
-      }
-      const payload = await callServer('app_get_state', { selectedRunId: latest.id });
-      applyPayload(payload);
+      e.stopPropagation();
+      if (e.target.closest('.icon-unarchive') || e.target.closest('.icon-del')) return;
+      await openThreadInPanel(thread, { closeSettings: true });
+    });
+
+    item.querySelector('.icon-unarchive').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      await archiveThread(thread, false);
     });
 
     item.querySelector('.icon-del').addEventListener('click', async (e) => {
       e.stopPropagation();
-      const ids = thread.runs.map((tr) => tr.id);
-      let lastPayload = null;
-      for (const id of ids) {
-        runCache.delete(id);
-        lastPayload = await callServer('app_delete_run', { runId: id });
-      }
-      if (ids.includes(state.selectedRunId) || ids.includes(state.activeRun?.id)) {
-        state.selectedRunId = null;
-        state.activeRun = null;
-      }
-      if (lastPayload) applyPayload(lastPayload);
+      await deleteThread(thread, { fromArchive: true });
+    });
+
+    els.archivedList.appendChild(item);
+  }
+  if (prevScrollTop) els.archivedList.scrollTop = prevScrollTop;
+}
+
+function renderHistoryDrawer() {
+  els.historyDrawer.classList.toggle('open', state.historyOpen);
+  els.btnHistory.classList.toggle('active', state.historyOpen);
+  if (!state.historyOpen) {
+    // Drop the signature so re-opening always renders a fresh list.
+    delete els.historyDrawer.dataset.renderSig;
+    return;
+  }
+
+  const threads = groupRunsIntoThreads(state.runs);
+  if (threads.length === 0) {
+    delete els.historyDrawer.dataset.renderSig;
+    els.historyDrawer.innerHTML = `<div style="padding:14px;text-align:center;color:var(--text-tertiary);font-size:12px;">暂无对话记录</div>`;
+    return;
+  }
+
+  const activeThreadKey = !state.isNewDraft && state.activeRun ? threadKeyForRun(state.activeRun) : '';
+  const sig = historyRenderSignature(threads, activeThreadKey);
+  if (els.historyDrawer.dataset.renderSig === sig) {
+    // Nothing structural changed — keep the DOM (and its animations) untouched.
+    updateHistoryLiveDurations();
+    return;
+  }
+  els.historyDrawer.dataset.renderSig = sig;
+
+  const prevScrollTop = els.historyDrawer.scrollTop;
+  els.historyDrawer.innerHTML = '';
+  for (const thread of threads) {
+    const first = thread.firstRun;
+    const latest = thread.latestRun;
+    const item = document.createElement('div');
+    const isSel = Boolean(activeThreadKey && activeThreadKey === thread.key);
+    item.className =
+      'history-item' + (isSel ? ' selected' : '') + (thread.isRunning ? ' is-running' : '');
+    const engineId = thread.provider === 'codex' ? 'codex' : 'claude';
+    if (thread.isRunning) item.dataset.engine = engineId;
+    const engineLabel = engineId === 'codex' ? 'Codex' : 'Claude';
+    const msgCountHtml = thread.runs.length > 1 ? `<span>${thread.runs.length} 条对话</span>` : '';
+    const runningRun = thread.runningRun;
+    const runningBadgeHtml = thread.isRunning
+      ? `<span class="history-running-badge"><span class="history-running-spinner"></span>运行中</span>`
+      : '';
+    const archiveBtnHtml = thread.isRunning
+      ? ''
+      : `<button class="icon-archive" type="button" title="归档对话" aria-label="归档对话">${ARCHIVE_ICON_SVG}</button>`;
+    const durationHtml = thread.isRunning && runningRun
+      ? `<span class="history-live-dur" data-base-ms="${Math.max(
+          0,
+          (thread.totalDurationMs || 0) - (runningRun.durationMs || 0)
+        )}" data-started-at="${runningRun.startedAt || Date.now()}">${formatDuration(
+          thread.totalDurationMs
+        )}</span>`
+      : `<span>${formatDuration(thread.totalDurationMs)}</span>`;
+
+    item.innerHTML = `
+      <div class="history-meta">
+        <div class="history-title">
+          <span class="history-status-dot ${
+            thread.isRunning
+              ? 'running'
+              : latest.status === 'completed'
+              ? 'completed'
+              : latest.status === 'stopped'
+              ? 'stopped'
+              : 'failed'
+          }"></span>
+          <span class="source-tag engine-${engineId}">${engineLabel}</span>
+          <span class="source-tag ${first.source === 'antigravity' ? 'antigravity' : 'user'}">${first.source === 'antigravity' ? 'Antigravity' : '手动'}</span>
+          <span class="history-item-title">${escapeHtml(first.title)}</span>
+        </div>
+        <div class="history-sub">
+          <span class="history-model" title="${escapeHtml(latest.model)}">${escapeHtml(latest.model)}</span>
+          ${msgCountHtml}
+          <span>${thread.totalTurns || 0} 轮</span>
+          ${durationHtml}
+          <span>${formatTime(latest.createdAt)}</span>
+        </div>
+      </div>
+      <div class="history-right">
+        ${runningBadgeHtml}
+        ${archiveBtnHtml}
+        <button class="icon-del" type="button" title="删除对话" aria-label="删除对话">×</button>
+      </div>
+    `;
+
+    item.addEventListener('click', async (e) => {
+      if (e.target.closest('.icon-del') || e.target.closest('.icon-archive')) return;
+      await openThreadInPanel(thread, { closeHistory: true });
+    });
+
+    const archiveBtn = item.querySelector('.icon-archive');
+    if (archiveBtn) {
+      archiveBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        await archiveThread(thread, true);
+      });
+    }
+
+    item.querySelector('.icon-del').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      await deleteThread(thread, { fromArchive: false });
     });
 
     els.historyDrawer.appendChild(item);
   }
+  if (prevScrollTop) els.historyDrawer.scrollTop = prevScrollTop;
 }
 
 function renderRunStrip() {
@@ -1227,6 +1579,9 @@ function renderRunStrip() {
   els.runSourceTag.className = `source-tag ${firstSource ? 'antigravity' : 'user'}`;
   els.runSourceTag.textContent = firstSource ? 'Antigravity 派发' : '手动发送';
   els.runTurnsChip.textContent = `${thread.totalTurns || 0} 轮`;
+  if (els.runArchivedBanner) {
+    els.runArchivedBanner.style.display = thread.isArchived ? 'flex' : 'none';
+  }
 
   const files = thread.modifiedFiles || [];
   if (state.filesExpandedRunId !== thread.key) {
@@ -1822,7 +2177,10 @@ async function switchProvider(nextProvider, { focusRunId = null, silent = false 
   if (state.switchingProvider) return;
   if (!focusRunId && target === state.activeProvider) return;
 
+  resetPromptHistoryNav();
   state.switchingProvider = true;
+  // Engine switch is a deliberate view change; ignore responses issued before it.
+  const epoch = ++state.viewEpoch;
   renderEngineChrome();
   try {
     const saved = await callServer('app_save_config', { activeProvider: target });
@@ -1836,7 +2194,7 @@ async function switchProvider(nextProvider, { focusRunId = null, silent = false 
     state.filesExpandedRunId = null;
     if (runId) {
       const payload = await callServer('app_get_state', { selectedRunId: runId });
-      applyPayload(payload);
+      applyPayload(payload, { expectedEpoch: epoch });
     } else {
       renderAll();
     }
@@ -1991,6 +2349,7 @@ async function loadContextFiles(query = '', refresh = false) {
 }
 
 function toggleContextAttachment(file) {
+  resetPromptHistoryNav();
   const existing = state.attachments.find((a) => a.kind === 'context' && a.path === file.path);
   if (existing) {
     removeAttachment(existing.id);
@@ -2197,6 +2556,7 @@ async function refreshSkills(showNotice = false) {
 
 function selectSkill(skill) {
   if (!skill) return;
+  resetPromptHistoryNav();
   if (skill.action === 'new') {
     if (state.slashRange) {
       const { start, end } = state.slashRange;
@@ -2395,8 +2755,144 @@ function syncPromptHighlight() {
 
 function resizePromptInput() {
   els.promptInput.style.height = 'auto';
-  els.promptInput.style.height = Math.min(140, Math.max(60, els.promptInput.scrollHeight)) + 'px';
+  // Height cap/min are the textarea's own box; the 10px top inset now lives on
+  // .composer-editor-wrap, so subtract it to preserve the previous outer footprint.
+  els.promptInput.style.height = Math.min(130, Math.max(50, els.promptInput.scrollHeight)) + 'px';
   syncPromptHighlight();
+}
+
+// ---------------------------------------------------------------------------
+// Prompt history (ArrowUp / ArrowDown), aligned with Antigravity's composer.
+// ---------------------------------------------------------------------------
+
+function resetPromptHistoryNav() {
+  state.promptHistoryIdx = -1;
+  state.promptHistoryDraft = '';
+  state.promptHistorySnapshot = [];
+}
+
+function promptFromRun(run) {
+  if (!run) return '';
+  const prompt = runCache.get(run.id)?.prompt ?? run.prompt;
+  return typeof prompt === 'string' ? prompt : '';
+}
+
+function getComposerPromptHistory() {
+  const thread = getActiveThread();
+  if (!thread?.runs?.length) return [];
+
+  // Early turns of the thread may only have summaries so far; hydrate them once
+  // so their full prompt text is available for the current history snapshot.
+  hydrateThreadRuns(thread);
+
+  const runs = thread.runs.slice().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const history = [];
+  for (const run of runs) {
+    const prompt = promptFromRun(run);
+    const key = prompt.trim();
+    if (!key) continue;
+    // Only collapse adjacent duplicates; keep the real chronological sequence.
+    if (history[history.length - 1]?.trim() === key) continue;
+    history.push(prompt);
+  }
+  return history;
+}
+
+let promptMeasureEl = null;
+
+function canMeasurePromptVisualLines() {
+  return typeof window !== 'undefined' && typeof window.getComputedStyle === 'function';
+}
+
+function getPromptMeasureEl(input) {
+  if (!promptMeasureEl) {
+    promptMeasureEl = document.createElement('div');
+    promptMeasureEl.setAttribute('aria-hidden', 'true');
+    const style = promptMeasureEl.style;
+    style.position = 'absolute';
+    style.top = '0';
+    style.left = '-9999px';
+    style.visibility = 'hidden';
+    style.pointerEvents = 'none';
+    style.height = 'auto';
+    style.overflow = 'hidden';
+    style.whiteSpace = 'pre-wrap';
+    style.wordBreak = 'break-word';
+    style.overflowWrap = 'break-word';
+    document.body.appendChild(promptMeasureEl);
+  }
+  const computed = window.getComputedStyle(input);
+  const style = promptMeasureEl.style;
+  style.font = computed.font || '';
+  if (!style.font) {
+    style.fontStyle = computed.fontStyle;
+    style.fontVariant = computed.fontVariant;
+    style.fontWeight = computed.fontWeight;
+    style.fontSize = computed.fontSize;
+    style.lineHeight = computed.lineHeight;
+    style.fontFamily = computed.fontFamily;
+  }
+  style.lineHeight = computed.lineHeight;
+  style.letterSpacing = computed.letterSpacing;
+  style.padding = computed.padding;
+  style.border = computed.border;
+  style.boxSizing = computed.boxSizing;
+  style.width = `${input.clientWidth}px`;
+  style.height = 'auto';
+  style.whiteSpace = 'pre-wrap';
+  style.wordBreak = 'break-word';
+  style.overflowWrap = 'break-word';
+  if (!promptMeasureEl.isConnected) document.body.appendChild(promptMeasureEl);
+  return promptMeasureEl;
+}
+
+function measurePromptTextHeight(input, text) {
+  const measure = getPromptMeasureEl(input);
+  measure.textContent = text || ' ';
+  return measure.getBoundingClientRect().height;
+}
+
+function isCaretOnFirstVisualLine(input) {
+  const val = input.value || '';
+  const pos = input.selectionStart ?? 0;
+  if (val.length === 0 || pos === 0) return true;
+  if (val.slice(0, pos).includes('\n')) return false;
+  if (!canMeasurePromptVisualLines() || !input.clientWidth) return true;
+  const lineHeight = measurePromptTextHeight(input, 'x');
+  const beforeHeight = measurePromptTextHeight(input, val.slice(0, pos));
+  return beforeHeight <= lineHeight + 1;
+}
+
+function isCaretOnLastVisualLine(input) {
+  const val = input.value || '';
+  const pos = input.selectionStart ?? 0;
+  if (val.length === 0 || pos === val.length) return true;
+  if (val.slice(pos).includes('\n')) return false;
+  if (!canMeasurePromptVisualLines() || !input.clientWidth) return true;
+  const oneLineBox = measurePromptTextHeight(input, 'x');
+  const twoLineBox = measurePromptTextHeight(input, 'x\nx');
+  const pureLineH = Math.max(1, twoLineBox - oneLineBox);
+  const fullHeight = measurePromptTextHeight(input, val);
+  const beforeHeight = measurePromptTextHeight(input, val.slice(0, pos));
+  return fullHeight - beforeHeight < pureLineH / 2;
+}
+
+function promptTextIsMultiline(input, text) {
+  if (text.includes('\n')) return true;
+  if (!canMeasurePromptVisualLines() || !input.clientWidth) return false;
+  const lineHeight = measurePromptTextHeight(input, 'x');
+  return measurePromptTextHeight(input, text) > lineHeight + 1;
+}
+
+function applyPromptHistoryText(text, { caretAtStart = false } = {}) {
+  const value = typeof text === 'string' ? text : '';
+  els.promptInput.value = value;
+  const caret = caretAtStart ? 0 : value.length;
+  els.promptInput.setSelectionRange(caret, caret);
+  resizePromptInput();
+  syncSendBtnState();
+  els.promptInput.scrollTop = caretAtStart ? 0 : els.promptInput.scrollHeight;
+  syncPromptHighlightLayout();
 }
 
 async function submitPrompt() {
@@ -2406,6 +2902,7 @@ async function submitPrompt() {
   }
   const text = els.promptInput.value.trim();
   if (!text && state.attachments.length === 0) return;
+  resetPromptHistoryNav();
 
   const thread = getActiveThread();
   const run = thread?.latestRun || (!state.isNewDraft ? state.activeRun : null);
@@ -2422,8 +2919,10 @@ async function submitPrompt() {
   syncPromptHighlight();
   state.attachments = [];
   renderAttachments();
-  state.isNewDraft = false;
   state.stickToBottom = true;
+  // Don't clear the draft yet: until app_start_run resolves, polling may still return
+  // the previous run and would flash / snap the view back to it.
+  const epoch = state.viewEpoch;
 
   try {
     const payload = await callServer('app_start_run', {
@@ -2433,10 +2932,15 @@ async function submitPrompt() {
       resumeSessionId,
       attachments: outgoingAttachments,
     });
-    if (payload?.activeRun?.id) {
-      state.selectedRunId = payload.activeRun.id;
+    // The user may have hit "+ 新对话" or picked another conversation while we waited;
+    // applyPayload then merges background data only and leaves the view alone.
+    if (state.viewEpoch === epoch) {
+      state.isNewDraft = false;
+      if (payload?.activeRun?.id) {
+        state.selectedRunId = payload.activeRun.id;
+      }
     }
-    applyPayload(payload);
+    applyPayload(payload, { expectedEpoch: epoch });
     schedulePoll(400);
   } catch (err) {
     els.promptInput.value = prevText;
@@ -2452,6 +2956,7 @@ let disposed = false;
 async function pollOnce() {
   if (disposed || state.pollInFlight) return;
   state.pollInFlight = true;
+  const epoch = state.viewEpoch;
   try {
     const payload = await callServer('app_get_state', {
       selectedRunId: state.isNewDraft ? undefined : state.selectedRunId || undefined,
@@ -2460,7 +2965,7 @@ async function pollOnce() {
       knownProvider: state.activeProvider,
     });
     if (disposed) return;
-    applyPayload(payload, { autoFocusLatest: true });
+    applyPayload(payload, { autoFocusLatest: true, expectedEpoch: epoch });
   } catch {
     // ignore transient poll error
   } finally {
@@ -2509,11 +3014,32 @@ els.btnSettings.addEventListener('click', (e) => {
   state.historyOpen = false;
   renderHistoryDrawer();
   state.settingsOpen = !state.settingsOpen;
+  if (state.settingsOpen) {
+    state.settingsView = 'main';
+  }
   renderSettingsDrawer();
   if (state.settingsOpen) {
     els.cwdInput.value = getEffectiveCwd();
     loadPluginStatus();
   }
+});
+
+els.btnOpenArchived?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.settingsView = 'archive';
+  renderSettingsDrawer();
+});
+
+els.btnBackSettings?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.settingsView = 'main';
+  renderSettingsDrawer();
+});
+
+els.btnUnarchiveActive?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const thread = getActiveThread();
+  if (thread) await archiveThread(thread, false);
 });
 
 els.chkFollowCwd.addEventListener('change', async (e) => {
@@ -2591,6 +3117,9 @@ els.cwdInput.addEventListener('blur', () => {
 
 els.btnNew.addEventListener('click', () => {
   closePopovers();
+  resetPromptHistoryNav();
+  // Invalidate every request already in flight so they can't pull us back.
+  state.viewEpoch += 1;
   state.historyOpen = false;
   state.settingsOpen = false;
   state.isNewDraft = true;
@@ -2738,6 +3267,8 @@ els.cwdInput.addEventListener('keydown', async (e) => {
 });
 
 els.promptInput.addEventListener('input', () => {
+  // Any manual edit leaves history browsing and makes the current text a draft.
+  resetPromptHistoryNav();
   resizePromptInput();
   syncSendBtnState();
   syncInlineTriggers();
@@ -2766,6 +3297,7 @@ if (promptResizeObserver && els.promptInput) {
 }
 
 els.promptInput.addEventListener('paste', (e) => {
+  resetPromptHistoryNav();
   const files = e.clipboardData?.files;
   if (files && files.length > 0) {
     e.preventDefault();
@@ -2842,6 +3374,55 @@ els.promptInput.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
       closePopovers();
+      return;
+    }
+  }
+
+  const promptEl = els.promptInput;
+  if (
+    (e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
+    !e.isComposing &&
+    e.keyCode !== 229 &&
+    !e.altKey &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.shiftKey &&
+    promptEl.selectionStart === promptEl.selectionEnd &&
+    state.openPopover !== 'slash' &&
+    !(state.openPopover === 'context' && state.mentionRange)
+  ) {
+    if (e.key === 'ArrowUp' && isCaretOnFirstVisualLine(promptEl)) {
+      if (state.promptHistoryIdx === -1) {
+        const history = getComposerPromptHistory();
+        if (history.length === 0) return;
+        state.promptHistoryDraft = promptEl.value;
+        state.promptHistorySnapshot = history;
+        state.promptHistoryIdx = 0;
+      } else if (state.promptHistoryIdx + 1 < state.promptHistorySnapshot.length) {
+        state.promptHistoryIdx += 1;
+      } else {
+        // Already at the oldest entry: stay on it and keep the caret at line start.
+        e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      const text = state.promptHistorySnapshot[state.promptHistoryIdx] || '';
+      applyPromptHistoryText(text, { caretAtStart: promptTextIsMultiline(promptEl, text) });
+      return;
+    }
+
+    if (e.key === 'ArrowDown' && state.promptHistoryIdx >= 0 && isCaretOnLastVisualLine(promptEl)) {
+      e.preventDefault();
+      if (state.promptHistoryIdx > 0) {
+        state.promptHistoryIdx -= 1;
+        applyPromptHistoryText(state.promptHistorySnapshot[state.promptHistoryIdx] || '', {
+          caretAtStart: false,
+        });
+      } else {
+        const draft = state.promptHistoryDraft;
+        resetPromptHistoryNav();
+        applyPromptHistoryText(draft, { caretAtStart: false });
+      }
       return;
     }
   }
@@ -2981,6 +3562,8 @@ async function boot() {
     disposed = true;
     uiAbort.abort();
     promptResizeObserver?.disconnect();
+    promptMeasureEl?.remove();
+    promptMeasureEl = null;
     effortSlider?.destroy?.();
     clearTimeout(state.pollTimer);
     clearTimeout(state.contextSearchTimer);
