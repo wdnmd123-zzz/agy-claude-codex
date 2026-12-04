@@ -176,7 +176,7 @@ fi
 | 缺少 `server/dist/index.mjs` | 说明使用了未构建的源码目录；在插件目录执行 `npm install && npm run build` 即可生成 |
 | 面板提示找不到 Codex | `codex` 不在 `PATH` 时，设置环境变量 `AGY_CODEX_BIN` 指向 `codex` 可执行文件；插件也会自动扫描 VS Code 系扩展目录里的 `openai.chatgpt-*` 内置二进制 |
 | 面板提示找不到 Claude | 确认终端里 `claude --version` 可用，并已登录 |
-| 升级插件 | 重新执行步骤 2–5 即可（步骤 3 会清空旧文件后覆盖；任务历史存放在宿主分配的数据目录，不在插件目录内） |
+| 升级 / 卸载重装插件 | 重新执行步骤 2–5 即可（步骤 3 会清空旧文件后覆盖）；任务历史、上传附件与双引擎配置持久化保存在 `~/.gemini/config/agy-claude-codex/`（不在插件目录或宿主 `plugin_data` 内），卸载重装或覆盖升级均不会丢失（从旧版升级首次启动时会自动迁移原有 `plugin_data` 记录） |
 
 ---
 

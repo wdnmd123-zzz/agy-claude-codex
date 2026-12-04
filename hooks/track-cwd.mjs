@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 /**
  * Antigravity SessionStart & PreInvocation hook for agy-claude-codex:
- * Records the active Antigravity conversation's working directory into PLUGIN_DATA
- * so the agy-claude-codex MCP server can follow each conversation's workspace automatically.
+ * Records the active Antigravity conversation's working directory into the persistent
+ * ~/.gemini/config/agy-claude-codex directory so the MCP server follows each workspace automatically.
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const PLUGIN_ROOT = path.resolve(__dirname, '..');
-const DATA_DIR = process.env.PLUGIN_DATA || path.join(PLUGIN_ROOT, '.data');
+const DATA_DIR =
+  process.env.AGY_CLAUDE_CODEX_DATA_DIR ||
+  path.join(os.homedir(), '.gemini', 'config', 'agy-claude-codex');
 const STORE_FILE = path.join(DATA_DIR, 'conversation-cwds.json');
 const MAX_ENTRIES = 100;
 

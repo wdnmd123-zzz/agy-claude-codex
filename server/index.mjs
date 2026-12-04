@@ -43,7 +43,9 @@ function parseArg(prefix, fallback) {
   return hit ? hit.slice(prefix.length) : fallback;
 }
 
-const DATA_DIR = parseArg('--data-dir=', path.join(PLUGIN_ROOT, '.data'));
+const DEFAULT_DATA_DIR = path.join(os.homedir(), '.gemini', 'config', 'agy-claude-codex');
+const DATA_DIR = parseArg('--data-dir=', process.env.AGY_CLAUDE_CODEX_DATA_DIR || DEFAULT_DATA_DIR);
+const LEGACY_DATA_DIR = parseArg('--legacy-data-dir=', process.env.PLUGIN_DATA || '');
 const RUNS_DIR = path.join(DATA_DIR, 'runs');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
@@ -53,6 +55,53 @@ const UI_HTML_PATH =
 
 fs.mkdirSync(RUNS_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+// Non-destructive one-time migration from host-managed ${PLUGIN_DATA} (which Antigravity deletes
+// on plugin uninstall) into ~/.gemini/config/agy-claude-codex/ so history survives uninstall/reinstall.
+function migrateLegacyData(legacyDir, targetDir) {
+  if (!legacyDir) return;
+  try {
+    const srcRoot = path.resolve(legacyDir);
+    const dstRoot = path.resolve(targetDir);
+    if (srcRoot.toLowerCase() === dstRoot.toLowerCase() || !fs.existsSync(srcRoot)) return;
+
+    const copyIfMissing = (src, dst) => {
+      try {
+        if (!fs.existsSync(src) || fs.existsSync(dst)) return;
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(src, dst);
+      } catch {
+        // ignore single-file errors
+      }
+    };
+
+    const copyDirMissing = (srcDir, dstDir) => {
+      if (!fs.existsSync(srcDir)) return;
+      fs.mkdirSync(dstDir, { recursive: true });
+      for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+        const s = path.join(srcDir, entry.name);
+        const d = path.join(dstDir, entry.name);
+        if (entry.isDirectory()) {
+          copyDirMissing(s, d);
+        } else if (entry.isFile()) {
+          copyIfMissing(s, d);
+        }
+      }
+    };
+
+    copyIfMissing(path.join(srcRoot, 'config.json'), path.join(dstRoot, 'config.json'));
+    copyIfMissing(
+      path.join(srcRoot, 'conversation-cwds.json'),
+      path.join(dstRoot, 'conversation-cwds.json')
+    );
+    copyDirMissing(path.join(srcRoot, 'runs'), path.join(dstRoot, 'runs'));
+    copyDirMissing(path.join(srcRoot, 'uploads'), path.join(dstRoot, 'uploads'));
+  } catch {
+    // never block server startup
+  }
+}
+
+migrateLegacyData(LEGACY_DATA_DIR, DATA_DIR);
 
 // Release the Windows directory handle on PLUGIN_ROOT (which Antigravity sets as the MCP server's
 // initial cwd) so uninstalling or upgrading the plugin never fails with EBUSY/unlinkat errors.
