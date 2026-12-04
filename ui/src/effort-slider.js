@@ -29,6 +29,8 @@ const THEMES = Object.freeze({
     accent: '#e07b53',
     accentLow: '#b59385',
     accentMax: '#f4a37f',
+    accentLowLight: '#8c6252',
+    accentMaxLight: '#c84b1d',
     core: [224, 123, 83],
     glow: [255, 226, 206],
     speedMul: 1.0,
@@ -38,6 +40,8 @@ const THEMES = Object.freeze({
     accent: '#38bdf8',
     accentLow: '#7fa8be',
     accentMax: '#7dd3fc',
+    accentLowLight: '#54788c',
+    accentMaxLight: '#0369a1',
     core: [56, 189, 248],
     glow: [204, 240, 255],
     speedMul: 1.0,
@@ -304,6 +308,7 @@ export function createEffortSlider({
   let draftIdx = null;
   let snapIdx = null;
   let dragging = false;
+  let activePointerId = null;
   let hasDragged = false;
   let downClientX = NaN;
   let draftPct = null;
@@ -353,10 +358,17 @@ export function createEffortSlider({
     return `linear-gradient(90deg, rgba(${r}, ${g}, ${b}, 0.28) 0%, ${endHex} 100%)`;
   }
 
+  function isLightTheme() {
+    return document.documentElement.dataset.theme === 'light';
+  }
+
   function valueColorFor(idx) {
-    if (idx >= count - 1) return palette.accentMax;
-    if (idx <= 0) return palette.accentLow;
-    return mixHex(palette.accentLow, palette.accentMax, idx / Math.max(1, count - 1));
+    const light = isLightTheme();
+    const low = light ? palette.accentLowLight : palette.accentLow;
+    const max = light ? palette.accentMaxLight : palette.accentMax;
+    if (idx >= count - 1) return max;
+    if (idx <= 0) return low;
+    return mixHex(low, max, idx / Math.max(1, count - 1));
   }
 
   function triggerMaxBloom() {
@@ -556,7 +568,18 @@ export function createEffortSlider({
     }
   }
 
-  function finishDrag(clientX, cancelled = false) {
+  function releaseCapture() {
+    if (activePointerId === null) return;
+    const pid = activePointerId;
+    activePointerId = null;
+    try {
+      if (trackEl.hasPointerCapture?.(pid)) {
+        trackEl.releasePointerCapture?.(pid);
+      }
+    } catch {}
+  }
+
+  function finishDrag(clientX, cancelled = false, { notify = true } = {}) {
     if (!dragging) return;
     let p = draftPct !== null ? draftPct : pctFor(officialIdx);
     if (typeof clientX === 'number') {
@@ -572,6 +595,7 @@ export function createEffortSlider({
     draftIdx = null;
     snapIdx = finalIdx;
     knobEl.classList.remove('is-dragging');
+    releaseCapture();
 
     if (!cancelled && finalIdx !== officialIdx) {
       officialIdx = finalIdx;
@@ -579,7 +603,7 @@ export function createEffortSlider({
     }
 
     motion.target = pctFor(finalIdx);
-    if (prefersReducedMotion()) {
+    if (!visible || prefersReducedMotion()) {
       motion.x = motion.target;
       motion.v = 0;
       snapIdx = null;
@@ -593,14 +617,17 @@ export function createEffortSlider({
       applyVisual(motion.x, finalIdx);
       startMotion();
     }
-    onDragEnd?.();
+    if (notify) onDragEnd?.();
   }
+
+  const sliderAbort = new AbortController();
 
   trackEl.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     dragging = true;
+    activePointerId = e.pointerId;
     hasDragged = false;
     downClientX = e.clientX;
     snapIdx = null;
@@ -613,6 +640,13 @@ export function createEffortSlider({
 
   trackEl.addEventListener('pointermove', (e) => {
     if (!dragging) return;
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    // Safety net: if the mouse button was released without a delivered pointerup,
+    // immediately cancel the stale drag instead of hijacking hover movement.
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      finishDrag(undefined, true, { notify: false });
+      return;
+    }
     e.stopPropagation();
     if (!hasDragged && Math.abs(e.clientX - downClientX) >= 2) {
       hasDragged = true;
@@ -622,18 +656,49 @@ export function createEffortSlider({
 
   trackEl.addEventListener('pointerup', (e) => {
     if (!dragging) return;
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
     e.stopPropagation();
     finishDrag(e.clientX, false);
-    try {
-      trackEl.releasePointerCapture?.(e.pointerId);
-    } catch {}
   });
 
   trackEl.addEventListener('pointercancel', (e) => {
     if (!dragging) return;
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
     e.stopPropagation();
     finishDrag(undefined, true);
   });
+
+  trackEl.addEventListener('lostpointercapture', (e) => {
+    if (!dragging) return;
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    finishDrag(undefined, true, { notify: false });
+  });
+
+  window.addEventListener(
+    'pointerup',
+    (e) => {
+      if (!dragging) return;
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      finishDrag(e.clientX, false);
+    },
+    { signal: sliderAbort.signal }
+  );
+
+  window.addEventListener(
+    'pointercancel',
+    () => {
+      if (dragging) finishDrag(undefined, true, { notify: false });
+    },
+    { signal: sliderAbort.signal }
+  );
+
+  window.addEventListener(
+    'blur',
+    () => {
+      if (dragging) finishDrag(undefined, true, { notify: false });
+    },
+    { signal: sliderAbort.signal }
+  );
 
   trackEl.addEventListener('click', (e) => e.stopPropagation());
 
@@ -695,6 +760,13 @@ export function createEffortSlider({
       palette = THEMES[nextTheme] || THEMES.claude;
       applyVisual(motion.x, shownIdx());
     },
+    refreshColors() {
+      syncHeader(shownIdx());
+    },
+    getColor(effortId) {
+      const idx = effortId ? levelsArr.findIndex((l) => l.id === effortId) : officialIdx;
+      return valueColorFor(idx === -1 ? officialIdx : idx);
+    },
     // Rebuild the tick marks when the selected model exposes a different set of
     // supported reasoning levels. Returns the effort actually selected: if the
     // current one is unsupported, it falls back to the model's suggested level
@@ -716,7 +788,9 @@ export function createEffortSlider({
       };
 
       const idx = resolveIdx(clean);
-      const same = clean.length === count && clean.every((l, i) => l.id === levelsArr[i]?.id);
+      const same =
+        clean.length === count &&
+        clean.every((l, i) => l.id === levelsArr[i]?.id && l.label === levelsArr[i]?.label);
       const resolvedId = clean[idx]?.id ?? effortId;
 
       if (!same) {
@@ -744,6 +818,7 @@ export function createEffortSlider({
     setVisible(isOpen) {
       visible = Boolean(isOpen);
       if (visible) {
+        if (dragging) finishDrag(undefined, true, { notify: false });
         const rect = trackEl.getBoundingClientRect();
         if (rect.width > 0) {
           trackWidth = rect.width;
@@ -752,11 +827,14 @@ export function createEffortSlider({
         applyVisual(motion.x, shownIdx());
         if (currentEnergy > 0) startCanvas(true);
       } else {
+        if (dragging) finishDrag(undefined, true, { notify: false });
         stopCanvas();
       }
     },
     destroy() {
       visible = false;
+      if (dragging) finishDrag(undefined, true, { notify: false });
+      sliderAbort.abort();
       stopCanvas();
       stopMotion();
       ro?.disconnect();

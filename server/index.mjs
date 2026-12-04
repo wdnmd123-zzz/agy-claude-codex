@@ -200,6 +200,7 @@ function defaultProviderConfig(providerId) {
         : '',
     effort: meta.validEfforts.has(settings.defaultEffort) ? settings.defaultEffort : meta.defaultEffort,
     permissionMode: meta.defaultMode,
+    ...(providerId === 'claude' ? { ultracode: false } : {}),
   };
 }
 
@@ -207,10 +208,12 @@ function normalizeProviderConfig(providerId, saved) {
   const meta = PROVIDER_META[providerId];
   const fallback = defaultProviderConfig(providerId);
   const raw = saved && typeof saved === 'object' ? saved : {};
+  const legacyUltracode = providerId === 'claude' && raw.effort === 'ultracode';
   return {
     model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : fallback.model,
     effort: meta.validEfforts.has(raw.effort) ? raw.effort : fallback.effort,
     permissionMode: meta.validModes.has(raw.permissionMode) ? raw.permissionMode : fallback.permissionMode,
+    ...(providerId === 'claude' ? { ultracode: Boolean(raw.ultracode || legacyUltracode) } : {}),
   };
 }
 
@@ -266,6 +269,9 @@ function saveConfig(patch = {}) {
 
   if (typeof patch.model === 'string' && patch.model.trim()) providerCfg.model = patch.model.trim();
   if (typeof patch.effort === 'string' && meta.validEfforts.has(patch.effort)) providerCfg.effort = patch.effort;
+  if (targetProvider === 'claude' && typeof patch.ultracode === 'boolean') {
+    providerCfg.ultracode = patch.ultracode;
+  }
   if (typeof patch.permissionMode === 'string' && meta.validModes.has(patch.permissionMode)) {
     providerCfg.permissionMode = patch.permissionMode;
   }
@@ -381,6 +387,7 @@ function resolveConfigForConversation(convId) {
     activeProvider,
     model: active.model,
     effort: active.effort,
+    ultracode: activeProvider === 'claude' ? Boolean(active.ultracode) : false,
     permissionMode: active.permissionMode,
     providers: currentConfig.providers,
     defaultCwd: currentConfig.defaultCwd,
@@ -816,6 +823,7 @@ function startRun({
   resumeSessionId,
   model,
   effort,
+  ultracode,
   permissionMode,
   source = 'antigravity',
   attachments = [],
@@ -827,6 +835,14 @@ function startRun({
 
   const effModel = (model && model.trim()) || cfg.model;
   const effEffort = (effort && meta.validEfforts.has(effort) ? effort : cfg.effort) || meta.defaultEffort;
+  const effUltracode =
+    providerId === 'claude'
+      ? typeof ultracode === 'boolean'
+        ? ultracode
+        : effort === 'ultracode'
+        ? true
+        : Boolean(cfg.ultracode)
+      : false;
   const effMode =
     (permissionMode && meta.validModes.has(permissionMode) ? permissionMode : cfg.permissionMode) ||
     meta.defaultMode;
@@ -867,6 +883,7 @@ function startRun({
     cwd: effCwd,
     model: effModel,
     effort: effEffort,
+    ultracode: effUltracode,
     permissionMode: effMode,
     resumeFrom: resumeSessionId || null,
     sessionId: resumeSessionId || null,
@@ -899,6 +916,7 @@ function startRun({
     resolvedCwd,
     model: effModel,
     effort: effEffort,
+    ultracode: effUltracode,
     permissionMode: effMode,
     resumeSessionId,
     attachments: cleanAttachments,
@@ -1342,6 +1360,10 @@ const TOOLS = [
           enum: CLAUDE_EFFORT_ENUM,
           description: 'Optional effort override. Omit to respect the user selection in the UI.',
         },
+        ultracode: {
+          type: 'boolean',
+          description: 'Optional Ultracode mode override. Omit to respect the user toggle in the UI.',
+        },
         permissionMode: {
           type: 'string',
           enum: CLAUDE_MODE_ENUM,
@@ -1508,6 +1530,7 @@ const TOOLS = [
         provider: { type: 'string', enum: ['claude', 'codex'] },
         model: { type: 'string' },
         effort: { type: 'string' },
+        ultracode: { type: 'boolean' },
         permissionMode: { type: 'string' },
         defaultCwd: { type: 'string' },
         followConversationCwd: { type: 'boolean' },
@@ -1760,6 +1783,7 @@ function providerConfigPayload(providerId, convId) {
       provider: providerId,
       model: cfg.model,
       effort: cfg.effort,
+      ...(providerId === 'claude' ? { ultracode: Boolean(cfg.ultracode) } : {}),
       permissionMode: cfg.permissionMode,
       defaultCwd: currentConfig.defaultCwd,
       followConversationCwd: currentConfig.followConversationCwd,
@@ -1819,17 +1843,19 @@ function startProviderTask({ provider, args, convId }) {
     resumeSessionId: args.resumeSessionId,
     model: args.model,
     effort: args.effort,
+    ultracode: args.ultracode,
     permissionMode: args.permissionMode,
     source: 'antigravity',
   });
   const payload = buildUiPayload(run.id, convId);
   const label = providerMeta(provider).label;
   const waitTool = provider === 'codex' ? 'codex_wait_task' : 'claude_wait_task';
+  const effortDesc = `${run.effort}${run.ultracode ? ' + Ultracode' : ''}`;
   return {
     content: [
       {
         type: 'text',
-        text: `已派发任务给 ${label}（runId: ${run.id}，模型: ${run.model}，强度: ${run.effort}，权限模式: ${run.permissionMode}，目录: ${run.cwd}）。用户可在 agy-Claude/Codex 侧边栏实时查看执行过程。请调用 ${waitTool}(runId="${run.id}") 等待完成。`,
+        text: `已派发任务给 ${label}（runId: ${run.id}，模型: ${run.model}，强度: ${effortDesc}，权限模式: ${run.permissionMode}，目录: ${run.cwd}）。用户可在 agy-Claude/Codex 侧边栏实时查看执行过程。请调用 ${waitTool}(runId="${run.id}") 等待完成。`,
       },
     ],
     structuredContent: payload,
@@ -1870,7 +1896,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
       content: [
         {
           type: 'text',
-          text: `agy-Claude/Codex 面板已就绪。引擎: ${label} | 模型: ${payload.config.model} | 强度: ${payload.config.effort} | 权限模式: ${payload.config.permissionMode} | 目录: ${payload.config.effectiveCwd} | ${activeText}`,
+          text: `agy-Claude/Codex 面板已就绪。引擎: ${label} | 模型: ${payload.config.model} | 强度: ${payload.config.effort}${payload.config.ultracode ? ' + Ultracode' : ''} | 权限模式: ${payload.config.permissionMode} | 目录: ${payload.config.effectiveCwd} | ${activeText}`,
         },
       ],
       structuredContent: payload,

@@ -24,6 +24,13 @@
       --danger: var(--color-text-danger, #ff453a);
       --warning: var(--color-text-warning, #ffd60a);
       --info: var(--color-text-info, #0a84ff);
+      --cmd-color: #58a6ff;
+      --cmd-bg: rgba(88, 166, 255, 0.15);
+      --ultracode-color: #af87ff;
+      --ultracode-switch: #9b6dff;
+      --ultracode-bg: rgba(175, 135, 255, 0.16);
+      --ultracode-border: rgba(175, 135, 255, 0.44);
+      --ultracode-glow: rgba(175, 135, 255, 0.38);
       --font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif);
       --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 
@@ -65,6 +72,13 @@
       --danger: var(--color-text-danger, #ff3b30);
       --warning: var(--color-text-warning, #ff9f0a);
       --info: var(--color-text-info, #007aff);
+      --cmd-color: #0969da;
+      --cmd-bg: rgba(9, 105, 218, 0.11);
+      --ultracode-color: #8700ff;
+      --ultracode-switch: #8700ff;
+      --ultracode-bg: rgba(135, 0, 255, 0.11);
+      --ultracode-border: rgba(135, 0, 255, 0.34);
+      --ultracode-glow: rgba(135, 0, 255, 0.32);
 
       --ios-bar-bg: rgba(249, 249, 252, 0.9);
       --ios-sheet-bg: rgba(255, 255, 255, 0.97);
@@ -1628,23 +1642,84 @@
       background: var(--ios-card-bg);
     }
 
+    .composer-editor-wrap {
+      position: relative;
+      width: 100%;
+      display: block;
+    }
+
+    .composer-highlight,
     .composer-textarea {
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 400;
+      line-height: 1.48;
+      letter-spacing: normal;
+      word-spacing: normal;
+      tab-size: 4;
+      font-kerning: normal;
+      font-variant-ligatures: none;
+      white-space: pre-wrap;
+      overflow-wrap: break-word;
+      word-break: break-word;
+      padding: 11px 14px 8px;
+      margin: 0;
+      border: none;
+      box-sizing: border-box;
+    }
+
+    .composer-highlight {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      overflow: hidden;
+      color: var(--text-primary);
+      background: transparent;
+      z-index: 1;
+      user-select: none;
+    }
+
+    .composer-textarea {
+      position: relative;
+      z-index: 2;
+      display: block;
       width: 100%;
       min-height: 58px;
       max-height: 140px;
       resize: none;
-      border: none;
       outline: none;
       background: transparent;
-      color: var(--text-primary);
-      font-family: var(--font-sans);
-      font-size: 13px;
-      line-height: 1.48;
-      padding: 11px 14px 8px;
+      color: transparent;
+      -webkit-text-fill-color: transparent;
+      caret-color: var(--text-primary);
+      overflow-y: auto;
     }
 
     .composer-textarea::placeholder {
       color: var(--text-tertiary);
+      -webkit-text-fill-color: var(--text-tertiary);
+    }
+
+    .composer-textarea::selection {
+      background: rgba(59, 130, 246, 0.28);
+      color: transparent;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .cmd-token {
+      color: var(--cmd-color);
+      background: var(--cmd-bg);
+      border-radius: 4px;
+      box-shadow: 0 0 0 1px var(--cmd-bg);
+    }
+
+    .prompt-body .cmd-token {
+      font-weight: 500;
+      padding: 0 3px;
+      box-shadow: none;
     }
 
     .composer-controls {
@@ -1724,6 +1799,17 @@
       font-size: 11px;
       font-weight: 500;
       flex-shrink: 0;
+    }
+
+    .ultracode-pill {
+      display: none;
+      align-items: center;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1;
+      color: var(--ultracode-color);
+      flex-shrink: 0;
+      letter-spacing: -0.01em;
     }
 
     .controls-spacer {
@@ -2062,6 +2148,88 @@
       background-color: rgba(var(--ces-accent-rgb, 224, 123, 83), 0.08);
     }
 
+    .ultracode-row {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 8px;
+      padding: 8px 10px 3px;
+      border-top: 0.5px solid var(--ios-hairline-soft);
+      cursor: pointer;
+    }
+
+    .ultracode-row.visible {
+      display: flex;
+    }
+
+    .ultracode-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 1.5px;
+      min-width: 0;
+    }
+
+    .ultracode-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+      transition: color 0.16s ease;
+    }
+
+    .ultracode-row.active .ultracode-title {
+      color: var(--ultracode-color);
+    }
+
+    .ultracode-desc {
+      font-size: 10.5px;
+      color: var(--text-tertiary);
+      line-height: 1.35;
+    }
+
+    .ultracode-switch {
+      appearance: none;
+      -webkit-appearance: none;
+      position: relative;
+      width: 36px;
+      height: 21px;
+      border-radius: 999px;
+      background: var(--ios-switch-off);
+      border: none;
+      margin: 0;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.24s var(--ios-spring);
+      outline: none;
+    }
+
+    .ultracode-switch::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 17px;
+      height: 17px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1.5px 4px rgba(0, 0, 0, 0.28), 0 0.5px 1px rgba(0, 0, 0, 0.12);
+      transition: transform 0.24s var(--ios-spring);
+    }
+
+    .ultracode-switch:checked {
+      background: var(--ultracode-switch);
+      box-shadow: 0 0 10px var(--ultracode-glow);
+    }
+
+    .ultracode-switch:checked::after {
+      transform: translateX(15px);
+    }
+
+    .ultracode-switch:focus-visible {
+      box-shadow: 0 0 0 2.5px var(--ultracode-glow);
+    }
+
     .ces-ag-effort-head {
       display: flex;
       align-items: center;
@@ -2385,10 +2553,17 @@
           <div id="effortRow" class="ces-ag-effort-row">
             <div class="ces-ag-effort-head">
               <span id="effortTitleText" class="ces-ag-effort-title">思考强度</span>
-              <span id="effortLabelText" class="ces-ag-effort-value">极高</span>
+              <span id="effortLabelText" class="ces-ag-effort-value">High</span>
             </div>
             <div id="effortSliderWrap" class="ces-inline"></div>
           </div>
+          <label id="ultracodeRow" class="ultracode-row" title="独立开关：在当前思考强度下开启多 Agent 动态工作流编排">
+            <span class="ultracode-meta">
+              <span class="ultracode-title">Ultracode</span>
+              <span class="ultracode-desc">多 Agent 动态工作流编排（独立于思考强度）</span>
+            </span>
+            <input id="chkUltracode" class="ultracode-switch" type="checkbox" />
+          </label>
         </div>
       </div>
 
@@ -2442,7 +2617,10 @@
 
       <div id="composerBox" class="composer-box">
         <div id="composerAttachments" class="composer-attachments"></div>
-        <textarea id="promptInput" class="composer-textarea" rows="2" placeholder="向 Claude Code 发送指令，输入 / 调用 Skill，Enter 发送 / Shift+Enter 换行"></textarea>
+        <div class="composer-editor-wrap">
+          <div id="promptHighlight" class="composer-highlight" aria-hidden="true"></div>
+          <textarea id="promptInput" class="composer-textarea" rows="2" placeholder="向 Claude Code 发送指令，输入 / 调用 Skill，Enter 发送 / Shift+Enter 换行"></textarea>
+        </div>
         <div class="composer-controls">
           <button id="btnExtra" class="toolbar-icon-btn" title="上传文件或添加上下文" aria-label="上传文件或添加上下文">
             <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
@@ -2453,11 +2631,12 @@
           <button id="btnModelPicker" class="picker-trigger" title="切换模型与思考强度">
             <span id="selectedModelText">加载中...</span>
             <span id="selectedEffortText" class="effort-tag"></span>
+            <span id="selectedUltracodeTag" class="ultracode-pill" title="Ultracode 已开启">ultra</span>
           </button>
           <div class="controls-spacer"></div>
           <button id="btnModePicker" class="mode-trigger" title="切换权限模式">
             <span id="selectedModeIcon" style="display:inline-flex;align-items:center;"></span>
-            <span id="selectedModeText">自动模式</span>
+            <span id="selectedModeText">Auto</span>
           </button>
           <div id="actionBtnWrap" style="display:inline-flex;flex-shrink:0;">
             <button id="btnSend" class="send-btn" title="发送" aria-label="发送">

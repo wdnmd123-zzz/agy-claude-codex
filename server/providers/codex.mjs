@@ -18,6 +18,7 @@ export const CODEX_VALID_EFFORTS = new Set([
   'xhigh',
   'max',
   'ultra',
+  'persistent',
 ]);
 export const CODEX_VALID_MODES = new Set([
   'workspace-write',
@@ -28,7 +29,7 @@ export const CODEX_VALID_MODES = new Set([
 ]);
 export const CODEX_DEFAULT_EFFORT = 'high';
 export const CODEX_DEFAULT_MODE = 'workspace-write';
-export const CODEX_DEFAULT_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh', 'max'];
+export const CODEX_DEFAULT_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
 const CODEX_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);

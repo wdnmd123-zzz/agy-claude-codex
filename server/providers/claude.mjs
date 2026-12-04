@@ -464,7 +464,7 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
     return skills;
   }
 
-  function buildArgs({ resolvedCwd, model, effort, permissionMode, resumeSessionId, attachments = [] }) {
+  function buildArgs({ resolvedCwd, model, effort, ultracode = false, permissionMode, resumeSessionId, attachments = [] }) {
     const args = [
       '-p',
       '--output-format',
@@ -479,6 +479,9 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
     }
     if (effort) {
       args.push('--effort', effort);
+    }
+    if (typeof ultracode === 'boolean') {
+      args.push('--settings', JSON.stringify({ ultracode }));
     }
     if (resumeSessionId) {
       args.push('--resume', resumeSessionId);

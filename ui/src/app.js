@@ -11,28 +11,38 @@ import { createEffortSlider } from './effort-slider.js';
 // icons and copy. Switching engines never copies settings across engines.
 // ---------------------------------------------------------------------------
 
-const EFFORT_LABELS = {
-  none: '无',
-  minimal: '极低',
-  low: '低',
-  medium: '中',
-  high: '高',
-  xhigh: '极高',
-  max: '最大',
-  ultra: '极限',
+const CLAUDE_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const CODEX_FALLBACK_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
+
+const CLAUDE_EFFORT_LABELS = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'xhigh',
+  max: 'Max',
 };
 
-const DEFAULT_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const CODEX_EFFORT_LABELS = {
+  none: 'None',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra High',
+  max: 'Max',
+  ultra: 'Ultra',
+  persistent: 'Persistent',
+};
 
-const CLAUDE_EFFORTS = DEFAULT_EFFORT_IDS.map((id) => ({ id, label: EFFORT_LABELS[id] }));
+const CLAUDE_EFFORTS = CLAUDE_EFFORT_IDS.map((id) => ({ id, label: CLAUDE_EFFORT_LABELS[id] }));
 
 const CLAUDE_MODES = [
-  { id: 'auto', icon: '⚡', label: '自动模式', desc: '全自动执行命令与编辑，适合与 Antigravity 联动' },
-  { id: 'acceptEdits', icon: '✏️', label: '自动改文件', desc: '自动批准文件修改，命令受限' },
-  { id: 'plan', icon: '📋', label: '仅规划模式', desc: '只分析与出方案，不修改文件' },
-  { id: 'manual', icon: '🛡️', label: '手动确认', desc: '需要权限确认的操作会被拦截' },
-  { id: 'dontAsk', icon: '🔒', label: '仅白名单', desc: '不询问，仅允许已配置白名单' },
-  { id: 'bypassPermissions', icon: '🚀', label: '跳过权限', desc: '跳过所有权限检查（仅限受控环境）' },
+  { id: 'auto', icon: '⚡', label: 'Auto', shortLabel: 'Auto', desc: '模型分类器自动判断并放行安全操作（--permission-mode auto）' },
+  { id: 'acceptEdits', icon: '✏️', label: 'Accept edits', shortLabel: 'Accept', desc: '自动批准文件编辑，命令执行仍受限（--permission-mode acceptEdits）' },
+  { id: 'plan', icon: '📋', label: 'Plan', shortLabel: 'Plan', desc: '仅分析与制定方案，不执行修改类工具（--permission-mode plan）' },
+  { id: 'manual', icon: '🛡️', label: 'Manual', shortLabel: 'Manual', desc: '危险操作需确认，非交互模式下会被拦截（--permission-mode manual）' },
+  { id: 'dontAsk', icon: '🔒', label: "Don't Ask", shortLabel: "Don't Ask", desc: '不弹窗询问，未预先放行的操作直接拒绝（--permission-mode dontAsk）' },
+  { id: 'bypassPermissions', icon: '🚀', label: 'Bypass Permissions', shortLabel: 'Bypass', desc: '跳过所有权限检查，仅限受控环境（--permission-mode bypassPermissions）' },
 ];
 
 const CLAUDE_MODE_SVGS = {
@@ -45,11 +55,11 @@ const CLAUDE_MODE_SVGS = {
 };
 
 const CODEX_MODES = [
-  { id: 'workspace-write', icon: '⚡', label: '自动写入', desc: '工作区可写并自动执行，适合与 Antigravity 联动' },
-  { id: 'approve-for-me', icon: '🛡️', label: '自动审查', desc: '自动审查审批 + 工作区沙箱' },
-  { id: 'read-only', icon: '📋', label: '只读分析', desc: '只分析代码与输出方案，禁止修改文件' },
-  { id: 'danger-full-access', icon: '🔓', label: '完全访问', desc: '解除沙箱限制，允许访问工作区外与网络' },
-  { id: 'bypass', icon: '🚀', label: '跳过权限', desc: '跳过所有沙箱与确认（仅限受控环境）' },
+  { id: 'workspace-write', icon: '⚡', label: 'Workspace Write', shortLabel: 'Workspace', desc: '工作区沙箱内读写与执行命令，默认断网（-s workspace-write）' },
+  { id: 'approve-for-me', icon: '🛡️', label: 'Approve for me', shortLabel: 'Approve', desc: '工作区沙箱 + 自动审批代理（--approve-for-me）' },
+  { id: 'read-only', icon: '📋', label: 'Read-only', shortLabel: 'Read-only', desc: '只读查看与分析代码，禁止修改文件（-s read-only）' },
+  { id: 'danger-full-access', icon: '🔓', label: 'Full access', shortLabel: 'Full access', desc: '解除沙箱限制，允许访问工作区外与网络（-s danger-full-access）' },
+  { id: 'bypass', icon: '🚀', label: 'Bypass Approvals & Sandbox', shortLabel: 'Bypass', desc: '跳过全部审批与沙箱，仅限受控环境（--dangerously-bypass-approvals-and-sandbox）' },
 ];
 
 const CODEX_MODE_SVGS = {
@@ -137,6 +147,7 @@ const state = {
     activeProvider: 'claude',
     model: '',
     effort: 'xhigh',
+    ultracode: false,
     permissionMode: 'auto',
     defaultCwd: '',
     effectiveCwd: '',
@@ -220,6 +231,8 @@ const els = {
   effortTitleText: document.getElementById('effortTitleText'),
   effortLabelText: document.getElementById('effortLabelText'),
   effortSliderWrap: document.getElementById('effortSliderWrap'),
+  ultracodeRow: document.getElementById('ultracodeRow'),
+  chkUltracode: document.getElementById('chkUltracode'),
   modePopover: document.getElementById('modePopover'),
   modeList: document.getElementById('modeList'),
   extraPopover: document.getElementById('extraPopover'),
@@ -243,10 +256,12 @@ const els = {
   chkResume: document.getElementById('chkResume'),
   resumeLabel: document.getElementById('resumeLabel'),
   cwdInput: document.getElementById('cwdInput'),
+  promptHighlight: document.getElementById('promptHighlight'),
   promptInput: document.getElementById('promptInput'),
   btnModelPicker: document.getElementById('btnModelPicker'),
   selectedModelText: document.getElementById('selectedModelText'),
   selectedEffortText: document.getElementById('selectedEffortText'),
+  selectedUltracodeTag: document.getElementById('selectedUltracodeTag'),
   btnModePicker: document.getElementById('btnModePicker'),
   selectedModeIcon: document.getElementById('selectedModeIcon'),
   selectedModeText: document.getElementById('selectedModeText'),
@@ -321,8 +336,13 @@ function providerLabel(id, short = false) {
   return short ? def.shortLabel : def.label;
 }
 
-function effortLabel(id) {
-  return EFFORT_LABELS[id] || id || '高';
+function effortLabelsFor(provider = state.activeProvider) {
+  return provider === 'codex' ? CODEX_EFFORT_LABELS : CLAUDE_EFFORT_LABELS;
+}
+
+function effortLabel(id, provider = state.activeProvider) {
+  const labels = effortLabelsFor(provider);
+  return labels[id] || CLAUDE_EFFORT_LABELS[id] || CODEX_EFFORT_LABELS[id] || id || 'High';
 }
 
 function modeInfo(id) {
@@ -330,14 +350,41 @@ function modeInfo(id) {
   return modes.find((m) => m.id === id) || modes[0];
 }
 
-// Codex models may advertise their own reasoning levels via the catalog. Claude keeps the
-// fixed five levels. Fall back to the common list when no usable metadata is present.
-function levelsForModel(modelInfo) {
+// Each engine uses its own native effort tiers and English labels:
+// - Claude Code: low / medium / high / xhigh / max (plus separate Ultracode toggle)
+// - Codex: per-model supportedReasoningLevels from the catalog, falling back to low / medium / high / xhigh
+function levelsForModel(modelInfo, provider = state.activeProvider) {
+  const labels = effortLabelsFor(provider);
   const supported = Array.isArray(modelInfo?.supportedReasoningLevels)
-    ? modelInfo.supportedReasoningLevels.filter((id) => EFFORT_LABELS[id])
+    ? modelInfo.supportedReasoningLevels.filter((id) => labels[id])
     : [];
-  const ids = supported.length >= 2 ? supported : DEFAULT_EFFORT_IDS;
-  return ids.map((id) => ({ id, label: EFFORT_LABELS[id] || id }));
+  const fallbackIds = provider === 'codex' ? CODEX_FALLBACK_EFFORT_IDS : CLAUDE_EFFORT_IDS;
+  const ids = supported.length >= 2 ? supported : fallbackIds;
+  return ids.map((id) => ({ id, label: labels[id] || id }));
+}
+
+function isUltracodeActive() {
+  return state.activeProvider === 'claude' && Boolean(state.config.ultracode);
+}
+
+function renderUltracodeState() {
+  const isClaude = state.activeProvider === 'claude';
+  const active = isUltracodeActive();
+  if (els.ultracodeRow) {
+    els.ultracodeRow.classList.toggle('visible', isClaude);
+    els.ultracodeRow.classList.toggle('active', active);
+  }
+  if (els.chkUltracode) {
+    els.chkUltracode.checked = active;
+  }
+  if (els.selectedEffortText) {
+    els.selectedEffortText.textContent = effortLabel(state.config.effort);
+    const color = effortSlider?.getColor?.(state.config.effort);
+    if (color) els.selectedEffortText.style.color = color;
+  }
+  if (els.selectedUltracodeTag) {
+    els.selectedUltracodeTag.style.display = active ? 'inline-flex' : 'none';
+  }
 }
 
 function currentModelInfo() {
@@ -349,9 +396,9 @@ function syncEffortLevels() {
   const chosen = effortSlider.setLevels(levelsForModel(info), state.config.effort, info?.suggestedEffort);
   if (chosen && chosen !== state.config.effort) {
     state.config.effort = chosen;
-    els.selectedEffortText.textContent = effortLabel(chosen);
     updateConfig({ effort: chosen }).catch(() => {});
   }
+  renderUltracodeState();
 }
 
 // Track user scroll position so auto-scroll doesn't fight manual reading
@@ -628,7 +675,11 @@ app.ontoolresult = (result) => {
 };
 
 app.onhostcontextchanged = (ctx) => {
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.theme) {
+    applyDocumentTheme(ctx.theme);
+    effortSlider?.refreshColors?.();
+    renderUltracodeState();
+  }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
@@ -679,6 +730,7 @@ function renderEngineChrome() {
   if (els.promptInput) els.promptInput.placeholder = def.placeholder;
   state.slashPrefix = def.slashPrefix;
   effortSlider.setTheme(def.id);
+  syncPromptHighlight();
 }
 
 function syncSendBtnState() {
@@ -987,10 +1039,11 @@ function renderControls() {
   renderEngineChrome();
 
   els.selectedModelText.textContent = cfg.model || '选择模型';
-  els.selectedEffortText.textContent = effortLabel(cfg.effort);
+  renderUltracodeState();
   const m = modeInfo(cfg.permissionMode);
   els.selectedModeIcon.innerHTML = def.modeSvgs[m.id] || def.modeSvgs[def.modes[0].id];
-  els.selectedModeText.textContent = m.label;
+  els.selectedModeText.textContent = m.shortLabel || m.label;
+  els.btnModePicker.title = `权限模式: ${m.label}`;
   renderCwdSettings();
   els.runCount.textContent = String(groupRunsIntoThreads(state.runs).length);
 
@@ -1304,12 +1357,16 @@ function renderTimeline() {
             )
             .join('')}</div>`
         : '';
+      const promptBodyHtml =
+        run.source === 'antigravity'
+          ? escapeHtml(promptText)
+          : renderCommandHighlightedHtml(promptText, { allowDollar: (run.provider || 'claude') === 'codex' });
       promptCard.innerHTML = `
         <div class="prompt-head">
           <span class="prompt-head-title">${run.source === 'antigravity' ? `${ANTIGRAVITY_ICON_SVG}<span>Antigravity 派发任务单</span>` : '👤 你的指令'}</span>
           <span>${formatTime(run.createdAt)}</span>
         </div>
-        <div class="prompt-body ${isPromptOpen || !isLong ? 'expanded' : ''}">${escapeHtml(promptText)}</div>
+        <div class="prompt-body ${isPromptOpen || !isLong ? 'expanded' : ''}">${promptBodyHtml}</div>
         ${attsHtml}
         ${isLong ? `<button class="link-btn" data-toggle-prompt="1">${isPromptOpen ? '收起任务单' : '展开完整任务单'}</button>` : ''}
       `;
@@ -1664,7 +1721,8 @@ function jumpToTimelineNavItem(item) {
   if (!target) return;
   state.stickToBottom = false;
   const top = Math.max(0, target.offsetTop - 12);
-  els.timeline.scrollTo({ top, behavior: 'smooth' });
+  els.timeline.scrollTop = top;
+  updateActiveTimelineNavTick();
   target.classList.remove('tnav-flash');
   void target.offsetWidth;
   target.classList.add('tnav-flash');
@@ -1809,9 +1867,9 @@ const effortSlider = createEffortSlider({
   theme: 'claude',
   onSelect: async (item) => {
     state.config.effort = item.id;
-    els.selectedEffortText.textContent = item.label;
+    renderUltracodeState();
     await updateConfig({ effort: item.id });
-    showToast(`${providerDef().effortToast}: ${item.label} (${item.id})`);
+    showToast(`${providerDef().effortToast}: ${item.label}`);
   },
   onDragEnd: () => {
     suppressOutsideClickUntil = Date.now() + 180;
@@ -2001,7 +2059,7 @@ function renderContextList() {
     `;
     div.addEventListener('mouseenter', () => {
       state.contextActiveIdx = idx;
-      highlightListActive(els.contextList, idx);
+      highlightListActive(els.contextList, idx, { scroll: false });
     });
     div.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2065,12 +2123,12 @@ function getFilteredSkills() {
   return scored.map((x) => x.s);
 }
 
-function highlightListActive(container, idx) {
+function highlightListActive(container, idx, { scroll = true } = {}) {
   const items = container.querySelectorAll('.popover-item');
   items.forEach((el, i) => {
     const on = i === idx;
     el.classList.toggle('active', on);
-    if (on) el.scrollIntoView({ block: 'nearest' });
+    if (on && scroll) el.scrollIntoView({ block: 'nearest' });
   });
 }
 
@@ -2098,7 +2156,7 @@ function renderSlashList() {
     div.innerHTML = `
       <div style="min-width:0;flex:1;">
         <div style="display:flex;align-items:center;gap:6px;">
-          <span class="popover-item-title" style="font-family:var(--font-mono);">${escapeHtml(skill.command)}</span>
+          <span class="popover-item-title" style="font-family:var(--font-mono);color:var(--cmd-color);">${escapeHtml(skill.command)}</span>
           <span class="skill-source-badge ${badgeClass}">${escapeHtml(badgeLabel)}</span>
         </div>
         ${skill.description ? `<div class="popover-item-desc">${escapeHtml(skill.description)}</div>` : ''}
@@ -2106,7 +2164,7 @@ function renderSlashList() {
     `;
     div.addEventListener('mouseenter', () => {
       state.slashActiveIdx = idx;
-      highlightListActive(els.slashList, idx);
+      highlightListActive(els.slashList, idx, { scroll: false });
     });
     div.addEventListener('mousedown', (e) => {
       // Prevent textarea blur before click executes
@@ -2144,6 +2202,7 @@ function selectSkill(skill) {
       const { start, end } = state.slashRange;
       const val = els.promptInput.value;
       els.promptInput.value = (val.slice(0, start) + val.slice(end)).trimStart();
+      resizePromptInput();
     }
     closePopovers();
     els.btnNew.click();
@@ -2250,9 +2309,94 @@ function syncInlineTriggers() {
   }
 }
 
+const SLASH_CMD_RE = /^(\/[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_.:\u4e00-\u9fff-]*)([,，。！？!?;；：)）\]】].*)?$/;
+const DOLLAR_CMD_RE = /^(\$[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_.:\u4e00-\u9fff-]*)([,，。！？!?;；：)）\]】].*)?$/;
+
+function renderCommandHighlightedHtml(text, { activeTokenRange = null, allowDollar = false } = {}) {
+  const str = String(text ?? '');
+  if (!str) return '';
+  let out = '';
+  let lastIdx = 0;
+  const wordRe = /\S+/g;
+  let m;
+  while ((m = wordRe.exec(str)) !== null) {
+    const start = m.index;
+    const word = m[0];
+    const end = start + word.length;
+    if (start > lastIdx) {
+      out += escapeHtml(str.slice(lastIdx, start));
+    }
+
+    const isActiveBare =
+      activeTokenRange &&
+      activeTokenRange.start === start &&
+      activeTokenRange.end === end &&
+      (word === '/' || (allowDollar && word === '$'));
+
+    let cmdPart = null;
+    let tailPart = '';
+    if (isActiveBare) {
+      cmdPart = word;
+    } else if (word[0] === '/' && word.indexOf('/', 1) === -1) {
+      const sm = word.match(SLASH_CMD_RE);
+      if (sm) {
+        cmdPart = sm[1];
+        tailPart = sm[2] || '';
+      }
+    } else if (allowDollar && word[0] === '$' && word.indexOf('/', 1) === -1 && word.indexOf('$', 1) === -1) {
+      const dm = word.match(DOLLAR_CMD_RE);
+      if (dm) {
+        cmdPart = dm[1];
+        tailPart = dm[2] || '';
+      }
+    }
+
+    if (cmdPart) {
+      out += `<span class="cmd-token">${escapeHtml(cmdPart)}</span>${tailPart ? escapeHtml(tailPart) : ''}`;
+    } else {
+      out += escapeHtml(word);
+    }
+    lastIdx = end;
+  }
+  if (lastIdx < str.length) {
+    out += escapeHtml(str.slice(lastIdx));
+  }
+  return out;
+}
+
+let lastPromptHighlightHtml = '';
+
+function syncPromptHighlightLayout() {
+  if (!els.promptHighlight || !els.promptInput) return;
+  els.promptHighlight.style.width = `${els.promptInput.clientWidth}px`;
+  els.promptHighlight.style.height = `${els.promptInput.clientHeight}px`;
+  els.promptHighlight.scrollTop = els.promptInput.scrollTop;
+  els.promptHighlight.scrollLeft = els.promptInput.scrollLeft;
+}
+
+function syncPromptHighlight() {
+  if (!els.promptHighlight || !els.promptInput) return;
+  const val = els.promptInput.value || '';
+  const focused = document.activeElement === els.promptInput;
+  const activeSlash = focused ? detectSlashToken() : null;
+  let html = renderCommandHighlightedHtml(val, {
+    activeTokenRange: activeSlash ? { start: activeSlash.start, end: activeSlash.end } : null,
+    allowDollar: state.activeProvider === 'codex',
+  });
+  if (val.endsWith('\n')) {
+    html += '\u200b';
+  }
+  if (html !== lastPromptHighlightHtml) {
+    lastPromptHighlightHtml = html;
+    els.promptHighlight.innerHTML = html;
+  }
+  syncPromptHighlightLayout();
+}
+
 function resizePromptInput() {
   els.promptInput.style.height = 'auto';
   els.promptInput.style.height = Math.min(140, Math.max(60, els.promptInput.scrollHeight)) + 'px';
+  syncPromptHighlight();
 }
 
 async function submitPrompt() {
@@ -2275,6 +2419,7 @@ async function submitPrompt() {
   closePopovers();
   els.promptInput.value = '';
   els.promptInput.style.height = '';
+  syncPromptHighlight();
   state.attachments = [];
   renderAttachments();
   state.isNewDraft = false;
@@ -2480,6 +2625,21 @@ els.btnReloadModels.addEventListener('click', async (e) => {
   showToast(`已重新读取 ${providerDef().label} 模型列表`);
 });
 
+els.chkUltracode?.addEventListener('change', async (e) => {
+  e.stopPropagation();
+  const enabled = Boolean(els.chkUltracode.checked);
+  state.config.ultracode = enabled;
+  renderUltracodeState();
+  try {
+    await updateConfig({ ultracode: enabled });
+    showToast(enabled ? 'Ultracode: 已开启（多 Agent 工作流编排）' : 'Ultracode: 已关闭');
+  } catch (err) {
+    state.config.ultracode = !enabled;
+    renderUltracodeState();
+    showToast('切换 Ultracode 失败: ' + (err?.message || err));
+  }
+});
+
 els.btnExtra.addEventListener('click', (e) => {
   e.stopPropagation();
   state.historyOpen = false;
@@ -2582,6 +2742,28 @@ els.promptInput.addEventListener('input', () => {
   syncSendBtnState();
   syncInlineTriggers();
 });
+
+els.promptInput.addEventListener('scroll', syncPromptHighlightLayout);
+els.promptInput.addEventListener('keyup', syncPromptHighlight);
+els.promptInput.addEventListener('click', () => {
+  syncPromptHighlight();
+  // Only re-sync when an inline autocomplete is already active; a plain click
+  // must never pop a panel open on its own.
+  if (state.slashTriggeredByTyping || state.mentionRange) {
+    syncInlineTriggers();
+  }
+});
+els.promptInput.addEventListener('blur', syncPromptHighlight);
+els.promptInput.addEventListener('compositionupdate', syncPromptHighlight);
+els.promptInput.addEventListener('compositionend', syncPromptHighlight);
+
+const promptResizeObserver =
+  typeof ResizeObserver !== 'undefined' && els.promptInput
+    ? new ResizeObserver(() => syncPromptHighlightLayout())
+    : null;
+if (promptResizeObserver && els.promptInput) {
+  promptResizeObserver.observe(els.promptInput);
+}
 
 els.promptInput.addEventListener('paste', (e) => {
   const files = e.clipboardData?.files;
@@ -2691,12 +2873,25 @@ document.addEventListener(
   'click',
   (e) => {
     if (Date.now() < suppressOutsideClickUntil) return;
-    if (
+    if (e.target === els.promptInput) {
+      // Clicking back into the composer keeps a panel open only while the caret
+      // is still inside the token that opened it; every other case closes.
+      const keepSlash =
+        state.openPopover === 'slash' &&
+        state.slashTriggeredByTyping &&
+        Boolean(detectSlashToken());
+      const keepContext =
+        state.openPopover === 'context' &&
+        Boolean(state.mentionRange) &&
+        Boolean(detectAtToken());
+      if (!keepSlash && !keepContext) {
+        closePopovers();
+      }
+    } else if (
       !e.target.closest('.popover') &&
       !e.target.closest('.picker-trigger') &&
       !e.target.closest('.mode-trigger') &&
-      !e.target.closest('.toolbar-icon-btn') &&
-      e.target !== els.promptInput
+      !e.target.closest('.toolbar-icon-btn')
     ) {
       closePopovers();
     }
@@ -2751,6 +2946,8 @@ async function boot() {
   const ctx = app.getHostContext?.() || reusedBridge?.hostContext;
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  effortSlider?.refreshColors?.();
+  renderUltracodeState();
 
   try {
     const initial = await callServer('app_get_state', {});
@@ -2783,6 +2980,7 @@ async function boot() {
   window.__AGY_CLAUDE_CODEX_CLEANUP__ = () => {
     disposed = true;
     uiAbort.abort();
+    promptResizeObserver?.disconnect();
     effortSlider?.destroy?.();
     clearTimeout(state.pollTimer);
     clearTimeout(state.contextSearchTimer);
