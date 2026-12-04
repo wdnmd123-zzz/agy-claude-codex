@@ -40,29 +40,87 @@ Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件�
 
 ## 安装
 
-### Windows (PowerShell)
+> **本节也是给 AI 助手执行的安装指引。** 如果你是 AI：请按下面「步骤」顺序执行，每步完成后检查结果再继续；最后一步需要用户在界面里手动操作，请明确告知用户。
+
+### 步骤
+
+**0. 约定变量**：插件必须安装到 Antigravity 全局插件目录，目录名必须是 `agy-claude-codex`：
+
+| 系统 | 目标目录 `<PLUGIN_DIR>` |
+| :--- | :--- |
+| Windows | `%USERPROFILE%\.gemini\config\plugins\agy-claude-codex` |
+| macOS / Linux | `~/.gemini/config/plugins/agy-claude-codex` |
+
+**1. 检查环境**（任一项不满足就停下来告知用户，不要继续）：
+
+```bash
+node -v        # 必须 >= 20
+npm -v
+git --version
+claude --version   # Claude Code 引擎需要（可选）
+codex --version    # Codex 引擎需要（可选，可不在 PATH，见下方说明）
+```
+
+`claude` 和 `codex` 至少要装一个；两个都没有时，插件能装上但无法执行任务。
+
+**2. 获取源码**：把仓库克隆到一个**临时目录**（不要克隆到插件目录里），位置由你的环境规则决定，下文以 `<CLONE_DIR>` 表示。
+
+```bash
+git clone --depth 1 https://github.com/wdnmd123-zzz/agy-plugin.git <CLONE_DIR>
+```
+
+**3. 复制插件**：如果 `<PLUGIN_DIR>` 已存在（升级或重装），**先删除旧目录再复制**，否则 `Copy-Item` / `cp -R` 会多嵌套一层同名目录。复制后 `<PLUGIN_DIR>\plugin.json` 必须直接存在。
+
+Windows (PowerShell)：
 
 ```powershell
-git clone https://github.com/wdnmd123-zzz/agy-plugin.git
-Copy-Item -Recurse -Force ".\agy-plugin\agy-claude-codex" "$env:USERPROFILE\.gemini\config\plugins\agy-claude-codex"
-Set-Location "$env:USERPROFILE\.gemini\config\plugins\agy-claude-codex"
+$dst = "$env:USERPROFILE\.gemini\config\plugins\agy-claude-codex"
+if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+Copy-Item -Recurse -Force "<CLONE_DIR>\agy-claude-codex" $dst
+```
+
+macOS / Linux：
+
+```bash
+dst=~/.gemini/config/plugins/agy-claude-codex
+rm -rf "$dst"
+mkdir -p ~/.gemini/config/plugins
+cp -R "<CLONE_DIR>/agy-claude-codex" "$dst"
+```
+
+**4. 安装依赖**（在 `<PLUGIN_DIR>` 内执行，只装运行时依赖）：
+
+```bash
+cd <PLUGIN_DIR>
 npm install --omit=dev
 ```
 
-### macOS / Linux
+网络较慢或失败时，可换镜像重试：`npm install --omit=dev --registry=https://registry.npmmirror.com`。
+
+**5. 验证安装**（全部通过才算成功）：
 
 ```bash
-git clone https://github.com/wdnmd123-zzz/agy-plugin.git
-cp -R ./agy-plugin/agy-claude-codex ~/.gemini/config/plugins/agy-claude-codex
-cd ~/.gemini/config/plugins/agy-claude-codex && npm install --omit=dev
+cd <PLUGIN_DIR>
+node -e "import('@modelcontextprotocol/sdk/server/mcp.js').then(()=>import('zod')).then(()=>console.log('deps ok'))"
+node --check server/index.mjs && echo "server syntax ok"
 ```
 
-安装完成后：
+同时确认这些文件存在：`plugin.json`、`mcp_config.json`、`hooks.json`、`server/index.mjs`、`ui/dist/app.html`、`skills/useClaude/SKILL.md`、`skills/useCodex/SKILL.md`。
+
+**6. 完成并交给用户（需用户手动操作）**：插件会被 Antigravity 自动发现，**无需重启**。请告知用户：
 1. 在 Antigravity 右侧辅助面板点 **`+` → `agy-Claude/Codex`**（或从左侧边栏点击 `agy-Claude/Codex`）打开控制与监控面板；
 2. 在设置抽屉顶部的 `执行引擎` 里选择本次要用的引擎；
 3. 在新对话中输入 `/useClaude` / `/useCodex`，或直接让 Antigravity 规划并派发给对应引擎执行。
 
-> 如果 Codex 不在 `PATH` 中，可设置环境变量 `AGY_CODEX_BIN` 指向 `codex` 可执行文件；插件也会自动扫描 VS Code 系扩展目录里的 `openai.chatgpt-*` 内置二进制。
+### 常见问题
+
+| 现象 | 处理 |
+| :--- | :--- |
+| 面板里找不到插件 | 确认目录名是 `agy-claude-codex` 且 `plugin.json` 直接位于其下（不是 `agy-claude-codex\agy-claude-codex\`）；然后在设置 → MCP Servers 里刷新或重启 `agy-claude-codex_runner` |
+| `Cannot find module ...` | 在 `<PLUGIN_DIR>` 重新执行 `npm install --omit=dev` |
+| 面板提示找不到 Codex | `codex` 不在 `PATH` 时，设置环境变量 `AGY_CODEX_BIN` 指向 `codex` 可执行文件；插件也会自动扫描 VS Code 系扩展目录里的 `openai.chatgpt-*` 内置二进制 |
+| 面板提示找不到 Claude | 确认终端里 `claude --version` 可用，并已登录 |
+| 升级插件 | 重新执行步骤 2–5 即可（步骤 3 会先删除旧目录；任务历史存放在宿主分配的数据目录，不在插件目录内） |
 
 ---
 
