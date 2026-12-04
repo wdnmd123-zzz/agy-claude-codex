@@ -40,7 +40,7 @@ Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件�
 
 ## 安装
 
-> **本节也是给 AI 助手执行的安装指引。** 如果你是 AI：请按下面「步骤」顺序执行，每步完成后检查结果再继续；插件已内置零依赖的服务端与界面产物，**安装时无需执行 `npm install`**；步骤 5 会通知 Antigravity 热加载 MCP 服务，**安装完成后请务必提示用户按 `Ctrl + R`（macOS 为 `Cmd + R`）重载窗口**以刷新前端插件列表与图标缓存（无需退出重启软件）。
+> **本节也是给 AI 助手执行的安装指引。** 如果你是 AI：请按下面「步骤」顺序执行，每步完成后检查结果再继续；插件已内置零依赖的服务端与界面产物，**安装时无需执行 `npm install`**；步骤 5 会明确输出 `HOT_RELOAD_OK`（Antigravity 内会话）或 `EXTERNAL_SHELL`（外部 AI / 外部终端），**请严格按步骤 5 的输出选择步骤 6 对应的提示告知用户**，不要静默跳过。
 
 ### 步骤
 
@@ -97,9 +97,9 @@ node --check server/dist/index.mjs && echo "server bundle ok"
 
 同时确认这些文件存在：`plugin.json`、`mcp_config.json`、`hooks.json`、`server/dist/index.mjs`、`ui/dist/app.html`、`skills/useClaude/SKILL.md`、`skills/useCodex/SKILL.md`。
 
-**5. 触发 Antigravity 热加载（免重启关键步骤）**：
+**5. 触发 Antigravity 热加载（区分 Antigravity 内 / 外部终端）**：
 
-本插件的侧边栏面板入口由 MCP Server（`agy-claude-codex_runner`）注册；直接复制文件到插件目录不会自动拉起新的 MCP 服务。**如果在 Antigravity 内执行安装**（环境变量 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN` 存在），调用一次 `RefreshMcpServers`（传入 `{}` 触发全量发现）并检查就绪状态即可立即生效、无需重启：
+本插件的右侧面板入口由后端 MCP Server（`agy-claude-codex_runner`）注册，前端列表与图标则由窗口缓存维护——**两者缺一不可**。运行下方对应平台的命令，观察输出是 `HOT_RELOAD_OK` 还是 `EXTERNAL_SHELL`：
 
 Windows (PowerShell)：
 
@@ -107,8 +107,17 @@ Windows (PowerShell)：
 if ($env:ANTIGRAVITY_LS_ADDRESS -and $env:ANTIGRAVITY_CSRF_TOKEN) {
   $h = @{ 'Content-Type' = 'application/json'; 'x-codeium-csrf-token' = $env:ANTIGRAVITY_CSRF_TOKEN }
   Invoke-RestMethod -Method Post -Uri "http://$($env:ANTIGRAVITY_LS_ADDRESS)/exa.language_server_pb.LanguageServerService/RefreshMcpServers" -Headers $h -Body '{}' | Out-Null
+  Start-Sleep -Seconds 2
   $st = Invoke-RestMethod -Method Post -Uri "http://$($env:ANTIGRAVITY_LS_ADDRESS)/exa.language_server_pb.LanguageServerService/GetMcpServerStates" -Headers $h -Body '{}'
-  $st.states | Where-Object { $_.spec.serverName -eq 'agy-claude-codex_runner' } | Select-Object @{n='server';e={$_.spec.serverName}}, status, error
+  $srv = $st.states | Where-Object { $_.spec.serverName -eq 'agy-claude-codex_runner' }
+  if ($srv -and $srv.status -eq 'MCP_SERVER_STATUS_READY') {
+    Write-Host "HOT_RELOAD_OK (tools=$($srv.tools.Count))"
+  } else {
+    Write-Host "HOT_RELOAD_FAILED: status=$($srv.status) error=$($srv.error)"
+    exit 1
+  }
+} else {
+  Write-Host "EXTERNAL_SHELL: 未检测到 Antigravity 会话环境变量，无法自动拉起 MCP 服务；请按步骤 6 的外部安装指引操作。"
 }
 ```
 
@@ -120,27 +129,45 @@ if [ -n "$ANTIGRAVITY_LS_ADDRESS" ] && [ -n "$ANTIGRAVITY_CSRF_TOKEN" ]; then
     -H "Content-Type: application/json" \
     -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
     -d '{}' >/dev/null
+  sleep 2
   curl -sf -X POST "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/GetMcpServerStates" \
     -H "Content-Type: application/json" \
     -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
-    -d '{}' | grep -o '"serverName":"agy-claude-codex_runner"[^}]*'
+    -d '{}' | node -e '
+      const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      const srv = (data.states || []).find((s) => s.spec?.serverName === "agy-claude-codex_runner");
+      if (srv && srv.status === "MCP_SERVER_STATUS_READY") {
+        console.log(`HOT_RELOAD_OK (tools=${(srv.tools || []).length})`);
+      } else {
+        console.log(`HOT_RELOAD_FAILED: status=${srv?.status} error=${srv?.error}`);
+        process.exit(1);
+      }
+    '
+else
+  echo "EXTERNAL_SHELL: 未检测到 Antigravity 会话环境变量，无法自动拉起 MCP 服务；请按步骤 6 的外部安装指引操作。"
 fi
 ```
 
-确认输出状态为 `MCP_SERVER_STATUS_READY`。若用户在**外部终端**手动安装（没有上述环境变量），则提示用户在 Antigravity 的 **Customizations → Installed / MCP Servers** 里刷新一次，或重启 Antigravity。
+**6. 完成并交给用户（严格按步骤 5 的输出告知用户）**：
 
-**6. 完成并交给用户（需用户手动操作）**：步骤 5 确认 `MCP_SERVER_STATUS_READY` 后，**请务必明确告知用户按以下顺序操作**（可附上 `[agy-Claude/Codex](customization://agy-claude-codex)` 管理链接）：
-1. **重载 Antigravity 窗口**：按 **`Ctrl + R`**（Windows / Linux）或 **`Cmd + R`**（macOS）刷新前端插件列表与图标缓存（无需退出重启整个软件），即可在 **自定义 → 已安装** 与右侧面板菜单中完整看到插件及图标；
-2. 在 Antigravity 右侧辅助面板点 **`+` → `插件` → `agy-Claude/Codex`**（或从左侧边栏 **Plugins** 点击 `agy-Claude/Codex`）打开控制与监控面板；
-3. 在设置抽屉顶部的 `执行引擎` 里选择本次要用的引擎；
-4. 在新对话中输入 `/useClaude` / `/useCodex`，或直接让 Antigravity 规划并派发给对应引擎执行。
+- **若步骤 5 输出 `HOT_RELOAD_OK`（Antigravity 内安装）**：后端 MCP 服务已启动就绪，**无需退出重启软件**。请告知用户（可附上 `[agy-Claude/Codex](customization://agy-claude-codex)` 管理链接）：
+  1. **重载窗口**：按 **`Ctrl + R`**（Windows / Linux）或 **`Cmd + R`**（macOS）刷新前端插件列表与图标缓存；
+  2. 在 Antigravity 右侧辅助面板点 **`+` → `插件` → `agy-Claude/Codex`**（或从左侧边栏 **Plugins** 点击 `agy-Claude/Codex`）打开控制与监控面板；
+  3. 在设置抽屉顶部的 `执行引擎` 里选择本次要用的引擎，并在新对话中使用 `/useClaude` 或 `/useCodex`。
+
+- **若步骤 5 输出 `EXTERNAL_SHELL`（外部 AI / 外部终端安装）**：此时文件已就位，但 Antigravity 后端尚未拉起新的 MCP 服务——**切勿只让用户按 `Ctrl + R`**（仅重载页面只会刷新「自定义 → 已安装」，不会启动后端 MCP 服务，右侧插件栏不会出现）。请明确告知用户任选其一即可生效：
+  1. **不退出软件**：按 **`Ctrl + R`**（macOS **`Cmd + R`**）重载窗口后，进入 **自定义 → 已安装 → `agy-Claude/Codex`**，把插件开关**关闭再重新开启一次**（或在插件的 **MCP** 标签页点刷新/重启）；
+  2. **或直接重启 Antigravity**（重启时会自动全量扫描并拉起 MCP 服务）。
+
+  生效后再从右侧 **`+` → `插件` → `agy-Claude/Codex`** 打开面板，选择引擎并在新对话中使用 `/useClaude` 或 `/useCodex`。
 
 ### 常见问题
 
 | 现象 | 处理 |
 | :--- | :--- |
-| 面板里找不到插件 | 1）确认目录名是 `agy-claude-codex` 且 `plugin.json` 直接位于其下（不是 `agy-claude-codex\agy-claude-codex\`）；2）确认执行了步骤 5 的 `RefreshMcpServers`，或在 **Customizations / MCP Servers** 里刷新/重启 `agy-claude-codex_runner`（外部终端手动安装时重启一次 Antigravity 也可） |
+| 「自定义 → 已安装」里有，但右侧插件栏没有 | 属于“只重载了页面，但 MCP Server 尚未拉起”（常见于通过外部 AI 或外部终端安装）。在 **自定义 → 已安装 → `agy-Claude/Codex`** 里把插件开关**关闭再重新开启**（或在 **MCP** 标签页点刷新），或者直接重启 Antigravity 即可 |
 | 右侧菜单无图标，或「自定义 → 已安装」里没有 | 后端已加载但前端插件列表仍为旧缓存；按 **`Ctrl + R`**（macOS 为 **`Cmd + R`**）重载窗口即可同步显示，无需重启整个软件 |
+| 两边都找不到插件 | 确认目录名是 `agy-claude-codex` 且 `plugin.json` 直接位于其下（不是 `agy-claude-codex\agy-claude-codex\`），且 `server/dist/index.mjs` 存在 |
 | 缺少 `server/dist/index.mjs` | 说明使用了未构建的源码目录；在插件目录执行 `npm install && npm run build` 即可生成 |
 | 面板提示找不到 Codex | `codex` 不在 `PATH` 时，设置环境变量 `AGY_CODEX_BIN` 指向 `codex` 可执行文件；插件也会自动扫描 VS Code 系扩展目录里的 `openai.chatgpt-*` 内置二进制 |
 | 面板提示找不到 Claude | 确认终端里 `claude --version` 可用，并已登录 |
