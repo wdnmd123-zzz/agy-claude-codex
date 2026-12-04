@@ -1,0 +1,19 @@
+{
+  "agy-claude-codex-cwd": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node hooks/track-cwd.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node hooks/track-cwd.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

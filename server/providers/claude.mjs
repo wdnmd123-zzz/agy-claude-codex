@@ -1,0 +1,815 @@
+// Claude Code provider: CLI discovery, ~/.claude/settings.json reading (never secrets),
+// skill/command discovery, argument building and stream-json parsing.
+//
+// Everything here is pure provider logic; the shared run store lives in server/index.mjs
+// and is injected through createClaudeProvider() so this module has no circular imports.
+
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const CLAUDE_VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+export const CLAUDE_VALID_MODES = new Set([
+  'auto',
+  'acceptEdits',
+  'plan',
+  'manual',
+  'dontAsk',
+  'bypassPermissions',
+]);
+export const CLAUDE_DEFAULT_EFFORT = 'high';
+export const CLAUDE_DEFAULT_MODE = 'auto';
+
+const CLAUDE_PROBE_TTL_MS = 10 * 60 * 1000;
+const FALLBACK_BUILTIN_COMMANDS = [
+  'clear', 'compact', 'context', 'cost', 'usage', 'init', 'review', 'security-review',
+  'model', 'effort', 'config', 'mcp', 'agents', 'rename', 'recap', 'goal', 'insights',
+  'simplify', 'debug', 'batch', 'loop', 'verify', 'code-review', 'deep-research',
+];
+const FALLBACK_TERMINAL_ONLY = ['doctor', 'color', 'focus', 'reload-plugins'];
+const BUILTIN_DESCRIPTIONS = {
+  clear: '清空当前上下文，新建独立会话',
+  compact: '压缩当前会话上下文以节省 token',
+  context: '查看当前上下文占用情况',
+  cost: '查看本次会话花费',
+  usage: '查看用量与额度',
+  init: '分析项目并生成 CLAUDE.md',
+  review: '审查 Pull Request / 当前改动',
+  'security-review': '对当前改动做安全审查',
+  'code-review': '对代码改动做深入审查',
+  simplify: '审查并精简最近改动的代码',
+  debug: '协助排查并调试问题',
+  batch: '拆分大型任务并批量并行执行',
+  loop: '按间隔循环执行某个提示或命令',
+  verify: '验证最近的改动是否正确',
+  'deep-research': '深度调研并输出带来源的报告',
+  dataviz: '生成数据可视化',
+  'update-config': '通过对话修改 Claude Code 配置 (settings.json)',
+  'fewer-permission-prompts': '根据历史记录减少权限确认弹窗',
+  'claude-api': '构建/调试基于 Claude API 的应用',
+  model: '查看或切换模型',
+  effort: '查看或调整思考强度',
+  config: '查看或修改配置',
+  mcp: '管理 MCP 服务器',
+  agents: '管理子 Agent',
+  'list-agents': '列出可用的子 Agent',
+  rename: '重命名当前会话',
+  recap: '总结当前会话进展',
+  goal: '设定并追踪目标',
+  insights: '生成使用洞察报告',
+  autocompact: '配置自动压缩上下文',
+  'output-style': '切换输出风格',
+  fast: '切换 Fast 模式',
+  'reload-skills': '重新加载 Skill',
+  'auto-mode-setup': '配置 Auto 模式',
+  'team-onboarding': '团队上手引导',
+  run: '运行工作流/技能',
+  'workflow-authoring': '编写工作流',
+  'plugin-authoring': '编写 Claude Code 插件',
+  'run-skill-generator': '生成可运行的 Skill',
+  'workflow-launch-exec': '启动工作流执行',
+  heapdump: '导出堆快照用于诊断',
+};
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
+
+function isFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function truncateText(text, maxLen = 4000) {
+  if (typeof text !== 'string') return '';
+  if (text.length <= maxLen) return text;
+  return text.slice(0, maxLen) + `\n... [已截断，共 ${text.length} 字符]`;
+}
+
+function parseFrontmatter(content) {
+  const result = {};
+  if (typeof content !== 'string') return result;
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!match) return result;
+  const lines = match[1].split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const kv = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1];
+    let val = kv[2].trim();
+    if (val === '>' || val === '>-' || val === '|' || val === '|-') {
+      const chunks = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        if (/^[ \t]+/.test(lines[j])) {
+          chunks.push(lines[j].trim());
+          i = j;
+        } else if (lines[j].trim() === '') {
+          chunks.push('');
+          i = j;
+        } else {
+          break;
+        }
+      }
+      val = chunks.join(val.startsWith('|') ? '\n' : ' ').trim();
+    } else if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    result[key] = val;
+  }
+  return result;
+}
+
+function extractFirstHeadingOrParagraph(content) {
+  if (typeof content !== 'string') return '';
+  const body = content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
+  const lines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (const l of lines) {
+    if (l.startsWith('#')) {
+      return l.replace(/^#+\s*/, '').trim();
+    }
+    return l.slice(0, 140);
+  }
+  return '';
+}
+
+function normCwdKey(cwd) {
+  return String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+export function findClaudeExecutable() {
+  const candidates = [];
+  if (process.platform === 'win32') {
+    candidates.push(
+      path.join(path.dirname(process.execPath), 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
+      'C:\\Program Files\\nodejs\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe',
+      path.join(process.env.APPDATA || '', 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')
+    );
+  }
+  for (const c of candidates) {
+    if (c && isFile(c)) {
+      return { command: c, useShell: false };
+    }
+  }
+  return { command: 'claude', useShell: process.platform === 'win32' };
+}
+
+export function readClaudeUserSettings() {
+  const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
+  const fallbackModels = [
+    { model: 'sonnet', label: 'Sonnet (Default)', description: 'Claude Code default model' },
+    { model: 'opus', label: 'Opus', description: 'Most capable model alias' },
+    { model: 'haiku', label: 'Haiku', description: 'Fast lightweight model alias' },
+  ];
+
+  try {
+    if (!fs.existsSync(settingsPath)) {
+      return { availableModels: fallbackModels, defaultModel: 'sonnet', defaultEffort: CLAUDE_DEFAULT_EFFORT, settingsFound: false };
+    }
+    const raw = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    const modelSettings = raw.modelSettings || {};
+    const options = Array.isArray(raw.modelPicker?.options) ? raw.modelPicker.options : [];
+    const seen = new Set();
+    const availableModels = [];
+
+    const addModel = (modelId, label, description) => {
+      if (!modelId || seen.has(modelId)) return;
+      seen.add(modelId);
+      const baseKey = modelId.replace(/\[[^\]]+\]$/, '');
+      const eff = modelSettings[modelId]?.effortLevel || modelSettings[baseKey]?.effortLevel || null;
+      availableModels.push({
+        model: modelId,
+        label: label || modelId,
+        description: description || '',
+        suggestedEffort: eff,
+      });
+    };
+
+    const envDefault =
+      raw.env?.ANTHROPIC_DEFAULT_SONNET_MODEL ||
+      raw.env?.ANTHROPIC_DEFAULT_OPUS_MODEL ||
+      raw.env?.ANTHROPIC_MODEL ||
+      '';
+
+    if (envDefault) {
+      const match = options.find((o) => o?.model === envDefault);
+      addModel(envDefault, match?.label || envDefault, match?.description || 'Default in ~/.claude/settings.json');
+    }
+
+    for (const opt of options) {
+      if (opt && typeof opt.model === 'string') {
+        addModel(opt.model, opt.label, opt.description);
+      }
+    }
+
+    if (availableModels.length === 0) {
+      return { availableModels: fallbackModels, defaultModel: raw.model || 'sonnet', defaultEffort: raw.effortLevel || CLAUDE_DEFAULT_EFFORT, settingsFound: true };
+    }
+
+    const defaultModel = envDefault || availableModels[0].model;
+    const baseKey = defaultModel.replace(/\[[^\]]+\]$/, '');
+    const defaultEffort =
+      modelSettings[defaultModel]?.effortLevel ||
+      modelSettings[baseKey]?.effortLevel ||
+      raw.effortLevel ||
+      CLAUDE_DEFAULT_EFFORT;
+
+    return { availableModels, defaultModel, defaultEffort, settingsFound: true };
+  } catch {
+    return { availableModels: fallbackModels, defaultModel: 'sonnet', defaultEffort: CLAUDE_DEFAULT_EFFORT, settingsFound: false };
+  }
+}
+
+export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistRun, onRevision }) {
+  const claudeReportedCache = new Map(); // normalized cwd -> { ts, commands, skills:Set, terminal }
+  let lastReportedClaude = null;
+  const claudeProbeInflight = new Map();
+
+  function scanSkillsDir(dirPath, source, seen, out) {
+    if (!dirPath || !fs.existsSync(dirPath)) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+      const skillDir = path.join(dirPath, ent.name);
+      const skillFile = path.join(skillDir, 'SKILL.md');
+      if (!fs.existsSync(skillFile)) continue;
+      try {
+        const content = fs.readFileSync(skillFile, 'utf8');
+        const fm = parseFrontmatter(content);
+        if (String(fm['user-invocable'] || '').toLowerCase() === 'false') continue;
+        const name = (fm.name || ent.name).trim();
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        const description = (fm.description || extractFirstHeadingOrParagraph(content) || '').replace(/\s+/g, ' ').trim();
+        out.push({
+          name,
+          command: `/${name}`,
+          description: truncateText(description, 160),
+          source,
+          filePath: skillFile,
+        });
+      } catch {
+        // skip unreadable skill
+      }
+    }
+  }
+
+  function scanCommandsDir(baseDir, source, seen, out, prefix = '') {
+    if (!baseDir || !fs.existsSync(baseDir)) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(baseDir, ent.name);
+      if (ent.isDirectory()) {
+        const nextPrefix = prefix ? `${prefix}:${ent.name}` : ent.name;
+        scanCommandsDir(full, source, seen, out, nextPrefix);
+      } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) {
+        const stem = ent.name.slice(0, -3);
+        const name = prefix ? `${prefix}:${stem}` : stem;
+        if (!name || seen.has(name)) continue;
+        try {
+          const content = fs.readFileSync(full, 'utf8');
+          const fm = parseFrontmatter(content);
+          if (String(fm['user-invocable'] || '').toLowerCase() === 'false') continue;
+          const resolvedName = (fm.name || name).trim();
+          if (!resolvedName || seen.has(resolvedName)) continue;
+          seen.add(resolvedName);
+          const description = (fm.description || extractFirstHeadingOrParagraph(content) || '').replace(/\s+/g, ' ').trim();
+          out.push({
+            name: resolvedName,
+            command: `/${resolvedName}`,
+            description: truncateText(description, 160),
+            source,
+            filePath: full,
+          });
+        } catch {
+          // skip unreadable command
+        }
+      }
+    }
+  }
+
+  function scanInstalledClaudePluginSkills(seen, out) {
+    const pluginsRoot = path.join(os.homedir(), '.claude', 'plugins');
+    const installedFile = path.join(pluginsRoot, 'installed_plugins.json');
+    if (!fs.existsSync(installedFile)) return;
+    try {
+      const data = JSON.parse(fs.readFileSync(installedFile, 'utf8'));
+      const pluginMap = data?.plugins && typeof data.plugins === 'object' ? data.plugins : data;
+      if (!pluginMap || typeof pluginMap !== 'object') return;
+      for (const val of Object.values(pluginMap)) {
+        const installs = Array.isArray(val) ? val : [val];
+        for (const inst of installs) {
+          const installPath = inst?.installPath;
+          if (!installPath || !fs.existsSync(installPath)) continue;
+          scanSkillsDir(path.join(installPath, 'skills'), 'plugin', seen, out);
+          scanCommandsDir(path.join(installPath, 'commands'), 'plugin', seen, out);
+        }
+      }
+    } catch {
+      // ignore plugin scan errors
+    }
+  }
+
+  function getReportedClaude(cwd) {
+    return claudeReportedCache.get(normCwdKey(cwd)) || lastReportedClaude || null;
+  }
+
+  function recordClaudeInit(obj, cwd) {
+    if (!obj || !Array.isArray(obj.slash_commands)) return;
+    const entry = {
+      ts: Date.now(),
+      commands: obj.slash_commands.filter((x) => typeof x === 'string'),
+      skills: new Set(Array.isArray(obj.skills) ? obj.skills.filter((x) => typeof x === 'string') : []),
+      terminal: Array.isArray(obj.terminal_slash_commands)
+        ? obj.terminal_slash_commands.filter((x) => typeof x === 'string')
+        : FALLBACK_TERMINAL_ONLY,
+    };
+    claudeReportedCache.set(normCwdKey(cwd || obj.cwd), entry);
+    lastReportedClaude = entry;
+    onRevision?.();
+  }
+
+  // Spawn `claude -p` just long enough to read its `init` event (emitted before any model
+  // request), then kill it. A local slash command is used as stdin so no model call is needed.
+  function probeCommands(cwd, force = false) {
+    const key = normCwdKey(cwd);
+    const cached = claudeReportedCache.get(key);
+    if (!force && cached && Date.now() - cached.ts < CLAUDE_PROBE_TTL_MS) return Promise.resolve(cached);
+    if (claudeProbeInflight.has(key)) return claudeProbeInflight.get(key);
+
+    const p = new Promise((resolve) => {
+      const cli = findClaudeExecutable();
+      const workDir = cwd && fs.existsSync(cwd) ? cwd : process.cwd();
+      let child;
+      let done = false;
+      let buf = '';
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try {
+          if (child) {
+            if (process.platform === 'win32' && child.pid) {
+              spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+            } else {
+              child.kill('SIGTERM');
+            }
+          }
+        } catch {
+          // ignore
+        }
+        resolve(val);
+      };
+      const timer = setTimeout(() => finish(null), 20000);
+      try {
+        child = spawn(cli.command, ['-p', '--output-format', 'stream-json', '--verbose'], {
+          cwd: workDir,
+          stdio: ['pipe', 'pipe', 'ignore'],
+          windowsHide: true,
+          shell: cli.useShell,
+          env: { ...process.env },
+        });
+      } catch {
+        finish(null);
+        return;
+      }
+      child.on('error', () => finish(null));
+      child.on('exit', () => finish(null));
+      child.stdout.on('data', (d) => {
+        buf += d.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          try {
+            const obj = JSON.parse(line);
+            if (obj.type === 'system' && obj.subtype === 'init') {
+              recordClaudeInit(obj, cwd);
+              finish(claudeReportedCache.get(key) || lastReportedClaude);
+              return;
+            }
+          } catch {
+            // ignore non-JSON lines
+          }
+        }
+      });
+      try {
+        child.stdin.on('error', () => {});
+        child.stdin.end('/context', 'utf8');
+      } catch {
+        // ignore
+      }
+    }).finally(() => claudeProbeInflight.delete(key));
+
+    claudeProbeInflight.set(key, p);
+    return p;
+  }
+
+  function discoverSkills(cwd, defaultCwd = '') {
+    const effCwd = (cwd && cwd.trim()) || defaultCwd || '';
+    const seen = new Set();
+    const skills = [];
+
+    if (effCwd && fs.existsSync(effCwd)) {
+      scanSkillsDir(path.join(effCwd, '.claude', 'skills'), 'project', seen, skills);
+      scanCommandsDir(path.join(effCwd, '.claude', 'commands'), 'project', seen, skills);
+    }
+
+    const userClaudeDir = path.join(os.homedir(), '.claude');
+    scanSkillsDir(path.join(userClaudeDir, 'skills'), 'user', seen, skills);
+    scanCommandsDir(path.join(userClaudeDir, 'commands'), 'user', seen, skills);
+    scanInstalledClaudePluginSkills(seen, skills);
+
+    skills.sort((a, b) => a.name.localeCompare(b.name));
+
+    // Built-in commands / bundled skills: prefer the list Claude Code itself reports in its
+    // stream-json `init` event (authoritative, version-aware); fall back to a static list.
+    const reported = getReportedClaude(effCwd);
+    const builtinNames = reported ? reported.commands : FALLBACK_BUILTIN_COMMANDS;
+    const terminalOnly = new Set(reported ? reported.terminal : FALLBACK_TERMINAL_ONLY);
+    const builtins = [];
+    for (const rawName of builtinNames) {
+      const name = String(rawName || '').trim();
+      if (!name || name.startsWith('__') || terminalOnly.has(name) || seen.has(name)) continue;
+      seen.add(name);
+      builtins.push({
+        name,
+        command: `/${name}`,
+        description: BUILTIN_DESCRIPTIONS[name] || (reported?.skills?.has(name) ? 'Claude Code 内置 Skill' : 'Claude Code 内置命令'),
+        source: 'builtin',
+        ...(name === 'clear' ? { action: 'new', description: BUILTIN_DESCRIPTIONS.clear } : {}),
+      });
+    }
+    builtins.sort((a, b) => a.name.localeCompare(b.name));
+    skills.push(...builtins);
+
+    // Refresh Claude's reported list in the background when stale (non-blocking).
+    if (!reported || Date.now() - reported.ts > CLAUDE_PROBE_TTL_MS) {
+      probeCommands(effCwd).catch(() => {});
+    }
+
+    return skills;
+  }
+
+  function buildArgs({ resolvedCwd, model, effort, permissionMode, resumeSessionId, attachments = [] }) {
+    const args = [
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+      '--permission-mode',
+      permissionMode,
+    ];
+    if (model && model !== 'default') {
+      args.push('--model', model);
+    }
+    if (effort) {
+      args.push('--effort', effort);
+    }
+    if (resumeSessionId) {
+      args.push('--resume', resumeSessionId);
+    }
+
+    // Grant Claude Code access to any attached upload directory or external path
+    const extraDirs = new Set();
+    for (const att of attachments) {
+      const dir = att.isDir ? att.path : path.dirname(att.path);
+      const normDir = path.resolve(dir);
+      if (normDir !== resolvedCwd && !normDir.startsWith(resolvedCwd + path.sep)) {
+        extraDirs.add(normDir);
+      }
+    }
+    for (const dir of extraDirs) {
+      args.push('--add-dir', dir);
+    }
+    return args;
+  }
+
+  function extractToolSummary(name, input) {
+    if (!input || typeof input !== 'object') return { summary: name, filePath: null };
+    const filePath = input.file_path || input.path || input.notebook_path || null;
+    if (name === 'Bash' || name === 'PowerShell') {
+      const desc = input.description ? `${input.description} — ` : '';
+      const cmd = typeof input.command === 'string' ? input.command.replace(/\s+/g, ' ').trim() : '';
+      return { summary: truncateText(desc + cmd, 160), filePath: null };
+    }
+    if (name === 'Read' || name === 'Write' || name === 'Edit' || name === 'MultiEdit' || name === 'NotebookEdit') {
+      return { summary: filePath ? String(filePath) : name, filePath: filePath ? String(filePath) : null };
+    }
+    if (name === 'Glob' || name === 'Grep') {
+      const pat = input.pattern || input.query || '';
+      const where = input.path ? ` in ${input.path}` : '';
+      return { summary: truncateText(`${pat}${where}`, 140), filePath: null };
+    }
+    return { summary: truncateText(JSON.stringify(input), 140), filePath: filePath ? String(filePath) : null };
+  }
+
+  function recordModifiedFile(run, toolName, filePath) {
+    if (!filePath) return;
+    if (!['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName)) return;
+    const resolved = path.isAbsolute(filePath) ? filePath : path.resolve(run.cwd || process.cwd(), filePath);
+    if (!run.modifiedFiles.includes(resolved)) {
+      run.modifiedFiles.push(resolved);
+    }
+  }
+
+  function handleStreamLine(run, line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+
+    if (obj.session_id && !run.sessionId) {
+      run.sessionId = obj.session_id;
+      bumpRevision(run);
+    }
+
+    // 1. System events
+    if (obj.type === 'system') {
+      if (obj.subtype === 'init') {
+        recordClaudeInit(obj, run.cwd || obj.cwd);
+        run.liveStatus = '会话已初始化，等待模型响应...';
+        pushEvent(run, {
+          kind: 'system',
+          text: `已启动会话 (${obj.model || run.model}) · 目录 ${obj.cwd || run.cwd}`,
+        });
+      } else if (obj.subtype === 'status') {
+        if (obj.status === 'requesting') {
+          run.liveStatus = '正在请求模型...';
+          bumpRevision(run);
+        } else if (obj.status) {
+          run.liveStatus = `状态: ${obj.status}`;
+          bumpRevision(run);
+        }
+      }
+      return;
+    }
+
+    // 2. Partial streaming events (real-time thinking/text/tool_use start)
+    if (obj.type === 'stream_event' && obj.event) {
+      const ev = obj.event;
+      const msgId = obj.api_message_id || 'msg';
+
+      if (ev.type === 'message_start') {
+        run._streamBlocks = new Map();
+        run.numTurns = (run.numTurns || 0) + 1;
+        run.liveStatus = `第 ${run.numTurns} 轮推理中...`;
+        bumpRevision(run);
+        return;
+      }
+
+      if (ev.type === 'content_block_start' && ev.content_block) {
+        const idx = ev.index ?? 0;
+        const cb = ev.content_block;
+        const key = `${msgId}:${idx}`;
+        if (cb.type === 'thinking') {
+          run.liveStatus = `第 ${run.numTurns} 轮 · 深度思考中...`;
+          const item = pushEvent(run, {
+            kind: 'thinking',
+            blockKey: key,
+            text: cb.thinking || '',
+            done: false,
+          });
+          run._streamBlocks.set(key, item);
+        } else if (cb.type === 'text') {
+          run.liveStatus = `第 ${run.numTurns} 轮 · 输出回复中...`;
+          const item = pushEvent(run, {
+            kind: 'text',
+            blockKey: key,
+            text: cb.text || '',
+            done: false,
+          });
+          run._streamBlocks.set(key, item);
+        } else if (cb.type === 'tool_use') {
+          run.liveStatus = `第 ${run.numTurns} 轮 · 准备调用 ${cb.name}...`;
+          const item = pushEvent(run, {
+            kind: 'tool_use',
+            blockKey: key,
+            toolUseId: cb.id || key,
+            name: cb.name || 'Tool',
+            summary: '正在生成参数...',
+            inputJson: '',
+            input: null,
+            filePath: null,
+            done: false,
+          });
+          run._streamBlocks.set(key, item);
+        }
+        return;
+      }
+
+      if (ev.type === 'content_block_delta' && ev.delta) {
+        const idx = ev.index ?? 0;
+        const key = `${msgId}:${idx}`;
+        const item = run._streamBlocks?.get(key);
+        if (!item) return;
+
+        if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
+          item.text += ev.delta.thinking;
+          bumpRevision(run);
+          schedulePersistRun(run);
+        } else if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string') {
+          item.text += ev.delta.text;
+          bumpRevision(run);
+          schedulePersistRun(run);
+        } else if (ev.delta.type === 'input_json_delta' && typeof ev.delta.partial_json === 'string') {
+          item.inputJson = (item.inputJson || '') + ev.delta.partial_json;
+          if (item.inputJson.length < 300) {
+            item.summary = truncateText(item.inputJson.replace(/\s+/g, ' '), 120);
+          }
+          bumpRevision(run);
+        }
+        return;
+      }
+
+      if (ev.type === 'content_block_stop') {
+        const idx = ev.index ?? 0;
+        const key = `${msgId}:${idx}`;
+        const item = run._streamBlocks?.get(key);
+        if (item) {
+          item.done = true;
+          if (item.kind === 'tool_use' && item.inputJson) {
+            try {
+              const parsed = JSON.parse(item.inputJson);
+              item.input = parsed;
+              const { summary, filePath } = extractToolSummary(item.name, parsed);
+              item.summary = summary;
+              item.filePath = filePath;
+              recordModifiedFile(run, item.name, filePath);
+              run.liveStatus = `执行 ${item.name}: ${truncateText(summary, 60)}`;
+            } catch {
+              // assistant event will reconcile
+            }
+            delete item.inputJson;
+          }
+          bumpRevision(run);
+          schedulePersistRun(run);
+        }
+        return;
+      }
+      return;
+    }
+
+    // 3. Complete assistant message (reconciles blocks safely by toolUseId / kind, never overwriting a different block kind)
+    if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
+      const msgId = obj.message.id || 'msg';
+      const findStreamingByKind = (kind) => {
+        if (!run._streamBlocks) return null;
+        for (const [, item] of run._streamBlocks) {
+          if (item.kind === kind && item.blockKey?.startsWith(`${msgId}:`)) {
+            return item;
+          }
+        }
+        return null;
+      };
+      const findToolById = (toolId) => {
+        if (!toolId) return null;
+        for (let i = run.events.length - 1; i >= 0; i--) {
+          const e = run.events[i];
+          if (e.kind === 'tool_use' && e.toolUseId === toolId) return e;
+        }
+        return null;
+      };
+
+      obj.message.content.forEach((cb, idx) => {
+        const key = `${msgId}:${idx}`;
+        const byKey = run._streamBlocks?.get(key);
+
+        if (cb.type === 'thinking') {
+          const existing = byKey?.kind === 'thinking' ? byKey : findStreamingByKind('thinking');
+          if (existing) {
+            if (cb.thinking && cb.thinking.length >= (existing.text || '').length) {
+              existing.text = cb.thinking;
+            }
+            existing.done = true;
+          } else if (cb.thinking) {
+            pushEvent(run, { kind: 'thinking', blockKey: key, text: cb.thinking, done: true });
+          }
+        } else if (cb.type === 'text') {
+          const existing = byKey?.kind === 'text' ? byKey : findStreamingByKind('text');
+          if (existing) {
+            if (cb.text && cb.text.length >= (existing.text || '').length) {
+              existing.text = cb.text;
+            }
+            existing.done = true;
+          } else if (cb.text) {
+            pushEvent(run, { kind: 'text', blockKey: key, text: cb.text, done: true });
+          }
+        } else if (cb.type === 'tool_use') {
+          const { summary, filePath } = extractToolSummary(cb.name, cb.input);
+          recordModifiedFile(run, cb.name, filePath);
+          run.liveStatus = `执行 ${cb.name}: ${truncateText(summary, 60)}`;
+          const existing = findToolById(cb.id) || (byKey?.kind === 'tool_use' ? byKey : null);
+          if (existing) {
+            existing.toolUseId = cb.id || existing.toolUseId;
+            existing.name = cb.name || existing.name;
+            existing.input = cb.input;
+            existing.summary = summary;
+            existing.filePath = filePath;
+            existing.done = true;
+            delete existing.inputJson;
+          } else {
+            pushEvent(run, {
+              kind: 'tool_use',
+              blockKey: key,
+              toolUseId: cb.id || key,
+              name: cb.name || 'Tool',
+              input: cb.input,
+              summary,
+              filePath,
+              done: true,
+            });
+          }
+        }
+      });
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    // 4. User message carrying tool_result blocks
+    if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
+      for (const cb of obj.message.content) {
+        if (cb.type === 'tool_result') {
+          let out = '';
+          if (typeof cb.content === 'string') {
+            out = cb.content;
+          } else if (Array.isArray(cb.content)) {
+            out = cb.content.map((p) => (typeof p === 'string' ? p : p.text || JSON.stringify(p))).join('\n');
+          } else if (cb.content != null) {
+            out = JSON.stringify(cb.content);
+          }
+          pushEvent(run, {
+            kind: 'tool_result',
+            toolUseId: cb.tool_use_id || '',
+            isError: Boolean(cb.is_error),
+            output: truncateText(out, 4000),
+          });
+        }
+      }
+      run.liveStatus = '已获取工具结果，继续推理...';
+      bumpRevision(run);
+      return;
+    }
+
+    // 5. Final result object (either type === 'result' or contains result/duration_ms/stop_reason)
+    if (obj.type === 'result' || ('duration_api_ms' in obj && 'stop_reason' in obj)) {
+      if (typeof obj.num_turns === 'number') run.numTurns = obj.num_turns;
+      if (typeof obj.duration_ms === 'number') run.durationMs = obj.duration_ms;
+      if (typeof obj.result === 'string' && obj.result.trim()) {
+        run.resultText = obj.result;
+      }
+      if (obj.is_error) {
+        run.isError = true;
+        run.error = typeof obj.result === 'string' ? obj.result : 'Claude Code reported an error';
+      }
+      bumpRevision(run);
+      schedulePersistRun(run);
+    }
+  }
+
+  // Returns true when the line was consumed (ignored) and should not be shown as stderr.
+  function handleStderrLine(run, line) {
+    if (line.includes('[claude-code:unrecognized_model]')) {
+      // Custom model routing notice — harmless, skip scary error styling
+      return true;
+    }
+    pushEvent(run, { kind: 'stderr', text: truncateText(line, 1200) });
+    return false;
+  }
+
+  return {
+    id: 'claude',
+    label: 'Claude Code',
+    findExecutable: findClaudeExecutable,
+    readUserSettings: readClaudeUserSettings,
+    discoverSkills,
+    probeCommands,
+    buildArgs,
+    handleStreamLine,
+    handleStderrLine,
+    defaultEffort: CLAUDE_DEFAULT_EFFORT,
+    defaultPermissionMode: CLAUDE_DEFAULT_MODE,
+  };
+}
+
+// Kept for parity with the original standalone plugin (unused externally but exported for tests).
+export { IMAGE_EXTS as CLAUDE_IMAGE_EXTS };

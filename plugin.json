@@ -1,0 +1,14 @@
+{
+  "name": "agy-claude-codex",
+  "displayName": "agy-Claude/Codex",
+  "description": "合并 Claude Code 与 OpenAI Codex 的 Antigravity 实时协作插件：在侧边栏设置顶部一键切换执行引擎，实时查看思考、工具调用与文件改动，并内置 /useClaude 与 /useCodex 协作 Skill。",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/wdnmd123-zzz/agy-plugin",
+  "repository": "https://github.com/wdnmd123-zzz/agy-plugin.git",
+  "suggestedPrompts": [
+    "打开 agy-Claude/Codex 侧边栏面板",
+    "你来规划方案，然后通过 agy-Claude/Codex 派发给 Claude Code 执行并验收（/useClaude）",
+    "你来规划方案，然后通过 agy-Claude/Codex 派发给 OpenAI Codex 执行并验收（/useCodex）"
+  ]
+}

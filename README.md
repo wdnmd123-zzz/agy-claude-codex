@@ -1,0 +1,97 @@
+# agy-Claude/Codex
+
+Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件（MCP App Plugin）**：让 Antigravity 负责调研、规划、审查与验收，把具体编码任务派发给本机 Claude Code 或 Codex 执行，并在 Antigravity 侧边栏里像 VS Code 扩展一样实时可视、随时控制。
+
+同一块侧边栏面板、同一份任务历史，**在设置顶部一键切换执行引擎**；两个引擎的模型、推理强度与权限模式各自独立保存、互不覆盖。
+
+## 核心特性
+
+- **单面板双引擎**：
+  - 侧边栏设置抽屉最顶部是 `执行引擎` 分段选择（`Claude Code` | `Codex`），点击即切换并持久化；
+  - 切换只影响当前引擎：Claude Code 的模型/思考强度/权限模式与 Codex 的模型/推理强度/沙箱模式分别独立记忆；
+  - 面板主题色随引擎切换（Claude 暖橙 `#d97757` / Codex 浅蓝 `#38bdf8`），并始终跟随 Antigravity 自身的明暗主题，不提供独立的手动明暗切换。
+- **Claude Code 引擎**：
+  - 自动读取本机 `~/.claude/settings.json` 的 `modelPicker.options` 模型列表（完整兼容自定义代理/路由模型，**绝不读取或暴露任何密钥**）；
+  - 5 档圆点思考强度（`low` / `medium` / `high` / `xhigh` / `max`）；
+  - 6 种权限模式（`自动模式`、`自动改文件`、`仅规划`、`手动确认`、`仅白名单`、`跳过权限`）。
+- **Codex 引擎**：
+  - 自动发现本机 Codex 可执行文件：支持 `AGY_CODEX_BIN` / `CODEX_BIN`、`PATH`、VS Code / Antigravity / Cursor / Windsurf 的 `openai.chatgpt-*` 扩展内置二进制，以及 npm 全局安装；
+  - 自动读取 `~/.codex/config.toml` 与 `model_catalog_json` / `models_cache.json` 模型目录（**绝不读取或暴露任何密钥**）；
+  - 按模型动态生成推理强度档位（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra`），切换模型时自动同步可用档位并回落到推荐强度；
+  - 5 种 Codex 原生沙箱权限模式（`自动写入`、`自动审查`、`只读分析`、`完全访问`、`跳过权限`）。
+- **实时流式执行监控**：
+  - Claude Code 基于 `claude -p --output-format stream-json --verbose --include-partial-messages`；Codex 基于 `codex exec --json`（逐行解析 `thread.started` / `turn.*` / `item.*`）；
+  - 实时展示可折叠的思考过程（原地增量更新，展开滚轮阅读不跳回顶部）、工具/命令执行卡片、文件变更、改动文件一键在 Antigravity 中打开、轮次与耗时；
+  - 支持随时停止、切换历史任务（每条记录同时标注引擎 `Claude` / `Codex` 与来源 `Antigravity 派发` / `手动发送`），以及在底部输入框直接手动发指令或续聊（Claude `--resume` / Codex `codex exec resume`）。
+- **完整输入体验**：本地文件上传、粘贴图片、拖拽文件、`@` 工作区文件上下文；输入 `/` 弹出 Skill 列表（Codex 引擎下同时支持 `$` 前缀）。
+- **工作目录自动跟随**：通过内置 `SessionStart` / `PreInvocation` Hook 记录各 Antigravity 对话的工作区并按对话隔离匹配，也支持在 ⚙ 设置里用系统原生文件夹选择器改为固定目录。
+- **内置双协作 Skill**：
+  - `/useClaude`：规划 → 通过插件派发给 Claude Code → 侧边栏实时直播 → 独立校验验收 → 失败自动带 `sessionId` 续聊返工；
+  - `/useCodex`：同样的闭环，执行者为 OpenAI Codex。
+
+---
+
+## 环境要求
+
+- Node.js `>= 20`
+- 至少安装其中一个引擎：
+  - Claude Code CLI（`claude` 命令可用）；
+  - OpenAI Codex CLI（`codex` 命令可用，或安装在支持的编辑器扩展中）。
+
+## 安装
+
+### Windows (PowerShell)
+
+```powershell
+git clone https://github.com/wdnmd123-zzz/agy-plugin.git
+Copy-Item -Recurse -Force ".\agy-plugin\agy-claude-codex" "$env:USERPROFILE\.gemini\config\plugins\agy-claude-codex"
+Set-Location "$env:USERPROFILE\.gemini\config\plugins\agy-claude-codex"
+npm install --omit=dev
+```
+
+### macOS / Linux
+
+```bash
+git clone https://github.com/wdnmd123-zzz/agy-plugin.git
+cp -R ./agy-plugin/agy-claude-codex ~/.gemini/config/plugins/agy-claude-codex
+cd ~/.gemini/config/plugins/agy-claude-codex && npm install --omit=dev
+```
+
+安装完成后：
+1. 在 Antigravity 右侧辅助面板点 **`+` → `agy-Claude/Codex`**（或从左侧边栏点击 `agy-Claude/Codex`）打开控制与监控面板；
+2. 在设置抽屉顶部的 `执行引擎` 里选择本次要用的引擎；
+3. 在新对话中输入 `/useClaude` / `/useCodex`，或直接让 Antigravity 规划并派发给对应引擎执行。
+
+> 如果 Codex 不在 `PATH` 中，可设置环境变量 `AGY_CODEX_BIN` 指向 `codex` 可执行文件；插件也会自动扫描 VS Code 系扩展目录里的 `openai.chatgpt-*` 内置二进制。
+
+---
+
+## MCP 工具
+
+| 工具 | 可见性 | 说明 |
+| :--- | :--- | :--- |
+| `open_panel` | 侧边栏入口 + 模型 | 打开/聚焦面板；可选 `provider`（`claude`/`codex`）切换引擎、`runId` 聚焦指定任务 |
+| `claude_get_config` | 模型 | 读取 Claude Code 引擎当前面板设置与可用模型 |
+| `claude_start_task` | 模型 | 派发任务给 Claude Code（自动切到 Claude 引擎） |
+| `claude_wait_task` / `claude_stop_task` | 模型 | 分段等待 / 停止 Claude 任务 |
+| `codex_get_config` | 模型 | 读取 Codex 引擎当前面板设置与可用模型 |
+| `codex_start_task` | 模型 | 派发任务给 Codex（自动切到 Codex 引擎） |
+| `codex_wait_task` / `codex_stop_task` | 模型 | 分段等待 / 停止 Codex 任务 |
+| `app_*` | 仅面板 | 面板内部使用的状态读取、配置保存、目录选择、上传、Skill 列表、插件刷新等 |
+
+MCP Server 名称为 `agy-claude-codex_runner`（宿主命名空间 `agy-claude-codex_runner`）。
+
+---
+
+## 二次开发
+
+```bash
+npm install
+npm run build:ui   # 将 ui/template.html + ui/src/app.js 打包为单文件 ui/dist/app.html
+```
+
+修改前端重新执行 `npm run build:ui` 后，在面板右上角 ⚙ 设置里点 **“↻ 刷新插件”** 即可热加载新界面，无需关闭再打开面板；修改 `server/index.mjs` 或 `server/providers/*.mjs` 后同样点“刷新插件”：服务进程无法自行重启（宿主没有把刷新接口凭据交给它），所以面板会在对话里请 Antigravity 代为调用官方 `RefreshMcpServers`；也可以手动在 MCP Servers 设置中重启 `agy-claude-codex_runner`。
+
+## License
+
+[MIT](../LICENSE)

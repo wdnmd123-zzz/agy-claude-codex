@@ -1,0 +1,995 @@
+// OpenAI Codex provider: CLI discovery, ~/.codex config/catalog reading (never secrets),
+// skill/prompt discovery, argument building and JSONL event parsing.
+//
+// Pure provider logic; the shared run store lives in server/index.mjs and is injected
+// through createCodexProvider() so this module has no circular imports.
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const CODEX_VALID_EFFORTS = new Set([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+]);
+export const CODEX_VALID_MODES = new Set([
+  'workspace-write',
+  'approve-for-me',
+  'read-only',
+  'danger-full-access',
+  'bypass',
+]);
+export const CODEX_DEFAULT_EFFORT = 'high';
+export const CODEX_DEFAULT_MODE = 'workspace-write';
+export const CODEX_DEFAULT_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
+const CODEX_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+const SENSITIVE_KEY_RE = /(api[_-]?key|token|secret|password|credential|bearer)/i;
+
+function isFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function truncateText(text, maxLen = 4000) {
+  if (typeof text !== 'string') return '';
+  if (text.length <= maxLen) return text;
+  return text.slice(0, maxLen) + `\n... [已截断，共 ${text.length} 字符]`;
+}
+
+function parseFrontmatter(content) {
+  const result = {};
+  if (typeof content !== 'string') return result;
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!match) return result;
+  const lines = match[1].split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const kv = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1];
+    let val = kv[2].trim();
+    if (val === '>' || val === '>-' || val === '|' || val === '|-') {
+      const chunks = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        if (/^[ \t]+/.test(lines[j])) {
+          chunks.push(lines[j].trim());
+          i = j;
+        } else if (lines[j].trim() === '') {
+          chunks.push('');
+          i = j;
+        } else {
+          break;
+        }
+      }
+      val = chunks.join(val.startsWith('|') ? '\n' : ' ').trim();
+    } else if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    result[key] = val;
+  }
+  return result;
+}
+
+function extractFirstHeadingOrParagraph(content) {
+  if (typeof content !== 'string') return '';
+  const body = content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
+  const lines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (const l of lines) {
+    if (l.startsWith('#')) {
+      return l.replace(/^#+\s*/, '').trim();
+    }
+    return l.slice(0, 140);
+  }
+  return '';
+}
+
+function baseName(filePath) {
+  if (!filePath) return '';
+  const parts = String(filePath).split(/[/\\]/);
+  return parts[parts.length - 1] || filePath;
+}
+
+// Codex on Windows often wraps commands in PowerShell; show the meaningful command.
+function cleanShellCommand(command) {
+  let cmd = String(command || '').replace(/\s+/g, ' ').trim();
+  const ps = cmd.match(
+    /^(?:"[^"]*powershell(?:\.exe)?"|powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:(?:-NoProfile|-NonInteractive|-NoLogo|-ExecutionPolicy\s+\S+)\s+)*(?:-Command|-c)\s+([\s\S]*)$/i
+  );
+  if (ps) cmd = ps[1].trim();
+  const cmdWrap =
+    cmd.match(/^cmd(?:\.exe)?\s+\/d\s+\/s\s+\/c\s+([\s\S]*)$/i) ||
+    cmd.match(/^cmd(?:\.exe)?\s+\/c\s+([\s\S]*)$/i);
+  if (cmdWrap) cmd = cmdWrap[1].trim();
+  if ((cmd.startsWith('"') && cmd.endsWith('"')) || (cmd.startsWith("'") && cmd.endsWith("'"))) {
+    cmd = cmd.slice(1, -1);
+  }
+  return cmd;
+}
+
+function executableFor(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  return { command: filePath, useShell: ext === '.cmd' || ext === '.bat' };
+}
+
+function findCodexInPath() {
+  const dirs = String(process.env.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean);
+  const names =
+    process.platform === 'win32'
+      ? ['codex.exe', 'codex.cmd', 'codex.bat', 'codex']
+      : ['codex'];
+  for (const dir of dirs) {
+    for (const name of names) {
+      const full = path.join(dir, name);
+      if (isFile(full)) return executableFor(full);
+    }
+  }
+  return null;
+}
+
+function versionParts(name) {
+  const m = String(name).match(/^openai\.chatgpt-(.+)$/i);
+  if (!m) return [];
+  const version = m[1].split('-')[0];
+  return version.split('.').map((n) => {
+    const v = parseInt(n, 10);
+    return Number.isFinite(v) ? v : 0;
+  });
+}
+
+function compareVersionsDesc(a, b) {
+  const av = versionParts(a);
+  const bv = versionParts(b);
+  const len = Math.max(av.length, bv.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (bv[i] || 0) - (av[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return String(b).localeCompare(String(a));
+}
+
+function extensionCodexCandidates(extRoots) {
+  const installs = [];
+  for (const extRoot of extRoots) {
+    let entries;
+    try {
+      entries = fs.readdirSync(extRoot, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.isDirectory() && /^openai\.chatgpt-/i.test(ent.name)) {
+        installs.push({ root: extRoot, name: ent.name });
+      }
+    }
+  }
+  // Newest installed extension wins, regardless of which editor owns it.
+  installs.sort((a, b) => compareVersionsDesc(a.name, b.name));
+
+  const relPaths =
+    process.platform === 'win32'
+      ? [
+          path.join('bin', 'windows-x86_64', 'codex.exe'),
+          path.join('bin', 'windows-aarch64', 'codex.exe'),
+        ]
+      : process.platform === 'darwin'
+      ? [path.join('bin', 'macos-aarch64', 'codex'), path.join('bin', 'macos-x86_64', 'codex')]
+      : [path.join('bin', 'linux-x86_64', 'codex'), path.join('bin', 'linux-aarch64', 'codex')];
+
+  const out = [];
+  for (const install of installs) {
+    for (const rel of relPaths) {
+      out.push(path.join(install.root, install.name, rel));
+    }
+  }
+  return out;
+}
+
+function npmGlobalCandidates() {
+  const out = [];
+  const nodeDir = path.dirname(process.execPath);
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    out.push(path.join(appData, 'npm', 'codex.cmd'));
+    out.push(path.join(appData, 'npm', 'codex.exe'));
+    out.push(path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.exe'));
+    out.push(path.join(nodeDir, 'node_modules', '@openai', 'codex', 'bin', 'codex.exe'));
+    out.push(
+      path.join('C:\\Program Files\\nodejs', 'node_modules', '@openai', 'codex', 'bin', 'codex.exe')
+    );
+  } else {
+    out.push('/usr/local/bin/codex');
+    out.push('/opt/homebrew/bin/codex');
+    out.push(path.join(os.homedir(), '.npm-global', 'bin', 'codex'));
+    out.push(path.join(os.homedir(), '.local', 'bin', 'codex'));
+    out.push(path.join(nodeDir, 'codex'));
+  }
+  return out;
+}
+
+export function findCodexExecutable() {
+  for (const envName of ['AGY_CODEX_BIN', 'CODEX_BIN']) {
+    const raw = process.env[envName];
+    if (raw && raw.trim() && isFile(raw.trim())) {
+      return executableFor(path.resolve(raw.trim()));
+    }
+  }
+
+  const pathHit = findCodexInPath();
+  if (pathHit) return pathHit;
+
+  const extRoots = [
+    path.join(os.homedir(), '.vscode', 'extensions'),
+    path.join(os.homedir(), '.antigravity', 'extensions'),
+    path.join(os.homedir(), '.cursor', 'extensions'),
+    path.join(os.homedir(), '.windsurf', 'extensions'),
+  ];
+  for (const candidate of extensionCodexCandidates(extRoots)) {
+    if (isFile(candidate)) return executableFor(candidate);
+  }
+
+  for (const candidate of npmGlobalCandidates()) {
+    if (candidate && isFile(candidate)) return executableFor(candidate);
+  }
+
+  return { command: 'codex', useShell: process.platform === 'win32' };
+}
+
+function getCodexHome() {
+  return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+}
+
+function parseTomlScalar(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    return value.slice(1, -1);
+  }
+  return value.replace(/\s+#.*$/, '').trim();
+}
+
+function readCodexConfigToml(codexHome) {
+  const configPath = path.join(codexHome, 'config.toml');
+  const out = { found: false, model: '', effort: '', catalogPath: '' };
+  let raw;
+  try {
+    if (!isFile(configPath)) return out;
+    raw = fs.readFileSync(configPath, 'utf8');
+    out.found = true;
+  } catch {
+    return out;
+  }
+
+  // Only the root table matters; root keys must appear before any [table] header.
+  let topLevel = true;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('[')) {
+      topLevel = false;
+      continue;
+    }
+    if (!topLevel || /^\s/.test(line)) continue;
+    const match = line.match(/^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/);
+    if (!match) continue;
+    const key = match[1];
+    if (SENSITIVE_KEY_RE.test(key)) continue;
+
+    if (key === 'model') out.model = parseTomlScalar(match[2]);
+    else if (key === 'model_reasoning_effort') out.effort = parseTomlScalar(match[2]);
+    else if (key === 'model_catalog_json') out.catalogPath = parseTomlScalar(match[2]);
+  }
+  return out;
+}
+
+function readModelCatalog(codexHome, catalogPath) {
+  const candidates = [];
+  if (catalogPath) {
+    candidates.push(path.isAbsolute(catalogPath) ? catalogPath : path.join(codexHome, catalogPath));
+  }
+  candidates.push(path.join(codexHome, 'models_cache.json'));
+
+  for (const candidate of candidates) {
+    if (!candidate || !isFile(candidate)) continue;
+    try {
+      const data = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+      const list = Array.isArray(data) ? data : Array.isArray(data?.models) ? data.models : null;
+      if (list) return list;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+function normalizeCatalogEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  if (entry.visibility === 'hide') return null;
+  const model = String(entry.slug || entry.id || entry.model || '').trim();
+  if (!model) return null;
+
+  const supported = Array.isArray(entry.supported_reasoning_levels)
+    ? entry.supported_reasoning_levels
+        .map((level) => (typeof level === 'string' ? level : level?.effort))
+        .filter((level) => typeof level === 'string' && CODEX_VALID_EFFORTS.has(level))
+    : [];
+  const suggested = CODEX_VALID_EFFORTS.has(entry.default_reasoning_level) ? entry.default_reasoning_level : null;
+
+  return {
+    model,
+    label: String(entry.display_name || entry.slug || model),
+    description: typeof entry.description === 'string' ? entry.description : '',
+    suggestedEffort: suggested,
+    supportedReasoningLevels: supported,
+  };
+}
+
+function fallbackCodexModels() {
+  return [
+    { model: 'gpt-5.4', label: 'GPT-5.4', description: 'Codex 默认旗舰模型' },
+    { model: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', description: '面向编码优化的模型' },
+    { model: 'gpt-5.2-codex', label: 'GPT-5.2 Codex', description: '稳定的编码模型' },
+    { model: 'o3', label: 'o3', description: 'OpenAI o3 推理模型' },
+  ].map((m) => ({ ...m, suggestedEffort: null, supportedReasoningLevels: [] }));
+}
+
+export function readCodexUserSettings() {
+  const codexHome = getCodexHome();
+  const toml = readCodexConfigToml(codexHome);
+  const catalog = readModelCatalog(codexHome, toml.catalogPath);
+
+  let availableModels = [];
+  if (catalog) {
+    for (const entry of catalog) {
+      const normalized = normalizeCatalogEntry(entry);
+      if (normalized) availableModels.push(normalized);
+    }
+  }
+  if (availableModels.length === 0) {
+    availableModels = fallbackCodexModels();
+  }
+
+  if (toml.model) {
+    const existing = availableModels.find((m) => m.model === toml.model);
+    if (!existing) {
+      availableModels.unshift({
+        model: toml.model,
+        label: toml.model,
+        description: 'config.toml 中的默认模型',
+        suggestedEffort: CODEX_VALID_EFFORTS.has(toml.effort) ? toml.effort : null,
+        supportedReasoningLevels: [],
+      });
+    }
+  }
+
+  const defaultModel = toml.model || availableModels[0]?.model || 'gpt-5.4';
+  const defaultEntry = availableModels.find((m) => m.model === defaultModel) || availableModels[0];
+  const defaultEffort = CODEX_VALID_EFFORTS.has(toml.effort)
+    ? toml.effort
+    : CODEX_VALID_EFFORTS.has(defaultEntry?.suggestedEffort)
+    ? defaultEntry.suggestedEffort
+    : CODEX_DEFAULT_EFFORT;
+
+  return {
+    availableModels,
+    defaultModel,
+    defaultEffort,
+    settingsFound: Boolean(toml.found || catalog),
+    codexHome,
+  };
+}
+
+export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRun }) {
+  function scanCodexSkillsDir(dirPath, source, seen, out) {
+    if (!dirPath || !fs.existsSync(dirPath)) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+      const skillDir = path.join(dirPath, ent.name);
+      const skillFile = path.join(skillDir, 'SKILL.md');
+      if (!fs.existsSync(skillFile)) continue;
+      try {
+        const content = fs.readFileSync(skillFile, 'utf8');
+        const fm = parseFrontmatter(content);
+        if (String(fm['user-invocable'] || '').toLowerCase() === 'false') continue;
+        const name = (fm.name || ent.name).trim();
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        const description = (fm.description || extractFirstHeadingOrParagraph(content) || '').replace(/\s+/g, ' ').trim();
+        out.push({
+          name,
+          command: `$${name}`,
+          description: truncateText(description, 160),
+          source,
+          filePath: skillFile,
+        });
+      } catch {
+        // skip unreadable skill
+      }
+    }
+  }
+
+  function scanCodexPromptsDir(baseDir, source, seen, out, prefix = '') {
+    if (!baseDir || !fs.existsSync(baseDir)) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(baseDir, ent.name);
+      if (ent.isDirectory()) {
+        const nextPrefix = prefix ? `${prefix}:${ent.name}` : ent.name;
+        scanCodexPromptsDir(full, source, seen, out, nextPrefix);
+      } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) {
+        const stem = ent.name.slice(0, -3);
+        const fallbackName = prefix ? `${prefix}:${stem}` : stem;
+        try {
+          const content = fs.readFileSync(full, 'utf8');
+          const fm = parseFrontmatter(content);
+          if (String(fm['user-invocable'] || '').toLowerCase() === 'false') continue;
+          const name = (fm.name || fallbackName).trim();
+          if (!name || seen.has(name)) continue;
+          seen.add(name);
+          const description = (fm.description || extractFirstHeadingOrParagraph(content) || '').replace(/\s+/g, ' ').trim();
+          out.push({
+            name,
+            command: `$${name}`,
+            description: truncateText(description, 160),
+            source,
+            filePath: full,
+          });
+        } catch {
+          // skip unreadable prompt
+        }
+      }
+    }
+  }
+
+  function discoverSkills(cwd, defaultCwd = '') {
+    const effCwd = (cwd && cwd.trim()) || defaultCwd || '';
+    const codexHome = getCodexHome();
+    const seen = new Set();
+    const skills = [];
+
+    if (effCwd && fs.existsSync(effCwd)) {
+      scanCodexSkillsDir(path.join(effCwd, '.codex', 'skills'), 'project', seen, skills);
+      scanCodexSkillsDir(path.join(effCwd, '.agents', 'skills'), 'project', seen, skills);
+      scanCodexPromptsDir(path.join(effCwd, '.codex', 'prompts'), 'project', seen, skills);
+    }
+
+    scanCodexSkillsDir(path.join(codexHome, 'skills'), 'user', seen, skills);
+    scanCodexSkillsDir(path.join(os.homedir(), '.agents', 'skills'), 'user', seen, skills);
+    scanCodexPromptsDir(path.join(codexHome, 'prompts'), 'user', seen, skills);
+
+    scanCodexSkillsDir(path.join(codexHome, 'skills', '.system'), 'system', seen, skills);
+
+    if (!seen.has('clear')) {
+      seen.add('clear');
+      skills.push({
+        name: 'clear',
+        command: '/clear',
+        description: '清空当前上下文，新建独立会话',
+        source: 'builtin',
+        action: 'new',
+      });
+    }
+
+    return skills;
+  }
+
+  function resolveRunPath(run, rawPath) {
+    const raw = typeof rawPath === 'string' ? rawPath.trim() : '';
+    if (!raw) return '';
+    return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(run.cwd || process.cwd(), raw);
+  }
+
+  function recordModifiedFile(run, filePath) {
+    if (!filePath) return;
+    const resolved = resolveRunPath(run, filePath);
+    if (!resolved) return;
+    if (!run.modifiedFiles.includes(resolved)) {
+      run.modifiedFiles.push(resolved);
+    }
+  }
+
+  function streamEntry(run, id) {
+    if (!(run._streamBlocks instanceof Map)) run._streamBlocks = new Map();
+    const key = String(id || crypto.randomBytes(4).toString('hex'));
+    let entry = run._streamBlocks.get(key);
+    if (!entry) {
+      entry = {};
+      run._streamBlocks.set(key, entry);
+    }
+    return entry;
+  }
+
+  function isNonFatalConfigWarning(text) {
+    const t = String(text || '').toLowerCase();
+    return t.includes('unrecognized configuration setting') && t.includes('ignor');
+  }
+
+  function noteConfigWarning(run, text) {
+    if (!(run._configWarnings instanceof Set)) run._configWarnings = new Set();
+    const message = String(text || '').trim();
+    if (!message || run._configWarnings.has(message)) return false;
+    run._configWarnings.add(message);
+    pushEvent(run, {
+      kind: 'system',
+      text: `Codex 配置提示（已忽略，不影响执行）: ${truncateText(message, 320)}`,
+    });
+    return true;
+  }
+
+  function extractMcpOutput(item) {
+    const raw = item?.result ?? item?.output ?? item?.error;
+    if (raw == null) return '';
+    if (typeof raw === 'string') return raw;
+    if (Array.isArray(raw?.content)) {
+      return raw.content
+        .map((part) => (typeof part === 'string' ? part : part?.text || JSON.stringify(part)))
+        .join('\n');
+    }
+    if (typeof raw?.content === 'string') return raw.content;
+    try {
+      return JSON.stringify(raw, null, 2);
+    } catch {
+      return String(raw);
+    }
+  }
+
+  function changeKind(change) {
+    const kind = String(change?.kind || change?.type || 'update').toLowerCase();
+    if (kind === 'add' || kind === 'create' || kind === 'created') return 'add';
+    if (kind === 'delete' || kind === 'remove' || kind === 'deleted') return 'delete';
+    return 'update';
+  }
+
+  function handleStreamLine(run, line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (!obj || typeof obj !== 'object') return;
+
+    // 1. Thread / turn lifecycle
+    if (obj.type === 'thread.started') {
+      if (typeof obj.thread_id === 'string' && obj.thread_id.trim()) {
+        run.sessionId = obj.thread_id.trim();
+      }
+      run.liveStatus = 'Codex 会话已初始化，等待模型响应...';
+      pushEvent(run, {
+        kind: 'system',
+        text: `已启动 Codex 会话${run.sessionId ? ` (${run.sessionId})` : ''} · 目录 ${run.cwd}`,
+      });
+      return;
+    }
+
+    if (obj.type === 'turn.started') {
+      run.numTurns = (run.numTurns || 0) + 1;
+      run.liveStatus = `第 ${run.numTurns} 轮推理中...`;
+      bumpRevision(run);
+      return;
+    }
+
+    if (obj.type === 'turn.completed') {
+      if (obj.usage && typeof obj.usage === 'object') run.usage = obj.usage;
+      run.liveStatus = '本轮结果已返回，继续处理...';
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (obj.type === 'turn.failed') {
+      run.isError = true;
+      run.error = obj.error?.message || 'Codex turn failed';
+      run.liveStatus = '本轮执行失败';
+      pushEvent(run, { kind: 'stderr', text: run.error });
+      return;
+    }
+
+    if (obj.type === 'error') {
+      const message = obj.message || obj.error?.message || 'Codex error';
+      if (isNonFatalConfigWarning(message)) {
+        noteConfigWarning(run, message);
+        return;
+      }
+      pushEvent(run, { kind: 'stderr', text: truncateText(String(message), 1200) });
+      if (obj.fatal === true || obj.level === 'fatal' || /\bfatal\b/i.test(String(message))) {
+        run.isError = true;
+        run.error = String(message);
+      }
+      return;
+    }
+
+    // 2. Item lifecycle (started / updated / completed) — update in place by item.id
+    if (obj.type === 'item.started' || obj.type === 'item.updated' || obj.type === 'item.completed') {
+      const item = obj.item;
+      if (!item || typeof item !== 'object') return;
+      const id = String(item.id || '');
+      if (!id) return;
+      const entry = streamEntry(run, id);
+      const completed = obj.type === 'item.completed';
+      const kind = item.type;
+
+      if (kind === 'reasoning') {
+        const ev =
+          entry.use ||
+          (entry.use = pushEvent(run, { kind: 'thinking', blockKey: id, text: '', done: false }));
+        ev.text = typeof item.text === 'string' ? item.text : ev.text || '';
+        ev.done = completed;
+        if (!completed) run.liveStatus = `第 ${run.numTurns} 轮 · 深度思考中...`;
+        bumpRevision(run);
+        schedulePersistRun(run);
+        return;
+      }
+
+      if (kind === 'agent_message') {
+        const ev =
+          entry.use ||
+          (entry.use = pushEvent(run, { kind: 'text', blockKey: id, text: '', done: false }));
+        ev.text = typeof item.text === 'string' ? item.text : ev.text || '';
+        ev.done = completed;
+        if (!completed) run.liveStatus = `第 ${run.numTurns} 轮 · 输出回复中...`;
+        bumpRevision(run);
+        schedulePersistRun(run);
+        return;
+      }
+
+      if (kind === 'command_execution') {
+        const prevCommand = entry.use?.input?.command;
+        const command =
+          typeof item.command === 'string'
+            ? item.command
+            : typeof prevCommand === 'string'
+            ? prevCommand
+            : '';
+        const summary = truncateText(cleanShellCommand(command), 160) || 'Shell';
+        const ev =
+          entry.use ||
+          (entry.use = pushEvent(run, {
+            kind: 'tool_use',
+            blockKey: id,
+            toolUseId: id,
+            name: 'Shell',
+            summary,
+            input: { command },
+            done: false,
+          }));
+        ev.input = { command };
+        ev.summary = summary;
+        ev.done = completed;
+        if (!completed) run.liveStatus = `执行 Shell: ${truncateText(summary, 60)}`;
+
+        const output = typeof item.aggregated_output === 'string' ? item.aggregated_output : '';
+        const hasFailed =
+          item.status === 'failed' || (typeof item.exit_code === 'number' && item.exit_code !== 0);
+        if (output || completed) {
+          const truncated = truncateText(output, 4000);
+          if (!entry.result) {
+            entry.result = pushEvent(run, {
+              kind: 'tool_result',
+              toolUseId: id,
+              output: truncated,
+              isError: hasFailed,
+            });
+          } else {
+            entry.result.output = truncated;
+            entry.result.isError = hasFailed;
+          }
+        }
+        bumpRevision(run);
+        schedulePersistRun(run);
+        return;
+      }
+
+      if (kind === 'file_change') {
+        const prevChanges = entry.use?.input?.changes;
+        const changes = Array.isArray(item.changes)
+          ? item.changes
+          : Array.isArray(prevChanges)
+          ? prevChanges
+          : [];
+        const resolvedChanges = changes.map((change) => ({
+          kind: changeKind(change),
+          path: resolveRunPath(run, change?.path),
+        }));
+        const paths = resolvedChanges.map((c) => c.path).filter(Boolean);
+        for (const p of paths) recordModifiedFile(run, p);
+        const summary = paths.length
+          ? truncateText(paths.map((p) => baseName(p)).join(', '), 160)
+          : '文件变更';
+        const ev =
+          entry.use ||
+          (entry.use = pushEvent(run, {
+            kind: 'tool_use',
+            blockKey: id,
+            toolUseId: id,
+            name: 'FileChange',
+            summary,
+            input: { changes },
+            filePath: paths[0] || null,
+            done: false,
+          }));
+        ev.summary = summary;
+        ev.input = { changes };
+        ev.filePath = paths[0] || ev.filePath || null;
+        ev.done = completed;
+        if (!completed) run.liveStatus = `修改文件: ${truncateText(summary, 60)}`;
+
+        if (completed) {
+          const text = resolvedChanges
+            .filter((c) => c.path)
+            .map((c) => `${c.kind} ${c.path}`)
+            .join('\n');
+          if (!entry.result) {
+            entry.result = pushEvent(run, {
+              kind: 'tool_result',
+              toolUseId: id,
+              output: text || '(无文件变更)',
+              isError: item.status === 'failed',
+            });
+          } else {
+            entry.result.output = text || '(无文件变更)';
+            entry.result.isError = item.status === 'failed';
+          }
+        }
+        bumpRevision(run);
+        schedulePersistRun(run);
+        return;
+      }
+
+      if (kind === 'mcp_tool_call') {
+        const toolName = item.server ? `MCP:${item.server}/${item.tool || 'tool'}` : item.tool || 'MCP';
+        const prevInput = entry.use?.input;
+        const input =
+          item.arguments && typeof item.arguments === 'object'
+            ? item.arguments
+            : prevInput && typeof prevInput === 'object'
+            ? prevInput
+            : {};
+        const summary = truncateText(JSON.stringify(input || {}), 140);
+        const ev =
+          entry.use ||
+          (entry.use = pushEvent(run, {
+            kind: 'tool_use',
+            blockKey: id,
+            toolUseId: id,
+            name: toolName,
+            summary,
+            input,
+            done: false,
+          }));
+        ev.name = toolName;
+        ev.input = input;
+        ev.summary = summary;
+        ev.done = completed;
+        if (!completed) run.liveStatus = `调用 ${toolName}...`;
+
+        if (completed) {
+          const output = truncateText(extractMcpOutput(item), 4000);
+          const failed = Boolean(item.error) || item.status === 'failed';
+          if (!entry.result) {
+            entry.result = pushEvent(run, {
+              kind: 'tool_result',
+              toolUseId: id,
+              output,
+              isError: failed,
+            });
+          } else {
+            entry.result.output = output;
+            entry.result.isError = failed;
+          }
+        }
+        bumpRevision(run);
+        schedulePersistRun(run);
+        return;
+      }
+
+      if (kind === 'web_search') {
+        const prevQuery = entry.use?.input?.query;
+        const query =
+          typeof item.query === 'string'
+            ? item.query
+            : typeof prevQuery === 'string'
+            ? prevQuery
+            : '';
+        const ev =
+          entry.use ||
+          (entry.use = pushEvent(run, {
+            kind: 'tool_use',
+            blockKey: id,
+            toolUseId: id,
+            name: 'WebSearch',
+            summary: query,
+            input: { query },
+            done: false,
+          }));
+        ev.summary = query;
+        ev.input = { query };
+        ev.done = completed;
+        if (!completed) run.liveStatus = `联网搜索: ${truncateText(query, 60)}`;
+        bumpRevision(run);
+        schedulePersistRun(run);
+        return;
+      }
+
+      if (kind === 'todo_list') {
+        const prevItems = entry.use?.input?.items;
+        const items = Array.isArray(item.items)
+          ? item.items
+          : Array.isArray(prevItems)
+          ? prevItems
+          : [];
+        const doneCount = items.filter(
+          (t) => t && (t.completed === true || t.done === true || t.status === 'completed')
+        ).length;
+        const summary = items.length ? `计划 ${doneCount}/${items.length} 已完成` : '更新任务计划';
+        const ev =
+          entry.use ||
+          (entry.use = pushEvent(run, {
+            kind: 'tool_use',
+            blockKey: id,
+            toolUseId: id,
+            name: 'Plan',
+            summary,
+            input: { items },
+            done: false,
+          }));
+        ev.summary = summary;
+        ev.input = { items };
+        ev.done = completed;
+        bumpRevision(run);
+        schedulePersistRun(run);
+        return;
+      }
+
+      if (kind === 'error') {
+        const message = item.message || item.text || 'Codex item error';
+        if (isNonFatalConfigWarning(message)) {
+          noteConfigWarning(run, message);
+        } else {
+          pushEvent(run, { kind: 'stderr', text: truncateText(String(message), 1200) });
+        }
+        return;
+      }
+
+      return;
+    }
+  }
+
+  function buildArgs({ resolvedCwd, model, effort, permissionMode, resumeSessionId, attachments }) {
+    const args = resumeSessionId
+      ? ['exec', 'resume', '--json', '--skip-git-repo-check']
+      : ['exec', '--json', '--skip-git-repo-check', '-C', resolvedCwd];
+
+    if (model && model !== 'default') {
+      args.push('-m', model);
+    }
+    if (effort) {
+      args.push('-c', `model_reasoning_effort="${effort}"`);
+    }
+
+    if (resumeSessionId) {
+      switch (permissionMode) {
+        case 'approve-for-me':
+          args.push('-c', 'sandbox_mode="workspace-write"');
+          break;
+        case 'read-only':
+          args.push('-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"');
+          break;
+        case 'danger-full-access':
+          args.push('-c', 'sandbox_mode="danger-full-access"', '-c', 'approval_policy="never"');
+          break;
+        case 'bypass':
+          args.push('--dangerously-bypass-approvals-and-sandbox');
+          break;
+        case 'workspace-write':
+        default:
+          args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"');
+          break;
+      }
+    } else {
+      switch (permissionMode) {
+        case 'approve-for-me':
+          args.push('--approve-for-me');
+          break;
+        case 'read-only':
+          args.push('-s', 'read-only', '-c', 'approval_policy="never"');
+          break;
+        case 'danger-full-access':
+          args.push('-s', 'danger-full-access', '-c', 'approval_policy="never"');
+          break;
+        case 'bypass':
+          args.push('--dangerously-bypass-approvals-and-sandbox');
+          break;
+        case 'workspace-write':
+        default:
+          args.push('-s', 'workspace-write', '-c', 'approval_policy="never"');
+          break;
+      }
+
+      // `exec resume` does not accept --add-dir; only new tasks can extend the writable set.
+      if (permissionMode !== 'read-only') {
+        const extraDirs = new Set();
+        for (const att of attachments) {
+          const dir = att.isDir ? att.path : path.dirname(att.path);
+          const normDir = path.resolve(dir);
+          if (normDir !== resolvedCwd && !normDir.startsWith(resolvedCwd + path.sep)) {
+            extraDirs.add(normDir);
+          }
+        }
+        for (const dir of extraDirs) {
+          args.push('--add-dir', dir);
+        }
+      }
+    }
+
+    for (const att of attachments) {
+      if (isRasterImage(att)) {
+        args.push('-i', att.path);
+      }
+    }
+
+    if (resumeSessionId) {
+      args.push(resumeSessionId, '-');
+    } else {
+      args.push('-');
+    }
+
+    return args;
+  }
+
+  // Returns true when the line was consumed (turned into a system note) and should not be stderr.
+  function handleStderrLine(run, line) {
+    if (isNonFatalConfigWarning(line)) {
+      noteConfigWarning(run, line);
+      return true;
+    }
+    pushEvent(run, { kind: 'stderr', text: truncateText(line, 1200) });
+    return false;
+  }
+
+  return {
+    id: 'codex',
+    label: 'Codex',
+    findExecutable: findCodexExecutable,
+    readUserSettings: readCodexUserSettings,
+    discoverSkills,
+    buildArgs,
+    handleStreamLine,
+    handleStderrLine,
+    defaultEffort: CODEX_DEFAULT_EFFORT,
+    defaultPermissionMode: CODEX_DEFAULT_MODE,
+  };
+}
+
+export function isRasterImage(att) {
+  return Boolean(att && att.isImage && CODEX_IMAGE_EXTS.has(path.extname(att.path).toLowerCase()));
+}
+
+// Kept for parity with the original standalone plugin.
+export { IMAGE_EXTS as CODEX_IMAGE_EXTS_SET };

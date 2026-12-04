@@ -1,0 +1,2325 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+import { z } from 'zod';
+import { createEffortSlider } from './effort-slider.js';
+
+// ---------------------------------------------------------------------------
+// Engine definitions — each engine keeps its own models, effort levels, modes,
+// icons and copy. Switching engines never copies settings across engines.
+// ---------------------------------------------------------------------------
+
+const EFFORT_LABELS = {
+  none: '无',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最大',
+  ultra: '极限',
+};
+
+const DEFAULT_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+const CLAUDE_EFFORTS = DEFAULT_EFFORT_IDS.map((id) => ({ id, label: EFFORT_LABELS[id] }));
+
+const CLAUDE_MODES = [
+  { id: 'auto', icon: '⚡', label: '自动模式', desc: '全自动执行命令与编辑，适合与 Antigravity 联动' },
+  { id: 'acceptEdits', icon: '✏️', label: '自动改文件', desc: '自动批准文件修改，命令受限' },
+  { id: 'plan', icon: '📋', label: '仅规划模式', desc: '只分析与出方案，不修改文件' },
+  { id: 'manual', icon: '🛡️', label: '手动确认', desc: '需要权限确认的操作会被拦截' },
+  { id: 'dontAsk', icon: '🔒', label: '仅白名单', desc: '不询问，仅允许已配置白名单' },
+  { id: 'bypassPermissions', icon: '🚀', label: '跳过权限', desc: '跳过所有权限检查（仅限受控环境）' },
+];
+
+const CLAUDE_MODE_SVGS = {
+  auto: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="9 1.5 3.5 9 8 9 7 14.5 12.5 7 8 7 9 1.5"/></svg>',
+  acceptEdits: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5.5 12.5H3.5v-2z"/></svg>',
+  plan: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="2.5" width="10" height="11" rx="1.5"/><line x1="5.5" y1="6" x2="10.5" y2="6"/><line x1="5.5" y1="9" x2="10.5" y2="9"/></svg>',
+  manual: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2l5 2v4c0 3-2 5-5 6-3-1-5-3-5-6V4l5-2z"/></svg>',
+  dontAsk: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 015 0v2"/></svg>',
+  bypassPermissions: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="3.5 4.5 7.5 8 3.5 11.5"/><polyline points="8.5 4.5 12.5 8 8.5 11.5"/></svg>',
+};
+
+const CODEX_MODES = [
+  { id: 'workspace-write', icon: '⚡', label: '自动写入', desc: '工作区可写并自动执行，适合与 Antigravity 联动' },
+  { id: 'approve-for-me', icon: '🛡️', label: '自动审查', desc: '自动审查审批 + 工作区沙箱' },
+  { id: 'read-only', icon: '📋', label: '只读分析', desc: '只分析代码与输出方案，禁止修改文件' },
+  { id: 'danger-full-access', icon: '🔓', label: '完全访问', desc: '解除沙箱限制，允许访问工作区外与网络' },
+  { id: 'bypass', icon: '🚀', label: '跳过权限', desc: '跳过所有沙箱与确认（仅限受控环境）' },
+];
+
+const CODEX_MODE_SVGS = {
+  'workspace-write':
+    '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="9 1.5 3.5 9 8 9 7 14.5 12.5 7 8 7 9 1.5"/></svg>',
+  'approve-for-me':
+    '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2l5 2v4c0 3-2 5-5 6-3-1-5-3-5-6V4l5-2z"/><polyline points="5.8 8 7.3 9.5 10.4 6.4"/></svg>',
+  'read-only':
+    '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="2.5" width="10" height="11" rx="1.5"/><line x1="5.5" y1="6" x2="10.5" y2="6"/><line x1="5.5" y1="9" x2="10.5" y2="9"/></svg>',
+  'danger-full-access':
+    '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V4.8a2.5 2.5 0 014.9-.7"/></svg>',
+  bypass:
+    '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="3.5 4.5 7.5 8 3.5 11.5"/><polyline points="8.5 4.5 12.5 8 8.5 11.5"/></svg>',
+};
+
+const ANTIGRAVITY_ICON_SVG =
+  '<svg class="prompt-agy-icon" viewBox="16 22 148 136" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<defs>' +
+  '<clipPath id="agy-ico-clip"><path d="M144.248 149.062C151.748 154.688 162.998 150.938 152.685 140.625C121.748 110.625 128.31 28.125 89.8727 28.125C51.4352 28.125 57.9977 110.625 27.0602 140.625C15.8102 151.875 27.9977 154.688 35.4977 149.062C64.5602 129.375 62.6852 94.6875 89.8727 94.6875C117.06 94.6875 115.185 129.375 144.248 149.062Z"/></clipPath>' +
+  '<radialGradient id="agy-ico-g" cx="56" cy="70" r="52" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#34A853"/><stop offset="60%" stop-color="#34A853" stop-opacity="0.72"/><stop offset="100%" stop-color="#34A853" stop-opacity="0"/></radialGradient>' +
+  '<radialGradient id="agy-ico-y" cx="84" cy="30" r="46" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FBBC04"/><stop offset="55%" stop-color="#F9AB00" stop-opacity="0.82"/><stop offset="100%" stop-color="#FBBC04" stop-opacity="0"/></radialGradient>' +
+  '<radialGradient id="agy-ico-r" cx="118" cy="54" r="52" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#EA4335"/><stop offset="58%" stop-color="#EA4335" stop-opacity="0.82"/><stop offset="100%" stop-color="#EA4335" stop-opacity="0"/></radialGradient>' +
+  '</defs>' +
+  '<g clip-path="url(#agy-ico-clip)">' +
+  '<rect x="14" y="20" width="152" height="140" fill="#3186FF"/>' +
+  '<rect x="14" y="20" width="152" height="140" fill="url(#agy-ico-g)"/>' +
+  '<rect x="14" y="20" width="152" height="140" fill="url(#agy-ico-r)"/>' +
+  '<rect x="14" y="20" width="152" height="140" fill="url(#agy-ico-y)"/>' +
+  '</g>' +
+  '</svg>';
+
+const TOOL_ICONS = {
+  // Claude Code tools
+  Write: '📝',
+  Edit: '✏️',
+  MultiEdit: '✏️',
+  NotebookEdit: '📓',
+  Read: '📖',
+  Bash: '💻',
+  PowerShell: '💻',
+  Glob: '🗂️',
+  Grep: '🔍',
+  Task: '🤖',
+  WebFetch: '🌐',
+  WebSearch: '🌐',
+  // Codex tools
+  Shell: '💻',
+  FileChange: '📝',
+  Plan: '🗂️',
+  MCP: '🔌',
+};
+
+const PROVIDERS = {
+  claude: {
+    id: 'claude',
+    label: 'Claude Code',
+    shortLabel: 'Claude',
+    effortTitle: '思考强度',
+    effortToast: '思考强度',
+    placeholder: '向 Claude Code 发送指令，输入 / 调用 Skill，Enter 发送 / Shift+Enter 换行',
+    slashPrefix: '/',
+    stopTitle: '停止正在运行的 Claude Code',
+    modes: CLAUDE_MODES,
+    modeSvgs: CLAUDE_MODE_SVGS,
+  },
+  codex: {
+    id: 'codex',
+    label: 'Codex',
+    shortLabel: 'Codex',
+    effortTitle: '推理强度',
+    effortToast: '推理强度',
+    placeholder: '向 Codex 发送指令，输入 / 或 $ 调用 Skill，Enter 发送 / Shift+Enter 换行',
+    slashPrefix: '/',
+    stopTitle: '停止正在运行的 Codex',
+    modes: CODEX_MODES,
+    modeSvgs: CODEX_MODE_SVGS,
+  },
+};
+
+const state = {
+  revision: 0,
+  activeProvider: 'claude',
+  latestRunIds: { claude: null, codex: null },
+  config: {
+    activeProvider: 'claude',
+    model: '',
+    effort: 'xhigh',
+    permissionMode: 'auto',
+    defaultCwd: '',
+    effectiveCwd: '',
+    followConversationCwd: true,
+    cwdSource: 'manual',
+    conversationCwd: '',
+  },
+  availableModels: [],
+  skills: [],
+  attachments: [],
+  runs: [],
+  activeRun: null,
+  selectedRunId: null,
+  isNewDraft: false,
+  switchingProvider: false,
+  historyOpen: false,
+  settingsOpen: false,
+  filesExpanded: false,
+  filesExpandedRunId: null,
+  pickingCwd: false,
+  pluginStatus: null,
+  pluginBusy: false,
+  pluginConfirmUntil: 0,
+  uiMtimeAtLoad: window.__AGY_CLAUDE_CODEX_HOST_BRIDGE__?.appliedUiMtime || 0,
+  openPopover: null, // 'model' | 'mode' | 'extra' | 'context' | 'slash' | null
+  slashQuery: '',
+  slashRange: null, // { start, end }
+  slashTriggeredByTyping: false,
+  slashActiveIdx: 0,
+  slashPrefix: '/',
+  contextFiles: [],
+  contextCwd: '',
+  contextLoading: false,
+  contextActiveIdx: 0,
+  contextSearchTimer: null,
+  mentionRange: null, // { start, end } when triggered via @
+  uploadingCount: 0,
+  expandedThinking: new Set(),
+  expandedTools: new Set(),
+  promptExpanded: false,
+  pollInFlight: false,
+  pollTimer: null,
+  stickToBottom: true,
+};
+
+const els = {
+  liveStatusPill: document.getElementById('liveStatusPill'),
+  liveStatusText: document.getElementById('liveStatusText'),
+  btnHistory: document.getElementById('btnHistory'),
+  btnSettings: document.getElementById('btnSettings'),
+  runCount: document.getElementById('runCount'),
+  btnNew: document.getElementById('btnNew'),
+  historyDrawer: document.getElementById('historyDrawer'),
+  settingsDrawer: document.getElementById('settingsDrawer'),
+  engineBadge: document.getElementById('engineBadge'),
+  engineBadgeText: document.getElementById('engineBadgeText'),
+  btnEngineClaude: document.getElementById('btnEngineClaude'),
+  btnEngineCodex: document.getElementById('btnEngineCodex'),
+  btnPickCwd: document.getElementById('btnPickCwd'),
+  chkFollowCwd: document.getElementById('chkFollowCwd'),
+  cwdStatusHint: document.getElementById('cwdStatusHint'),
+  pluginStatusLine: document.getElementById('pluginStatusLine'),
+  btnPluginRefresh: document.getElementById('btnPluginRefresh'),
+  toast: document.getElementById('toast'),
+  runStrip: document.getElementById('runStrip'),
+  runEngineTag: document.getElementById('runEngineTag'),
+  runSourceTag: document.getElementById('runSourceTag'),
+  runTurnsChip: document.getElementById('runTurnsChip'),
+  runFilesRow: document.getElementById('runFilesRow'),
+  timeline: document.getElementById('timeline'),
+  modelPopover: document.getElementById('modelPopover'),
+  modelList: document.getElementById('modelList'),
+  btnReloadModels: document.getElementById('btnReloadModels'),
+  effortRow: document.getElementById('effortRow'),
+  effortTitleText: document.getElementById('effortTitleText'),
+  effortLabelText: document.getElementById('effortLabelText'),
+  effortSliderWrap: document.getElementById('effortSliderWrap'),
+  modePopover: document.getElementById('modePopover'),
+  modeList: document.getElementById('modeList'),
+  extraPopover: document.getElementById('extraPopover'),
+  btnUploadFile: document.getElementById('btnUploadFile'),
+  btnAddContext: document.getElementById('btnAddContext'),
+  fileUploadInput: document.getElementById('fileUploadInput'),
+  contextPopover: document.getElementById('contextPopover'),
+  btnReloadContext: document.getElementById('btnReloadContext'),
+  contextSearchInput: document.getElementById('contextSearchInput'),
+  contextCwdHint: document.getElementById('contextCwdHint'),
+  contextList: document.getElementById('contextList'),
+  slashPopover: document.getElementById('slashPopover'),
+  slashHeaderTitle: document.getElementById('slashHeaderTitle'),
+  btnReloadSkills: document.getElementById('btnReloadSkills'),
+  slashList: document.getElementById('slashList'),
+  btnExtra: document.getElementById('btnExtra'),
+  btnSlash: document.getElementById('btnSlash'),
+  composerBox: document.getElementById('composerBox'),
+  composerAttachments: document.getElementById('composerAttachments'),
+  resumeWrap: document.getElementById('resumeWrap'),
+  chkResume: document.getElementById('chkResume'),
+  resumeLabel: document.getElementById('resumeLabel'),
+  cwdInput: document.getElementById('cwdInput'),
+  promptInput: document.getElementById('promptInput'),
+  btnModelPicker: document.getElementById('btnModelPicker'),
+  selectedModelText: document.getElementById('selectedModelText'),
+  selectedEffortText: document.getElementById('selectedEffortText'),
+  btnModePicker: document.getElementById('btnModePicker'),
+  selectedModeIcon: document.getElementById('selectedModeIcon'),
+  selectedModeText: document.getElementById('selectedModeText'),
+  actionBtnWrap: document.getElementById('actionBtnWrap'),
+};
+
+function showToast(msg) {
+  els.toast.textContent = msg;
+  els.toast.classList.add('show');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => els.toast.classList.remove('show'), 2200);
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatDuration(ms) {
+  if (!ms || ms < 0) return '0s';
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${s}s`;
+}
+
+function formatTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return d.toTimeString().slice(0, 8);
+}
+
+function renderSimpleMarkdown(text) {
+  const escaped = escapeHtml(text || '');
+  // Fenced code blocks
+  let html = escaped.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, _lang, code) => `<pre><code>${code}</code></pre>`);
+  // Inline code
+  html = html.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  // Bold
+  html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  return html;
+}
+
+function toFileUri(filePath) {
+  if (!filePath) return null;
+  const normalized = String(filePath).replace(/\\/g, '/');
+  if (/^[a-zA-Z]:\//.test(normalized)) {
+    return 'file:///' + encodeURI(normalized);
+  }
+  if (normalized.startsWith('/')) {
+    return 'file://' + encodeURI(normalized);
+  }
+  return null;
+}
+
+function baseName(filePath) {
+  if (!filePath) return '';
+  const parts = String(filePath).split(/[/\\]/);
+  return parts[parts.length - 1] || filePath;
+}
+
+function providerDef(id = state.activeProvider) {
+  return PROVIDERS[id === 'codex' ? 'codex' : 'claude'];
+}
+
+function providerLabel(id, short = false) {
+  const def = providerDef(id);
+  return short ? def.shortLabel : def.label;
+}
+
+function effortLabel(id) {
+  return EFFORT_LABELS[id] || id || '高';
+}
+
+function modeInfo(id) {
+  const modes = providerDef().modes;
+  return modes.find((m) => m.id === id) || modes[0];
+}
+
+// Codex models may advertise their own reasoning levels via the catalog. Claude keeps the
+// fixed five levels. Fall back to the common list when no usable metadata is present.
+function levelsForModel(modelInfo) {
+  const supported = Array.isArray(modelInfo?.supportedReasoningLevels)
+    ? modelInfo.supportedReasoningLevels.filter((id) => EFFORT_LABELS[id])
+    : [];
+  const ids = supported.length >= 2 ? supported : DEFAULT_EFFORT_IDS;
+  return ids.map((id) => ({ id, label: EFFORT_LABELS[id] || id }));
+}
+
+function currentModelInfo() {
+  return state.availableModels.find((m) => m.model === state.config.model) || null;
+}
+
+function syncEffortLevels() {
+  const info = currentModelInfo();
+  const chosen = effortSlider.setLevels(levelsForModel(info), state.config.effort, info?.suggestedEffort);
+  if (chosen && chosen !== state.config.effort) {
+    state.config.effort = chosen;
+    els.selectedEffortText.textContent = effortLabel(chosen);
+    updateConfig({ effort: chosen }).catch(() => {});
+  }
+}
+
+// Track user scroll position so auto-scroll doesn't fight manual reading
+els.timeline.addEventListener('scroll', () => {
+  const el = els.timeline;
+  state.stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+});
+
+// ---------------------------------------------------------------------------
+// MCP App SDK setup (reuses existing connected App instance across hot UI swaps)
+// ---------------------------------------------------------------------------
+
+const reusedBridge = window.__AGY_CLAUDE_CODEX_HOST_BRIDGE__ || null;
+const app = reusedBridge?.app || new App({ name: 'agy-claude-codex', version: '1.0.0' }, {});
+let liveClockTimer = null;
+
+async function openWorkspaceFile(filePath) {
+  const uri = toFileUri(filePath);
+  if (!uri) {
+    showToast('无法解析文件路径');
+    return;
+  }
+  try {
+    const res = await app.request(
+      {
+        method: 'com.google.antigravity/toggle-aux-pane',
+        params: { tabType: 'fileView', uri },
+      },
+      z.object({ isError: z.boolean().optional() }).passthrough()
+    );
+    if (res?.isError) {
+      showToast('当前视图不支持直接打开文件');
+    }
+  } catch {
+    showToast('已复制路径: ' + baseName(filePath));
+  }
+}
+
+async function callServer(name, args = {}, options = undefined) {
+  const res = await app.callServerTool({ name, arguments: args }, options);
+  if (res?.isError) {
+    const errText = res?.content?.[0]?.text || `工具 ${name} 调用失败`;
+    throw new Error(errText);
+  }
+  return res?.structuredContent ?? null;
+}
+
+function applyPayload(payload, { autoFocusLatest = false } = {}) {
+  if (!payload || payload.unchanged) {
+    if (payload?.revision) state.revision = payload.revision;
+    updateLiveClock();
+    return;
+  }
+  if (typeof payload.revision === 'number') state.revision = payload.revision;
+  if (payload.activeProvider && PROVIDERS[payload.activeProvider]) {
+    state.activeProvider = payload.activeProvider;
+  }
+  if (payload.config) state.config = payload.config;
+  if (Array.isArray(payload.availableModels)) state.availableModels = payload.availableModels;
+  if (Array.isArray(payload.skills)) state.skills = payload.skills;
+  if (Array.isArray(payload.runs)) state.runs = payload.runs;
+  if (payload.latestRunIds && typeof payload.latestRunIds === 'object') {
+    state.latestRunIds = {
+      claude: payload.latestRunIds.claude || null,
+      codex: payload.latestRunIds.codex || null,
+    };
+  }
+
+  // If a brand-new running task of the active engine appeared (e.g. Antigravity just
+  // dispatched one!), auto-focus it — never steal focus for the other engine's runs.
+  const prevLatestId = state.activeRun?.id;
+  if (autoFocusLatest && payload.latestRunId && payload.latestRunId !== prevLatestId) {
+    const newest = payload.runs?.find((r) => r.id === payload.latestRunId);
+    const newestProvider = newest?.provider || 'claude';
+    if (newest && newest.status === 'running' && newestProvider === state.activeProvider) {
+      state.isNewDraft = false;
+      state.selectedRunId = newest.id;
+    }
+  }
+
+  if (!state.isNewDraft) {
+    if (payload.activeRun) {
+      state.activeRun = payload.activeRun;
+      state.selectedRunId = payload.activeRun.id;
+      if (PROVIDERS[payload.activeRun.provider]) {
+        state.activeProvider = payload.activeRun.provider;
+      }
+    } else if (!state.selectedRunId && payload.latestRunId) {
+      state.selectedRunId = payload.latestRunId;
+    }
+  }
+
+  renderAll();
+}
+
+// Apply a response from app_save_config / app_reload_models / app_pick_directory.
+function applyConfigResponse(res) {
+  if (typeof res?.revision === 'number') state.revision = res.revision;
+  if (res?.activeProvider && PROVIDERS[res.activeProvider]) state.activeProvider = res.activeProvider;
+  if (res?.config) state.config = res.config;
+  if (Array.isArray(res?.availableModels)) state.availableModels = res.availableModels;
+  if (Array.isArray(res?.skills)) state.skills = res.skills;
+  if (res?.latestRunIds && typeof res.latestRunIds === 'object') {
+    state.latestRunIds = {
+      claude: res.latestRunIds.claude || null,
+      codex: res.latestRunIds.codex || null,
+    };
+  }
+  renderEngineChrome();
+  renderControls();
+  if (state.openPopover === 'slash') renderSlashList();
+}
+
+// Register handlers BEFORE connect() so no initial notification is missed!
+app.ontoolinput = () => {
+  els.liveStatusText.textContent = '加载中...';
+};
+
+app.ontoolresult = (result) => {
+  if (result?.structuredContent) {
+    state.isNewDraft = false;
+    if (result.structuredContent.activeRun?.id) {
+      state.selectedRunId = result.structuredContent.activeRun.id;
+    }
+    applyPayload(result.structuredContent, { autoFocusLatest: true });
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+function updateLiveClock() {
+  const run = state.activeRun;
+  if (!run || state.isNewDraft) {
+    els.liveStatusPill.className = 'status-pill';
+    els.liveStatusText.textContent = '空闲';
+    return;
+  }
+  const dur = run.status === 'running' ? Date.now() - run.startedAt : run.durationMs;
+  els.liveStatusPill.className = `status-pill ${run.status}`;
+  let statusStr = '';
+  if (run.status === 'running') {
+    statusStr = `${run.liveStatus || '执行中'} · ${formatDuration(dur)}`;
+  } else if (run.status === 'completed') {
+    statusStr = `已完成 · ${formatDuration(dur)}`;
+  } else if (run.status === 'stopped') {
+    statusStr = `已停止 · ${formatDuration(dur)}`;
+  } else {
+    statusStr = `失败 · ${formatDuration(dur)}`;
+  }
+  els.liveStatusText.textContent = statusStr;
+  els.liveStatusPill.title = statusStr;
+}
+
+// Engine chrome: accent theme, badge, segmented control, effort title and placeholder.
+function renderEngineChrome() {
+  const def = providerDef();
+  document.body.dataset.provider = def.id;
+  if (els.engineBadge) {
+    els.engineBadge.dataset.provider = def.id;
+    els.engineBadgeText.textContent = def.shortLabel;
+  }
+  if (els.btnEngineClaude) els.btnEngineClaude.classList.toggle('active', def.id === 'claude');
+  if (els.btnEngineCodex) els.btnEngineCodex.classList.toggle('active', def.id === 'codex');
+  if (els.btnEngineClaude) els.btnEngineClaude.disabled = state.switchingProvider;
+  if (els.btnEngineCodex) els.btnEngineCodex.disabled = state.switchingProvider;
+  if (els.effortTitleText) els.effortTitleText.textContent = def.effortTitle;
+  if (els.promptInput) els.promptInput.placeholder = def.placeholder;
+  state.slashPrefix = def.slashPrefix;
+  effortSlider.setTheme(def.id);
+}
+
+function syncSendBtnState() {
+  const sendBtn = document.getElementById('btnSend');
+  if (sendBtn) {
+    const hasContent = els.promptInput.value.trim().length > 0 || state.attachments.length > 0;
+    sendBtn.classList.toggle('ready', hasContent && state.uploadingCount === 0);
+  }
+}
+
+function formatFileSize(bytes) {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function getEffectiveCwd() {
+  return state.config.effectiveCwd || state.config.defaultCwd || '';
+}
+
+function getExplicitCwdArg() {
+  return state.config.followConversationCwd === false ? state.config.defaultCwd : undefined;
+}
+
+function renderCwdSettings() {
+  const cfg = state.config;
+  const follow = cfg.followConversationCwd !== false;
+  els.chkFollowCwd.checked = follow;
+  if (document.activeElement !== els.cwdInput) {
+    els.cwdInput.value = getEffectiveCwd();
+  }
+  if (!follow) {
+    els.cwdStatusHint.textContent = '已固定目录（点右侧图标浏览文件夹，或修改后回车自动生效）';
+    els.cwdStatusHint.classList.remove('following');
+  } else if (cfg.cwdSource === 'conversation') {
+    els.cwdStatusHint.textContent = '已跟随当前 Antigravity 对话目录（点右侧图标可改选指定文件夹）';
+    els.cwdStatusHint.classList.add('following');
+  } else if (cfg.cwdSource === 'latest-conversation') {
+    els.cwdStatusHint.textContent = '已跟随最近活跃对话目录（全局面板视图）';
+    els.cwdStatusHint.classList.add('following');
+  } else {
+    els.cwdStatusHint.textContent = '暂未捕获当前对话目录（发消息后自动同步，或点右侧图标选择）';
+    els.cwdStatusHint.classList.remove('following');
+  }
+  els.btnPickCwd.disabled = state.pickingCwd;
+}
+
+function renderSettingsDrawer() {
+  els.settingsDrawer.classList.toggle('open', state.settingsOpen);
+  els.btnSettings.classList.toggle('active', state.settingsOpen);
+  if (state.settingsOpen) {
+    renderCwdSettings();
+    renderEngineChrome();
+  }
+}
+
+// ---- Plugin / MCP service management (settings drawer) ----
+
+function isUiOutdated(s) {
+  return Boolean(s && state.uiMtimeAtLoad && s.uiMtime && s.uiMtime !== state.uiMtimeAtLoad);
+}
+
+function renderPluginStatus() {
+  const s = state.pluginStatus;
+  if (!s) {
+    els.pluginStatusLine.textContent = '服务状态未知（可能正在重启）';
+  } else {
+    const up = formatDuration(Date.now() - s.startedAt);
+    const parts = [`运行中${s.version ? ' · v' + escapeHtml(s.version) : ''} · PID ${s.pid} · 已运行 ${up}`];
+    if (s.activeRuns > 0) parts.push(`${s.activeRuns} 个任务运行中`);
+    let html = parts.join(' · ');
+    const uiOutdated = isUiOutdated(s);
+    if (s.serverCodeChanged) {
+      html += `<br><span class="warn">磁盘上的服务代码已更新，点“刷新插件”即可重启应用</span>`;
+      if (!s.canHostRestart) {
+        html += `<br>服务无法自行重启：点“刷新插件”后会请 Antigravity 在对话里代为重启`;
+      }
+    } else if (uiOutdated) {
+      html += `<br><span class="warn">磁盘上的界面文件已更新，点“刷新插件”即可热更新</span>`;
+    }
+    els.pluginStatusLine.innerHTML = html;
+  }
+  els.btnPluginRefresh.disabled = state.pluginBusy;
+}
+
+async function loadPluginStatus() {
+  try {
+    const res = await callServer('app_get_plugin_status');
+    state.pluginStatus = res?.status || null;
+    if (state.pluginStatus && !state.uiMtimeAtLoad) state.uiMtimeAtLoad = state.pluginStatus.uiMtime || 0;
+  } catch {
+    state.pluginStatus = null;
+  }
+  renderPluginStatus();
+}
+
+// Replace the running panel document with the freshly built UI (no manual panel close/open).
+async function swapToLatestUi() {
+  const res = await callServer('app_get_ui_html');
+  const html = res?.html;
+  if (typeof html !== 'string' || html.length < 5000 || !html.includes('<html')) {
+    throw new Error('读取新版界面失败');
+  }
+  window.__AGY_CLAUDE_CODEX_HOST_BRIDGE__ = {
+    app,
+    hostContext: app.getHostContext?.() || reusedBridge?.hostContext || null,
+    appliedUiMtime: res?.uiMtime || state.pluginStatus?.uiMtime || 0,
+  };
+  showToast('正在加载新版界面…');
+  setTimeout(() => {
+    try {
+      window.__AGY_CLAUDE_CODEX_CLEANUP__?.();
+    } catch {
+      // ignore
+    }
+    document.open();
+    document.write(html);
+    document.close();
+  }, 300);
+}
+
+async function waitForServerRestart(oldPid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const st = (await callServer('app_get_plugin_status'))?.status;
+      if (st && st.pid !== oldPid) {
+        state.pluginStatus = st;
+        return true;
+      }
+    } catch {
+      // server is restarting; keep waiting
+    }
+  }
+  return false;
+}
+
+// The panel's server process has no credentials to restart itself, so ask the Antigravity agent
+// in the owning conversation to run the documented RefreshMcpServers call from its terminal.
+async function askAgentToRestartServer(serverName) {
+  const canMessage = Boolean(app.getHostCapabilities?.()?.message);
+  if (!canMessage) return false;
+  try {
+    await app.sendMessage({
+      role: 'user',
+      content: [
+        {
+          type: 'text',
+          text:
+            `请重启 agy-Claude/Codex 插件的 MCP 服务（serverName: ${serverName}），让已更新的代码生效。` +
+            '在终端按官方文档调用语言服务的 RefreshMcpServers（使用环境变量 ANTIGRAVITY_LS_ADDRESS 和 ' +
+            'ANTIGRAVITY_CSRF_TOKEN），完成后一句话告知即可，不需要其它操作。',
+        },
+      ],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function refreshPlugin() {
+  if (state.pluginBusy) return;
+  const before = state.pluginStatus;
+  if (before?.activeRuns > 0 && Date.now() > state.pluginConfirmUntil) {
+    state.pluginConfirmUntil = Date.now() + 6000;
+    showToast(`有 ${before.activeRuns} 个任务运行中，重启会中断它们；6 秒内再点一次确认`);
+    return;
+  }
+  state.pluginConfirmUntil = 0;
+  state.pluginBusy = true;
+  els.btnPluginRefresh.textContent = '刷新中…';
+  renderPluginStatus();
+  try {
+    const res = await callServer('app_refresh_plugin', { restartServer: true });
+    const restart = res?.restart;
+    const oldPid = before?.pid ?? res?.status?.pid;
+    const codeChanged = Boolean(res?.status?.serverCodeChanged);
+    let restarted = false;
+    let waitedForAgent = false;
+
+    if (restart?.scheduled) {
+      showToast('已请求宿主重启 MCP 服务…');
+      restarted = await waitForServerRestart(oldPid, 25000);
+    } else if (codeChanged) {
+      // Server code on disk is newer than what is running: a restart is really needed.
+      if (await askAgentToRestartServer(res?.status?.serverName || 'agy-claude-codex_runner')) {
+        waitedForAgent = true;
+        els.btnPluginRefresh.textContent = '等待重启…';
+        showToast('已请 Antigravity 代为重启服务，完成后会自动应用');
+        restarted = await waitForServerRestart(oldPid, 120000);
+      }
+    }
+
+    try {
+      applyPayload(await callServer('app_reload_models', { provider: state.activeProvider }));
+    } catch {
+      // ignore
+    }
+    await refreshSkills(false);
+    await loadPluginStatus();
+
+    const uiNew = isUiOutdated(state.pluginStatus);
+    if (restarted) {
+      showToast(uiNew ? '服务已重启，正在应用新版界面' : '服务已重启，插件已刷新');
+    } else if (restart?.scheduled || waitedForAgent) {
+      showToast('未检测到服务重启；若更新未生效，请在 Customizations 关闭再开启插件');
+    } else if (codeChanged) {
+      showToast('服务代码有更新但无法自动重启：请在 Customizations 关闭再开启插件');
+    } else {
+      showToast(uiNew ? '已刷新，正在应用新版界面' : '已刷新模型与 Skill，插件已是最新');
+    }
+    if (uiNew) {
+      await swapToLatestUi();
+    }
+  } catch (err) {
+    showToast('刷新失败: ' + (err?.message || err));
+  } finally {
+    state.pluginBusy = false;
+    els.btnPluginRefresh.textContent = '↻ 刷新插件';
+    renderPluginStatus();
+  }
+}
+
+els.btnPluginRefresh.addEventListener('click', (e) => {
+  e.stopPropagation();
+  refreshPlugin();
+});
+
+function renderAttachments() {
+  const list = state.attachments;
+  els.composerAttachments.classList.toggle('has-items', list.length > 0);
+  els.composerAttachments.innerHTML = '';
+  for (const att of list) {
+    const chip = document.createElement('span');
+    chip.className = `att-chip ${att.kind === 'upload' ? 'upload' : 'context'}`;
+    chip.title = att.path || att.name;
+
+    let leadHtml = '';
+    if (att.kind === 'upload' && att.previewUrl) {
+      leadHtml = `<img class="att-thumb" src="${att.previewUrl}" alt="" />`;
+    } else if (att.kind === 'upload') {
+      leadHtml = `<span style="flex-shrink:0;">${att.isImage ? '🖼️' : '📎'}</span>`;
+    } else {
+      leadHtml = `<span style="flex-shrink:0;">${att.isDir ? '📁' : att.isImage ? '🖼️' : '📄'}</span>`;
+    }
+    const label = att.kind === 'context' ? att.relPath || att.name : att.name;
+    const sizeText = att.kind === 'upload' && att.size ? ` (${formatFileSize(att.size)})` : '';
+
+    chip.innerHTML = `
+      ${leadHtml}
+      <span class="att-name">${escapeHtml(label)}${escapeHtml(sizeText)}</span>
+      <button class="att-remove" type="button" title="移除" aria-label="移除">×</button>
+    `;
+    chip.querySelector('.att-remove').addEventListener('click', (e) => {
+      e.stopPropagation();
+      removeAttachment(att.id);
+    });
+    els.composerAttachments.appendChild(chip);
+  }
+  syncSendBtnState();
+}
+
+function removeAttachment(id) {
+  const idx = state.attachments.findIndex((a) => a.id === id);
+  if (idx === -1) return;
+  const [removed] = state.attachments.splice(idx, 1);
+  renderAttachments();
+  if (state.openPopover === 'context') {
+    renderContextList();
+  }
+  if (removed?.kind === 'upload' && removed.path) {
+    callServer('app_delete_upload', { path: removed.path }).catch(() => {});
+  }
+}
+
+function renderControls() {
+  const cfg = state.config;
+  const def = providerDef();
+  renderEngineChrome();
+
+  els.selectedModelText.textContent = cfg.model || '选择模型';
+  els.selectedEffortText.textContent = effortLabel(cfg.effort);
+  const m = modeInfo(cfg.permissionMode);
+  els.selectedModeIcon.innerHTML = def.modeSvgs[m.id] || def.modeSvgs[def.modes[0].id];
+  els.selectedModeText.textContent = m.label;
+  renderCwdSettings();
+  els.runCount.textContent = String(state.runs.length);
+
+  // Model Popover list
+  els.modelList.innerHTML = '';
+  for (const item of state.availableModels) {
+    const div = document.createElement('div');
+    div.className = 'popover-item' + (item.model === cfg.model ? ' selected' : '');
+    div.innerHTML = `
+      <div style="min-width:0;flex:1;">
+        <div class="popover-item-title">${escapeHtml(item.model)}</div>
+        <div class="popover-item-desc">${escapeHtml(item.label)}${item.description ? ' · ' + escapeHtml(item.description) : ''}</div>
+      </div>
+      ${item.model === cfg.model ? '<span class="check-mark">✓</span>' : ''}
+    `;
+    div.addEventListener('click', async () => {
+      const chosen = effortSlider.setLevels(levelsForModel(item), state.config.effort, item.suggestedEffort);
+      const patch = { model: item.model };
+      if (chosen && chosen !== state.config.effort) {
+        state.config.effort = chosen;
+        patch.effort = chosen;
+      }
+      await updateConfig(patch);
+      closePopovers();
+      showToast(
+        patch.effort
+          ? `已切换模型: ${item.model} · ${def.effortTitle}: ${effortLabel(patch.effort)}`
+          : `已切换模型: ${item.model}`
+      );
+    });
+    els.modelList.appendChild(div);
+  }
+
+  // Animated Effort Slider (theme + levels follow the active engine/model)
+  syncEffortLevels();
+
+  // Permission Mode list (per engine)
+  els.modeList.innerHTML = '';
+  for (const mode of def.modes) {
+    const div = document.createElement('div');
+    div.className = 'popover-item' + (mode.id === cfg.permissionMode ? ' selected' : '');
+    div.innerHTML = `
+      <div style="min-width:0;flex:1;">
+        <div class="popover-item-title">${mode.icon} ${escapeHtml(mode.label)}</div>
+        <div class="popover-item-desc">${escapeHtml(mode.desc)}</div>
+      </div>
+      ${mode.id === cfg.permissionMode ? '<span class="check-mark">✓</span>' : ''}
+    `;
+    div.addEventListener('click', async () => {
+      await updateConfig({ permissionMode: mode.id });
+      closePopovers();
+      showToast(`权限模式: ${mode.label}`);
+    });
+    els.modeList.appendChild(div);
+  }
+
+  // Resume toggle & Send/Stop button
+  const run = !state.isNewDraft ? state.activeRun : null;
+  if (run && run.sessionId && run.status !== 'running') {
+    els.resumeWrap.style.display = 'inline-flex';
+    els.resumeLabel.textContent = `续聊当前会话 (${run.sessionId.slice(0, 8)})`;
+  } else {
+    els.resumeWrap.style.display = 'none';
+  }
+
+  if (run && run.status === 'running') {
+    els.actionBtnWrap.innerHTML = `<button id="btnStop" class="stop-btn" title="${escapeHtml(def.stopTitle)}" aria-label="停止"><svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="2"/></svg></button>`;
+    document.getElementById('btnStop').addEventListener('click', async () => {
+      const payload = await callServer('app_stop_run', { runId: run.id });
+      applyPayload(payload);
+      showToast('已停止任务');
+    });
+  } else {
+    els.actionBtnWrap.innerHTML = `<button id="btnSend" class="send-btn" title="发送" aria-label="发送"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4.2 7.2 8 3.4 11.8 7.2"/></svg></button>`;
+    document.getElementById('btnSend').addEventListener('click', submitPrompt);
+    syncSendBtnState();
+  }
+}
+
+function renderHistoryDrawer() {
+  els.historyDrawer.classList.toggle('open', state.historyOpen);
+  els.btnHistory.classList.toggle('active', state.historyOpen);
+  if (!state.historyOpen) return;
+
+  if (state.runs.length === 0) {
+    els.historyDrawer.innerHTML = `<div style="padding:14px;text-align:center;color:var(--text-tertiary);font-size:12px;">暂无任务记录</div>`;
+    return;
+  }
+
+  els.historyDrawer.innerHTML = '';
+  for (const r of state.runs) {
+    const item = document.createElement('div');
+    const isSel = !state.isNewDraft && state.activeRun?.id === r.id;
+    item.className = 'history-item' + (isSel ? ' selected' : '');
+    const statusDotColor =
+      r.status === 'running'
+        ? 'var(--accent)'
+        : r.status === 'completed'
+        ? 'var(--success)'
+        : r.status === 'stopped'
+        ? 'var(--warning)'
+        : 'var(--danger)';
+    const engineId = r.provider === 'codex' ? 'codex' : 'claude';
+    const engineLabel = engineId === 'codex' ? 'Codex' : 'Claude';
+
+    item.innerHTML = `
+      <div class="history-meta">
+        <div class="history-title">
+          <span style="width:7px;height:7px;border-radius:50%;background:${statusDotColor};flex-shrink:0;"></span>
+          <span class="source-tag engine-${engineId}">${engineLabel}</span>
+          <span class="source-tag ${r.source === 'antigravity' ? 'antigravity' : 'user'}">${r.source === 'antigravity' ? 'Antigravity' : '手动'}</span>
+          <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(r.title)}</span>
+        </div>
+        <div class="history-sub">
+          <span>${escapeHtml(r.model)}</span>
+          <span>${r.numTurns || 0} 轮</span>
+          <span>${formatDuration(r.durationMs)}</span>
+          <span>${formatTime(r.createdAt)}</span>
+        </div>
+      </div>
+      <button class="icon-del" title="删除记录">×</button>
+    `;
+
+    item.addEventListener('click', async (e) => {
+      if (e.target.closest('.icon-del')) return;
+      state.isNewDraft = false;
+      state.selectedRunId = r.id;
+      state.historyOpen = false;
+      state.promptExpanded = false;
+      if (engineId !== state.activeProvider) {
+        // Focusing another engine's run switches the panel to that engine (and its own config).
+        await switchProvider(engineId, { focusRunId: r.id, silent: true });
+        return;
+      }
+      const payload = await callServer('app_get_state', { selectedRunId: r.id });
+      applyPayload(payload);
+    });
+
+    item.querySelector('.icon-del').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const payload = await callServer('app_delete_run', { runId: r.id });
+      if (state.selectedRunId === r.id) state.selectedRunId = null;
+      applyPayload(payload);
+    });
+
+    els.historyDrawer.appendChild(item);
+  }
+}
+
+function renderRunStrip() {
+  const run = !state.isNewDraft ? state.activeRun : null;
+  if (!run) {
+    els.runStrip.style.display = 'none';
+    return;
+  }
+  els.runStrip.style.display = 'flex';
+  const engineId = run.provider === 'codex' ? 'codex' : 'claude';
+  if (els.runEngineTag) {
+    els.runEngineTag.className = `source-tag engine-${engineId}`;
+    els.runEngineTag.textContent = engineId === 'codex' ? 'Codex' : 'Claude Code';
+  }
+  const isAgy = run.source === 'antigravity';
+  els.runSourceTag.className = `source-tag ${isAgy ? 'antigravity' : 'user'}`;
+  els.runSourceTag.textContent = isAgy ? 'Antigravity 派发' : '手动发送';
+  els.runTurnsChip.textContent = `${run.numTurns || 0} 轮`;
+
+  const files = run.modifiedFiles || [];
+  if (state.filesExpandedRunId !== run.id) {
+    state.filesExpandedRunId = run.id;
+    state.filesExpanded = false;
+  }
+  const expanded = state.filesExpanded && files.length > 2;
+  const filesSig = `${run.id}|${expanded ? 1 : 0}|${files.join('|')}`;
+  if (els.runFilesRow.dataset.sig !== filesSig) {
+    els.runFilesRow.dataset.sig = filesSig;
+    if (files.length) {
+      els.runFilesRow.style.display = 'flex';
+      const renderChip = (fp) =>
+        `<span class="chip clickable file-chip" data-open-file="${escapeHtml(fp)}" title="${escapeHtml(fp)}">📄 ${escapeHtml(baseName(fp))}</span>`;
+      const hasOverflow = files.length > 2;
+      if (expanded) {
+        els.runFilesRow.innerHTML = `
+          <div class="run-files-head">
+            <span class="run-files-label">改动文件 (${files.length})</span>
+            <button type="button" class="run-files-toggle" id="btnToggleRunFiles">收起 ▴</button>
+          </div>
+          <div class="run-files-expanded">
+            ${files.map(renderChip).join('')}
+          </div>
+        `;
+      } else {
+        const previewFiles = hasOverflow ? files.slice(0, 2) : files;
+        const hiddenCount = files.length - previewFiles.length;
+        els.runFilesRow.innerHTML = `
+          <div class="run-files-head">
+            <span class="run-files-label">改动文件${files.length > 1 ? ` (${files.length})` : ''}:</span>
+            <div class="run-files-preview">
+              ${previewFiles.map(renderChip).join('')}
+            </div>
+            ${
+              hasOverflow
+                ? `<button type="button" class="run-files-toggle" id="btnToggleRunFiles">+${hiddenCount} 展开 ▾</button>`
+                : ''
+            }
+          </div>
+        `;
+      }
+      els.runFilesRow.querySelectorAll('[data-open-file]').forEach((chip) => {
+        chip.addEventListener('click', () => openWorkspaceFile(chip.getAttribute('data-open-file')));
+      });
+      const toggleBtn = els.runFilesRow.querySelector('#btnToggleRunFiles');
+      if (toggleBtn) {
+        toggleBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          state.filesExpanded = !state.filesExpanded;
+          renderRunStrip();
+        });
+      }
+    } else {
+      els.runFilesRow.style.display = 'none';
+      els.runFilesRow.innerHTML = '';
+    }
+  }
+}
+
+let renderedRunId = null;
+const timelineNodes = new Map();
+
+function renderTimeline() {
+  const run = !state.isNewDraft ? state.activeRun : null;
+  if (!run) {
+    if (renderedRunId !== '__empty__') {
+      renderedRunId = '__empty__';
+      timelineNodes.clear();
+      els.timeline.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon"><svg viewBox="10 10 108 108" width="48" height="48" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><clipPath id="emp-c"><rect x="12" y="12" width="104" height="104" rx="26"/></clipPath><clipPath id="emp-l"><polygon points="12,12 80,12 48,116 12,116"/></clipPath><clipPath id="emp-r"><polygon points="80,12 116,12 116,116 48,116"/></clipPath><linearGradient id="emp-bc" x1="12" y1="12" x2="72" y2="108" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#D97757" stop-opacity="0.26"/><stop offset="100%" stop-color="#D97757" stop-opacity="0.11"/></linearGradient><linearGradient id="emp-bx" x1="56" y1="20" x2="116" y2="116" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38BDF8" stop-opacity="0.12"/><stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.28"/></linearGradient><linearGradient id="emp-fc" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#EE8864"/><stop offset="100%" stop-color="#CB5E3B"/></linearGradient><linearGradient id="emp-fx" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38BDF8"/><stop offset="55%" stop-color="#0EA5E9"/><stop offset="100%" stop-color="#0284C7"/></linearGradient><linearGradient id="emp-sl" x1="78" y1="14" x2="50" y2="114" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E6825F" stop-opacity="0.82"/><stop offset="50%" stop-color="#94A3B8" stop-opacity="0.65"/><stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.85"/></linearGradient><linearGradient id="emp-bd" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E6825F" stop-opacity="0.74"/><stop offset="50%" stop-color="#94A3B8" stop-opacity="0.40"/><stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.78"/></linearGradient></defs><g clip-path="url(#emp-c)"><g clip-path="url(#emp-l)"><rect x="12" y="12" width="104" height="104" fill="url(#emp-bc)"/></g><g clip-path="url(#emp-r)"><rect x="12" y="12" width="104" height="104" fill="url(#emp-bx)"/></g><line x1="80" y1="12" x2="48" y2="116" stroke="url(#emp-sl)" stroke-width="2.5" stroke-linecap="round"/><g transform="translate(19,23.5) scale(1.90)"><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z" fill="url(#emp-fc)" fill-rule="nonzero"/></g><g transform="translate(63.5,59) scale(1.90)"><path d="M13.798 23.976a5.7 5.7 0 0 1-2.26-.456 6.1 6.1 0 0 1-1.903-1.27 5.7 5.7 0 0 1-1.88.311 5.75 5.75 0 0 1-2.95-.79 6.2 6.2 0 0 1-2.188-2.159q-.81-1.366-.809-3.045 0-.695.19-1.51a6.4 6.4 0 0 1-1.475-2.038A5.95 5.95 0 0 1 0 10.573Q0 9.278.547 8.08q.547-1.2 1.523-2.062a5.5 5.5 0 0 1 2.307-1.223A5.7 5.7 0 0 1 5.472 2.35 6.1 6.1 0 0 1 7.565.623 5.8 5.8 0 0 1 10.206 0q1.19 0 2.26.456a6.1 6.1 0 0 1 1.903 1.27 5.7 5.7 0 0 1 1.88-.311q1.594 0 2.95.79a6 6 0 0 1 2.165 2.159q.832 1.366.832 3.045 0 .695-.19 1.51a6.3 6.3 0 0 1 1.475 2.062q.523 1.15.523 2.422a5.9 5.9 0 0 1-.547 2.493q-.547 1.2-1.546 2.086a5.4 5.4 0 0 1-2.284 1.199 5.56 5.56 0 0 1-1.118 2.445 5.9 5.9 0 0 1-2.07 1.727 5.8 5.8 0 0 1-2.64.623m-5.876-2.997q1.19 0 2.07-.504l4.472-2.589a.53.53 0 0 0 .238-.455v-2.062L8.945 18.7a.96.96 0 0 1-1.047 0l-4.496-2.613a.7.7 0 0 1-.024.168v.287q0 1.224.571 2.254a4.24 4.24 0 0 0 1.642 1.583q1.047.6 2.331.599m.238-3.908a.6.6 0 0 0 .262.072q.118 0 .238-.072l1.784-1.031-5.734-3.357q-.522-.312-.523-.935V6.545a4.3 4.3 0 0 0-1.903 1.63 4.25 4.25 0 0 0-.714 2.398q0 1.176.595 2.254.594 1.08 1.546 1.63zm5.638 5.323q1.26 0 2.284-.576a4.3 4.3 0 0 0 1.618-1.582q.595-1.008.595-2.254v-5.179a.47.47 0 0 0-.238-.431l-1.808-1.055v6.689q0 .624-.524.935l-4.496 2.613a4.3 4.3 0 0 0 2.57.84m.904-8.776v-3.26l-2.688-1.535-2.712 1.535v3.26l2.712 1.535zM7.756 5.97q0-.623.523-.935l4.496-2.613a4.3 4.3 0 0 0-2.569-.84q-1.26 0-2.284.576A4.3 4.3 0 0 0 6.304 3.74q-.57 1.008-.57 2.254v5.155q0 .287.237.455l1.785 1.055zM19.84 17.43a4.16 4.16 0 0 0 1.88-1.63 4.33 4.33 0 0 0 .713-2.397q0-1.176-.595-2.254-.594-1.08-1.546-1.63l-4.449-2.59q-.143-.096-.261-.072a.46.46 0 0 0-.238.072L13.56 7.936l5.758 3.38a.9.9 0 0 1 .38.384q.143.216.143.528zM15.059 5.25q.524-.335 1.047 0l4.52 2.662V7.48q0-1.15-.57-2.181A4.14 4.14 0 0 0 18.46 3.62q-1.023-.623-2.379-.623-1.19 0-2.07.503L9.54 6.09a.53.53 0 0 0-.238.455v2.062z" fill="url(#emp-fx)"/></g></g><rect x="13" y="13" width="102" height="102" rx="25" stroke="url(#emp-bd)" stroke-width="2.2"/></svg></div>
+          <h3>agy-Claude/Codex 实时协作面板</h3>
+          <p>在设置顶部切换 Claude Code / Codex 引擎，各自独立保存模型、推理强度与权限模式；Antigravity 派发的任务会在这里实时流式展示思考与每一步工具调用。</p>
+        </div>
+      `;
+    }
+    return;
+  }
+
+  const wasAtBottom = state.stickToBottom;
+  const switchedRun = renderedRunId !== run.id;
+  if (switchedRun) {
+    renderedRunId = run.id;
+    timelineNodes.clear();
+    els.timeline.innerHTML = '';
+  }
+
+  const seenKeys = new Set();
+
+  // 1. Prompt Card (in-place)
+  const promptKey = 'prompt';
+  seenKeys.add(promptKey);
+  const isLong = (run.prompt || '').length > 260;
+  let promptCard = timelineNodes.get(promptKey);
+  if (!promptCard) {
+    promptCard = document.createElement('div');
+    promptCard.className = 'prompt-card' + (run.source === 'antigravity' ? ' antigravity' : '');
+    const atts = Array.isArray(run.attachments) ? run.attachments : [];
+    const attsHtml = atts.length
+      ? `<div class="prompt-attachments">${atts
+          .map(
+            (a) =>
+              `<span class="chip clickable file-chip" data-open-att="${escapeHtml(a.path)}" title="${escapeHtml(a.path)}">${a.kind === 'upload' ? (a.isImage ? '🖼️' : '📎') : a.isDir ? '📁' : '📄'} ${escapeHtml(a.relPath || a.name)}</span>`
+          )
+          .join('')}</div>`
+      : '';
+    promptCard.innerHTML = `
+      <div class="prompt-head">
+        <span class="prompt-head-title">${run.source === 'antigravity' ? `${ANTIGRAVITY_ICON_SVG}<span>Antigravity 派发任务单</span>` : '👤 你的指令'}${run.resumeFrom ? ` · 续聊 ${escapeHtml(run.resumeFrom.slice(0, 8))}` : ''}</span>
+        <span>${formatTime(run.createdAt)}</span>
+      </div>
+      <div class="prompt-body ${state.promptExpanded || !isLong ? 'expanded' : ''}">${escapeHtml(run.prompt)}</div>
+      ${attsHtml}
+      ${isLong ? `<button class="link-btn" data-toggle-prompt="1">${state.promptExpanded ? '收起任务单' : '展开完整任务单'}</button>` : ''}
+    `;
+    promptCard.querySelectorAll('[data-open-att]').forEach((chip) => {
+      chip.addEventListener('click', () => openWorkspaceFile(chip.getAttribute('data-open-att')));
+    });
+    const toggleBtn = promptCard.querySelector('[data-toggle-prompt]');
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', () => {
+        state.promptExpanded = !state.promptExpanded;
+        renderTimeline();
+      });
+    }
+    timelineNodes.set(promptKey, promptCard);
+    els.timeline.appendChild(promptCard);
+  } else {
+    const bodyEl = promptCard.querySelector('.prompt-body');
+    if (bodyEl) bodyEl.classList.toggle('expanded', state.promptExpanded || !isLong);
+    const toggleBtn = promptCard.querySelector('[data-toggle-prompt]');
+    if (toggleBtn) toggleBtn.textContent = state.promptExpanded ? '收起任务单' : '展开完整任务单';
+  }
+
+  // Pair tool_result events by toolUseId
+  const resultsByToolId = new Map();
+  for (const ev of run.events || []) {
+    if (ev.kind === 'tool_result' && ev.toolUseId) {
+      resultsByToolId.set(ev.toolUseId, ev);
+    }
+  }
+
+  // 2. Event Stream (in-place keyed updates — never resets internal scrollTop!)
+  for (const ev of run.events || []) {
+    if (ev.kind === 'tool_result') continue;
+
+    if (ev.kind === 'system') {
+      const nodeKey = `system:${ev.seq}`;
+      seenKeys.add(nodeKey);
+      let div = timelineNodes.get(nodeKey);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'ev-system';
+        div.textContent = `${formatTime(ev.ts)} · ${ev.text}`;
+        timelineNodes.set(nodeKey, div);
+        els.timeline.appendChild(div);
+      }
+      continue;
+    }
+
+    if (ev.kind === 'thinking') {
+      const stateKey = `${run.id}:${ev.seq}`;
+      const nodeKey = `thinking:${ev.seq}`;
+      seenKeys.add(nodeKey);
+      const isOpen = state.expandedThinking.has(stateKey);
+      const text = ev.text || '';
+      const label = ev.done ? `💭 思考过程 · ${text.length} 字` : `💭 正在思考... · ${text.length} 字`;
+
+      let card = timelineNodes.get(nodeKey);
+      if (!card) {
+        card = document.createElement('div');
+        card.className = 'ev-thinking' + (isOpen ? ' open' : '');
+        card.innerHTML = `
+          <div class="ev-thinking-head">
+            <span class="ev-thinking-label"></span>
+            <span class="ev-thinking-arrow"></span>
+          </div>
+          <div class="ev-thinking-body"></div>
+        `;
+        card.querySelector('.ev-thinking-head').addEventListener('click', () => {
+          if (state.expandedThinking.has(stateKey)) state.expandedThinking.delete(stateKey);
+          else state.expandedThinking.add(stateKey);
+          renderTimeline();
+        });
+        timelineNodes.set(nodeKey, card);
+        els.timeline.appendChild(card);
+      }
+
+      card.classList.toggle('open', isOpen);
+      const labelEl = card.querySelector('.ev-thinking-label');
+      const arrowEl = card.querySelector('.ev-thinking-arrow');
+      const bodyEl = card.querySelector('.ev-thinking-body');
+      if (labelEl.textContent !== label) labelEl.textContent = label;
+      arrowEl.textContent = isOpen ? '▾' : '▸';
+
+      if (bodyEl.dataset.textLen !== String(text.length) || bodyEl.textContent !== text) {
+        const savedTop = bodyEl.scrollTop;
+        bodyEl.textContent = text;
+        bodyEl.dataset.textLen = String(text.length);
+        // Preserve user's exact scroll position when reading expanded thinking block
+        bodyEl.scrollTop = savedTop;
+      }
+      continue;
+    }
+
+    if (ev.kind === 'tool_use') {
+      const stateKey = `${run.id}:${ev.seq}`;
+      const nodeKey = `tool:${ev.seq}`;
+      seenKeys.add(nodeKey);
+      const isOpen = state.expandedTools.has(stateKey);
+      const resultEv = ev.toolUseId ? resultsByToolId.get(ev.toolUseId) : null;
+      const icon = TOOL_ICONS[ev.name] || '🔧';
+
+      const statusMark = !ev.done
+        ? '⏳'
+        : resultEv
+        ? resultEv.isError
+          ? '❌'
+          : '✓'
+        : run.status === 'running'
+        ? '⏳'
+        : '✓';
+
+      const inputStr = ev.input ? JSON.stringify(ev.input, null, 2) : ev.inputJson || '';
+      const resultStr = resultEv ? resultEv.output || '(无输出)' : '';
+      const bodySig = `${inputStr.length}:${resultStr.length}:${resultEv ? (resultEv.isError ? 'E' : 'O') : 'N'}`;
+
+      let card = timelineNodes.get(nodeKey);
+      if (!card) {
+        card = document.createElement('div');
+        card.className = 'ev-tool';
+        card.innerHTML = `
+          <div class="ev-tool-head">
+            <div class="ev-tool-left">
+              <span class="tool-badge"></span>
+              <span class="tool-summary"></span>
+            </div>
+            <div class="ev-tool-right">
+              <button class="open-file-btn" style="display:none;" title="在 Antigravity 中打开文件">打开</button>
+              <span class="tool-status" style="font-size:11px;"></span>
+              <span class="tool-arrow" style="font-size:11px;color:var(--text-tertiary);"></span>
+            </div>
+          </div>
+          <div class="ev-tool-body"></div>
+        `;
+        card.querySelector('.open-file-btn').addEventListener('click', (e) => {
+          e.stopPropagation();
+          const fp = card.dataset.filePath;
+          if (fp) openWorkspaceFile(fp);
+        });
+        card.querySelector('.ev-tool-head').addEventListener('click', () => {
+          if (state.expandedTools.has(stateKey)) state.expandedTools.delete(stateKey);
+          else state.expandedTools.add(stateKey);
+          renderTimeline();
+        });
+        timelineNodes.set(nodeKey, card);
+        els.timeline.appendChild(card);
+      }
+
+      card.classList.toggle('open', isOpen);
+      card.classList.toggle('error', Boolean(resultEv?.isError));
+      card.dataset.filePath = ev.filePath || '';
+
+      const badgeEl = card.querySelector('.tool-badge');
+      const sumEl = card.querySelector('.tool-summary');
+      const openBtn = card.querySelector('.open-file-btn');
+      const statusEl = card.querySelector('.tool-status');
+      const arrowEl = card.querySelector('.tool-arrow');
+      const bodyEl = card.querySelector('.ev-tool-body');
+
+      badgeEl.textContent = `${icon} ${ev.name}`;
+      sumEl.textContent = ev.summary || '';
+      sumEl.title = ev.summary || '';
+      openBtn.style.display = ev.filePath ? 'inline-block' : 'none';
+      statusEl.textContent = statusMark;
+      statusEl.style.color = resultEv?.isError ? 'var(--danger)' : 'var(--text-tertiary)';
+      arrowEl.textContent = isOpen ? '▾' : '▸';
+
+      if (bodyEl.dataset.sig !== bodySig) {
+        const prevScrolls = Array.from(bodyEl.querySelectorAll('.code-box')).map((b) => b.scrollTop);
+        bodyEl.innerHTML = `
+          ${inputStr ? `<div class="code-label">参数</div><pre class="code-box">${escapeHtml(inputStr)}</pre>` : ''}
+          ${resultEv ? `<div class="code-label">${resultEv.isError ? '错误输出' : '返回结果'}</div><pre class="code-box">${escapeHtml(resultStr)}</pre>` : ''}
+        `;
+        bodyEl.dataset.sig = bodySig;
+        Array.from(bodyEl.querySelectorAll('.code-box')).forEach((b, i) => {
+          if (prevScrolls[i]) b.scrollTop = prevScrolls[i];
+        });
+      }
+      continue;
+    }
+
+    if (ev.kind === 'text') {
+      const nodeKey = `text:${ev.seq}`;
+      seenKeys.add(nodeKey);
+      const text = ev.text || '';
+      let div = timelineNodes.get(nodeKey);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'ev-text';
+        timelineNodes.set(nodeKey, div);
+        els.timeline.appendChild(div);
+      }
+      if (div.dataset.textLen !== String(text.length)) {
+        div.innerHTML = renderSimpleMarkdown(text);
+        div.dataset.textLen = String(text.length);
+      }
+      continue;
+    }
+
+    if (ev.kind === 'stderr') {
+      const nodeKey = `stderr:${ev.seq}`;
+      seenKeys.add(nodeKey);
+      let div = timelineNodes.get(nodeKey);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'ev-stderr';
+        div.textContent = ev.text || '';
+        timelineNodes.set(nodeKey, div);
+        els.timeline.appendChild(div);
+      }
+      continue;
+    }
+
+    if (ev.kind === 'result') {
+      const nodeKey = `result:${ev.seq}`;
+      seenKeys.add(nodeKey);
+      let div = timelineNodes.get(nodeKey);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'ev-result' + (ev.isError ? ' error' : '');
+        div.innerHTML = `
+          <span>${ev.isError ? '❌ ' : '✅ '}${escapeHtml(ev.text || (ev.isError ? '执行失败' : '已完成'))}</span>
+          <span>${ev.numTurns || 0} 轮 · ${formatDuration(ev.durationMs)}</span>
+        `;
+        timelineNodes.set(nodeKey, div);
+        els.timeline.appendChild(div);
+      }
+    }
+  }
+
+  // Remove any stale nodes no longer in current run events
+  for (const [k, node] of timelineNodes) {
+    if (!seenKeys.has(k)) {
+      node.remove();
+      timelineNodes.delete(k);
+    }
+  }
+
+  if (wasAtBottom && switchedRun) {
+    els.timeline.scrollTop = els.timeline.scrollHeight;
+  } else if (wasAtBottom && !els.timeline.querySelector('.ev-thinking.open:hover, .ev-tool.open:hover')) {
+    els.timeline.scrollTop = els.timeline.scrollHeight;
+  }
+}
+
+function renderAll() {
+  renderEngineChrome();
+  updateLiveClock();
+  renderControls();
+  renderHistoryDrawer();
+  renderSettingsDrawer();
+  renderRunStrip();
+  renderTimeline();
+  if (state.openPopover === 'slash') {
+    renderSlashList();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Engine switching, Actions, Uploads, Workspace Context, Slash Skills & Polling
+// ---------------------------------------------------------------------------
+
+async function switchProvider(nextProvider, { focusRunId = null, silent = false } = {}) {
+  const target = PROVIDERS[nextProvider] ? nextProvider : 'claude';
+  if (state.switchingProvider) return;
+  if (!focusRunId && target === state.activeProvider) return;
+
+  state.switchingProvider = true;
+  renderEngineChrome();
+  try {
+    const saved = await callServer('app_save_config', { activeProvider: target });
+    applyConfigResponse(saved);
+
+    const runId = focusRunId || state.latestRunIds?.[target] || null;
+    state.isNewDraft = !runId;
+    state.activeRun = null;
+    state.selectedRunId = runId;
+    state.filesExpanded = false;
+    state.filesExpandedRunId = null;
+    if (runId) {
+      const payload = await callServer('app_get_state', { selectedRunId: runId });
+      applyPayload(payload);
+    } else {
+      renderAll();
+    }
+    await refreshSkills(false);
+    if (!silent) {
+      showToast(target === 'codex' ? '已切换至 Codex' : '已切换至 Claude Code');
+    }
+  } catch (err) {
+    showToast('切换引擎失败: ' + (err?.message || err));
+  } finally {
+    state.switchingProvider = false;
+    renderEngineChrome();
+  }
+}
+
+async function updateConfig(patch) {
+  const res = await callServer('app_save_config', patch);
+  applyConfigResponse(res);
+}
+
+let suppressOutsideClickUntil = 0;
+
+const effortSlider = createEffortSlider({
+  rowEl: els.effortRow,
+  containerEl: els.effortSliderWrap,
+  valueEl: els.effortLabelText,
+  levels: CLAUDE_EFFORTS,
+  theme: 'claude',
+  onSelect: async (item) => {
+    state.config.effort = item.id;
+    els.selectedEffortText.textContent = item.label;
+    await updateConfig({ effort: item.id });
+    showToast(`${providerDef().effortToast}: ${item.label} (${item.id})`);
+  },
+  onDragEnd: () => {
+    suppressOutsideClickUntil = Date.now() + 180;
+  },
+});
+
+function closePopovers() {
+  state.openPopover = null;
+  state.slashTriggeredByTyping = false;
+  state.slashRange = null;
+  state.mentionRange = null;
+  els.modelPopover.classList.remove('open');
+  els.modePopover.classList.remove('open');
+  els.extraPopover.classList.remove('open');
+  els.contextPopover.classList.remove('open');
+  els.slashPopover.classList.remove('open');
+  els.btnExtra.classList.remove('active');
+  els.btnSlash.classList.remove('active');
+  effortSlider.setVisible(false);
+}
+
+function togglePopover(which) {
+  if (state.openPopover === which) {
+    closePopovers();
+    return;
+  }
+  state.openPopover = which;
+  if (which !== 'slash') {
+    state.slashTriggeredByTyping = false;
+    state.slashRange = null;
+  }
+  if (which !== 'context') {
+    state.mentionRange = null;
+  }
+  els.modelPopover.classList.toggle('open', which === 'model');
+  els.modePopover.classList.toggle('open', which === 'mode');
+  els.extraPopover.classList.toggle('open', which === 'extra');
+  els.contextPopover.classList.toggle('open', which === 'context');
+  els.slashPopover.classList.toggle('open', which === 'slash');
+  els.btnExtra.classList.toggle('active', which === 'extra' || which === 'context');
+  els.btnSlash.classList.toggle('active', which === 'slash');
+  effortSlider.setVisible(which === 'model');
+}
+
+// ---- Local File Uploads (Picker, Paste, Drag & Drop) ----
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadBrowserFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+
+  state.uploadingCount += files.length;
+  syncSendBtnState();
+  let uploaded = 0;
+
+  for (const file of files) {
+    try {
+      if (file.size > 15 * 1024 * 1024) {
+        showToast(`${file.name} 超过 15MB 限制`);
+        continue;
+      }
+      const dataUrl = await readFileAsDataUrl(file);
+      const res = await callServer('app_upload_file', {
+        name: file.name || `paste_${Date.now()}.png`,
+        mimeType: file.type || '',
+        base64: dataUrl,
+      });
+      if (res?.file) {
+        const entry = {
+          ...res.file,
+          previewUrl: res.file.isImage && file.size <= 4 * 1024 * 1024 ? dataUrl : null,
+        };
+        state.attachments.push(entry);
+        uploaded += 1;
+        renderAttachments();
+      }
+    } catch (err) {
+      showToast(`上传失败 (${file.name}): ${err?.message || err}`);
+    } finally {
+      state.uploadingCount = Math.max(0, state.uploadingCount - 1);
+      syncSendBtnState();
+    }
+  }
+
+  if (uploaded > 0) {
+    showToast(uploaded === 1 ? '已添加 1 个本地文件' : `已添加 ${uploaded} 个本地文件`);
+  }
+}
+
+// ---- Workspace Context Picker ----
+
+async function loadContextFiles(query = '', refresh = false) {
+  state.contextLoading = true;
+  renderContextList();
+  try {
+    const res = await callServer('app_list_workspace_files', {
+      cwd: getExplicitCwdArg(),
+      query,
+      refresh,
+    });
+    state.contextFiles = Array.isArray(res?.files) ? res.files : [];
+    state.contextCwd = res?.cwd || getEffectiveCwd();
+    state.contextActiveIdx = 0;
+  } catch (err) {
+    state.contextFiles = [];
+    showToast('读取工作区文件失败: ' + (err?.message || err));
+  } finally {
+    state.contextLoading = false;
+    renderContextList();
+  }
+}
+
+function toggleContextAttachment(file) {
+  const existing = state.attachments.find((a) => a.kind === 'context' && a.path === file.path);
+  if (existing) {
+    removeAttachment(existing.id);
+    showToast(`已移除上下文: ${file.name}`);
+  } else {
+    state.attachments.push({
+      id: `ctx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'context',
+      name: file.name,
+      relPath: file.relPath,
+      path: file.path,
+      isDir: Boolean(file.isDir),
+      isImage: Boolean(file.isImage),
+    });
+    renderAttachments();
+    showToast(`已添加上下文: ${file.relPath || file.name}`);
+  }
+
+  if (state.mentionRange) {
+    const { start, end } = state.mentionRange;
+    const val = els.promptInput.value;
+    els.promptInput.value = val.slice(0, start) + val.slice(end);
+    els.promptInput.setSelectionRange(start, start);
+    closePopovers();
+    els.promptInput.focus();
+    resizePromptInput();
+    syncSendBtnState();
+    return;
+  }
+
+  renderContextList();
+}
+
+function renderContextList() {
+  els.contextCwdHint.textContent = state.contextCwd ? `工作区: ${state.contextCwd}` : '请先在设置中配置默认工作目录';
+  els.contextCwdHint.title = state.contextCwd || '';
+
+  if (state.contextLoading && state.contextFiles.length === 0) {
+    els.contextList.innerHTML = `<div class="popover-empty">正在扫描工作区文件...</div>`;
+    return;
+  }
+  if (state.contextFiles.length === 0) {
+    els.contextList.innerHTML = `<div class="popover-empty">未找到匹配的文件或目录</div>`;
+    return;
+  }
+
+  const attachedPaths = new Set(state.attachments.filter((a) => a.kind === 'context').map((a) => a.path));
+  els.contextList.innerHTML = '';
+  state.contextFiles.forEach((f, idx) => {
+    const isSel = attachedPaths.has(f.path);
+    const isAct = idx === state.contextActiveIdx;
+    const div = document.createElement('div');
+    div.className = 'popover-item' + (isSel ? ' selected' : '') + (isAct ? ' active' : '');
+    const icon = f.isDir ? '📁' : f.isImage ? '🖼️' : '📄';
+    const lastSlash = (f.relPath || '').lastIndexOf('/');
+    const dirPart = lastSlash > 0 ? f.relPath.slice(0, lastSlash) : '';
+    div.innerHTML = `
+      <div style="min-width:0;flex:1;">
+        <div class="ctx-path-line">
+          <span style="flex-shrink:0;">${icon}</span>
+          <span class="popover-item-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(f.name)}</span>
+          ${dirPart ? `<span class="ctx-dir-hint">${escapeHtml(dirPart)}</span>` : ''}
+        </div>
+      </div>
+      ${isSel ? '<span class="check-mark">✓</span>' : ''}
+    `;
+    div.addEventListener('mouseenter', () => {
+      state.contextActiveIdx = idx;
+      highlightListActive(els.contextList, idx);
+    });
+    div.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleContextAttachment(f);
+    });
+    els.contextList.appendChild(div);
+  });
+}
+
+function openContextPicker(initialQuery = '', mentionRange = null) {
+  state.historyOpen = false;
+  state.settingsOpen = false;
+  renderHistoryDrawer();
+  renderSettingsDrawer();
+  state.openPopover = 'context';
+  state.slashTriggeredByTyping = false;
+  state.slashRange = null;
+  state.mentionRange = mentionRange;
+  els.modelPopover.classList.remove('open');
+  els.modePopover.classList.remove('open');
+  els.extraPopover.classList.remove('open');
+  els.slashPopover.classList.remove('open');
+  els.contextPopover.classList.add('open');
+  effortSlider.setVisible(false);
+  els.btnExtra.classList.add('active');
+  els.btnSlash.classList.remove('active');
+
+  els.contextSearchInput.value = initialQuery;
+  loadContextFiles(initialQuery, false);
+  if (!mentionRange) {
+    setTimeout(() => els.contextSearchInput.focus(), 0);
+  }
+}
+
+// ---- Slash Skills Popover ----
+
+const SKILL_SOURCE_LABELS = {
+  project: '项目',
+  user: '用户',
+  plugin: '插件',
+  system: '系统',
+  builtin: '内置',
+};
+
+function getFilteredSkills() {
+  const q = (state.slashQuery || '').trim().toLowerCase();
+  const list = Array.isArray(state.skills) ? state.skills : [];
+  if (!q) return list;
+  const scored = [];
+  for (const s of list) {
+    const nameL = (s.name || '').toLowerCase();
+    const descL = (s.description || '').toLowerCase();
+    let score = -1;
+    if (nameL === q) score = 0;
+    else if (nameL.startsWith(q)) score = 1;
+    else if (nameL.includes(q)) score = 2;
+    else if (descL.includes(q)) score = 3;
+    if (score >= 0) scored.push({ s, score });
+  }
+  scored.sort((a, b) => a.score - b.score || a.s.name.localeCompare(b.s.name));
+  return scored.map((x) => x.s);
+}
+
+function highlightListActive(container, idx) {
+  const items = container.querySelectorAll('.popover-item');
+  items.forEach((el, i) => {
+    const on = i === idx;
+    el.classList.toggle('active', on);
+    if (on) el.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+function renderSlashList() {
+  const items = getFilteredSkills();
+  if (state.slashActiveIdx >= items.length) {
+    state.slashActiveIdx = Math.max(0, items.length - 1);
+  }
+  const prefix = state.slashPrefix || '/';
+  els.slashHeaderTitle.textContent = state.slashQuery
+    ? `可用 Skill · ${prefix}${state.slashQuery}`
+    : `可用 Skill · ${providerDef().label}`;
+
+  if (items.length === 0) {
+    els.slashList.innerHTML = `<div class="popover-empty">没有匹配的 Skill</div>`;
+    return;
+  }
+
+  els.slashList.innerHTML = '';
+  items.forEach((skill, idx) => {
+    const div = document.createElement('div');
+    div.className = 'popover-item' + (idx === state.slashActiveIdx ? ' active' : '');
+    const badgeLabel = SKILL_SOURCE_LABELS[skill.source] || skill.source || 'Skill';
+    const badgeClass = skill.source === 'project' ? 'project' : skill.source === 'user' ? 'user' : '';
+    div.innerHTML = `
+      <div style="min-width:0;flex:1;">
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="popover-item-title" style="font-family:var(--font-mono);">${escapeHtml(skill.command)}</span>
+          <span class="skill-source-badge ${badgeClass}">${escapeHtml(badgeLabel)}</span>
+        </div>
+        ${skill.description ? `<div class="popover-item-desc">${escapeHtml(skill.description)}</div>` : ''}
+      </div>
+    `;
+    div.addEventListener('mouseenter', () => {
+      state.slashActiveIdx = idx;
+      highlightListActive(els.slashList, idx);
+    });
+    div.addEventListener('mousedown', (e) => {
+      // Prevent textarea blur before click executes
+      e.preventDefault();
+    });
+    div.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectSkill(skill);
+    });
+    els.slashList.appendChild(div);
+  });
+}
+
+async function refreshSkills(showNotice = false) {
+  try {
+    const res = await callServer('app_list_skills', {
+      cwd: getExplicitCwdArg(),
+      provider: state.activeProvider,
+      refresh: showNotice,
+    });
+    if (Array.isArray(res?.skills)) {
+      state.skills = res.skills;
+      if (state.openPopover === 'slash') renderSlashList();
+      if (showNotice) showToast(`已刷新 Skill 列表（共 ${state.skills.length} 项）`);
+    }
+  } catch (err) {
+    if (showNotice) showToast('刷新 Skill 失败: ' + (err?.message || err));
+  }
+}
+
+function selectSkill(skill) {
+  if (!skill) return;
+  if (skill.action === 'new') {
+    if (state.slashRange) {
+      const { start, end } = state.slashRange;
+      const val = els.promptInput.value;
+      els.promptInput.value = (val.slice(0, start) + val.slice(end)).trimStart();
+    }
+    closePopovers();
+    els.btnNew.click();
+    return;
+  }
+
+  const val = els.promptInput.value;
+  const insertText = `${skill.command} `;
+  let nextCursor;
+  if (state.slashRange) {
+    const { start, end } = state.slashRange;
+    els.promptInput.value = val.slice(0, start) + insertText + val.slice(end);
+    nextCursor = start + insertText.length;
+  } else {
+    const pos = els.promptInput.selectionStart ?? val.length;
+    const prefix = pos > 0 && !/\s$/.test(val.slice(0, pos)) ? ' ' : '';
+    els.promptInput.value = val.slice(0, pos) + prefix + insertText + val.slice(pos);
+    nextCursor = pos + prefix.length + insertText.length;
+  }
+
+  closePopovers();
+  resizePromptInput();
+  syncSendBtnState();
+  els.promptInput.focus();
+  els.promptInput.setSelectionRange(nextCursor, nextCursor);
+}
+
+function detectSlashToken() {
+  const el = els.promptInput;
+  const pos = el.selectionStart ?? el.value.length;
+  if (el.selectionEnd !== pos) return null;
+  const before = el.value.slice(0, pos);
+  // Codex skills use `$name`, while prompts/slash commands use `/name`; accept both.
+  const m = before.match(/(^|\s)([\/$][^\s\/$]*)$/);
+  if (!m) return null;
+  const token = m[2];
+  const start = pos - token.length;
+  return { start, end: pos, query: token.slice(1), prefix: token[0] };
+}
+
+function detectAtToken() {
+  const el = els.promptInput;
+  const pos = el.selectionStart ?? el.value.length;
+  if (el.selectionEnd !== pos) return null;
+  const before = el.value.slice(0, pos);
+  const m = before.match(/(^|\s)(@[^\s@]*)$/);
+  if (!m) return null;
+  const token = m[2];
+  const start = pos - token.length;
+  return { start, end: pos, query: token.slice(1) };
+}
+
+function syncInlineTriggers() {
+  const slash = detectSlashToken();
+  if (slash) {
+    const queryChanged = state.slashQuery !== slash.query;
+    state.slashQuery = slash.query;
+    state.slashRange = { start: slash.start, end: slash.end };
+    state.slashPrefix = slash.prefix || '/';
+    state.slashTriggeredByTyping = true;
+    if (queryChanged) state.slashActiveIdx = 0;
+
+    if (state.openPopover !== 'slash') {
+      state.historyOpen = false;
+      state.settingsOpen = false;
+      renderHistoryDrawer();
+      renderSettingsDrawer();
+      state.openPopover = 'slash';
+      state.mentionRange = null;
+      els.modelPopover.classList.remove('open');
+      els.modePopover.classList.remove('open');
+      els.extraPopover.classList.remove('open');
+      els.contextPopover.classList.remove('open');
+      els.slashPopover.classList.add('open');
+      effortSlider.setVisible(false);
+      els.btnExtra.classList.remove('active');
+      els.btnSlash.classList.add('active');
+      if (state.skills.length === 0) refreshSkills(false);
+    }
+    renderSlashList();
+    return;
+  }
+
+  if (state.openPopover === 'slash' && state.slashTriggeredByTyping) {
+    closePopovers();
+  }
+
+  const at = detectAtToken();
+  if (at) {
+    const range = { start: at.start, end: at.end };
+    if (state.openPopover !== 'context' || !state.mentionRange) {
+      openContextPicker(at.query, range);
+    } else {
+      state.mentionRange = range;
+      els.contextSearchInput.value = at.query;
+      clearTimeout(state.contextSearchTimer);
+      state.contextSearchTimer = setTimeout(() => loadContextFiles(at.query, false), 110);
+    }
+    return;
+  }
+
+  if (state.openPopover === 'context' && state.mentionRange) {
+    closePopovers();
+  }
+}
+
+function resizePromptInput() {
+  els.promptInput.style.height = 'auto';
+  els.promptInput.style.height = Math.min(140, Math.max(60, els.promptInput.scrollHeight)) + 'px';
+}
+
+async function submitPrompt() {
+  if (state.uploadingCount > 0) {
+    showToast('文件正在上传中，请稍候...');
+    return;
+  }
+  const text = els.promptInput.value.trim();
+  if (!text && state.attachments.length === 0) return;
+
+  const run = !state.isNewDraft ? state.activeRun : null;
+  const resumeSessionId =
+    run && run.sessionId && run.status !== 'running' && els.chkResume.checked ? run.sessionId : undefined;
+
+  const prevText = els.promptInput.value;
+  const prevAttachments = state.attachments.slice();
+  const outgoingAttachments = prevAttachments.map(({ previewUrl, ...rest }) => rest);
+
+  closePopovers();
+  els.promptInput.value = '';
+  els.promptInput.style.height = '';
+  state.attachments = [];
+  renderAttachments();
+  state.isNewDraft = false;
+  state.stickToBottom = true;
+  state.promptExpanded = false;
+
+  try {
+    const payload = await callServer('app_start_run', {
+      provider: state.activeProvider,
+      prompt: text,
+      cwd: getExplicitCwdArg(),
+      resumeSessionId,
+      attachments: outgoingAttachments,
+    });
+    if (payload?.activeRun?.id) {
+      state.selectedRunId = payload.activeRun.id;
+    }
+    applyPayload(payload);
+    schedulePoll(400);
+  } catch (err) {
+    els.promptInput.value = prevText;
+    resizePromptInput();
+    state.attachments = prevAttachments;
+    renderAttachments();
+    showToast('发送失败: ' + (err?.message || err));
+  }
+}
+
+async function pollOnce() {
+  if (state.pollInFlight) return;
+  state.pollInFlight = true;
+  try {
+    const payload = await callServer('app_get_state', {
+      selectedRunId: state.isNewDraft ? undefined : state.selectedRunId || undefined,
+      knownRevision: state.revision,
+      knownCwd: getEffectiveCwd() || undefined,
+      knownProvider: state.activeProvider,
+    });
+    applyPayload(payload, { autoFocusLatest: true });
+  } catch {
+    // ignore transient poll error
+  } finally {
+    state.pollInFlight = false;
+    const anyRunning = state.runs.some((r) => r.status === 'running') || state.activeRun?.status === 'running';
+    schedulePoll(anyRunning ? 650 : 2200);
+  }
+}
+
+function schedulePoll(ms) {
+  clearTimeout(state.pollTimer);
+  state.pollTimer = setTimeout(pollOnce, ms);
+}
+
+// UI event bindings
+els.btnEngineClaude.addEventListener('click', (e) => {
+  e.stopPropagation();
+  switchProvider('claude');
+});
+
+els.btnEngineCodex.addEventListener('click', (e) => {
+  e.stopPropagation();
+  switchProvider('codex');
+});
+
+els.btnHistory.addEventListener('click', (e) => {
+  e.stopPropagation();
+  closePopovers();
+  state.settingsOpen = false;
+  renderSettingsDrawer();
+  state.historyOpen = !state.historyOpen;
+  renderHistoryDrawer();
+});
+
+els.btnSettings.addEventListener('click', (e) => {
+  e.stopPropagation();
+  closePopovers();
+  state.historyOpen = false;
+  renderHistoryDrawer();
+  state.settingsOpen = !state.settingsOpen;
+  renderSettingsDrawer();
+  if (state.settingsOpen) {
+    els.cwdInput.value = getEffectiveCwd();
+    loadPluginStatus();
+  }
+});
+
+els.chkFollowCwd.addEventListener('change', async (e) => {
+  e.stopPropagation();
+  const follow = Boolean(els.chkFollowCwd.checked);
+  try {
+    await updateConfig({ followConversationCwd: follow });
+    renderCwdSettings();
+    showToast(follow ? '已开启自动跟随当前对话目录' : '已关闭自动跟随，使用固定工作目录');
+  } catch (err) {
+    els.chkFollowCwd.checked = !follow;
+    showToast('更新设置失败: ' + (err?.message || err));
+  }
+});
+
+async function saveCwdSetting({ closeAfter = false } = {}) {
+  const val = els.cwdInput.value.trim();
+  if (!val || val === getEffectiveCwd()) {
+    if (closeAfter) {
+      state.settingsOpen = false;
+      renderSettingsDrawer();
+    }
+    return;
+  }
+  await updateConfig({ defaultCwd: val, followConversationCwd: false });
+  renderCwdSettings();
+  showToast('已固定工作目录（可随时重新勾选自动跟随）');
+  if (closeAfter) {
+    state.settingsOpen = false;
+    renderSettingsDrawer();
+  }
+}
+
+async function pickDirectory() {
+  if (state.pickingCwd) return;
+  state.pickingCwd = true;
+  renderCwdSettings();
+  try {
+    const res = await callServer(
+      'app_pick_directory',
+      { initialDir: getEffectiveCwd() },
+      { timeout: 300000 }
+    );
+    if (!res || res.canceled) return;
+    applyConfigResponse(res);
+    els.cwdInput.value = getEffectiveCwd();
+    showToast('已切换工作目录');
+  } catch (err) {
+    showToast('选择文件夹失败: ' + (err?.message || err));
+  } finally {
+    state.pickingCwd = false;
+    renderCwdSettings();
+  }
+}
+
+els.btnPickCwd.addEventListener('mousedown', (e) => {
+  // Prevent cwdInput blur from firing save before picker opens
+  e.preventDefault();
+});
+
+els.btnPickCwd.addEventListener('click', (e) => {
+  e.stopPropagation();
+  pickDirectory();
+});
+
+els.cwdInput.addEventListener('dblclick', (e) => {
+  e.stopPropagation();
+  pickDirectory();
+});
+
+els.cwdInput.addEventListener('blur', () => {
+  if (state.pickingCwd) return;
+  saveCwdSetting({ closeAfter: false }).catch(() => {});
+});
+
+els.btnNew.addEventListener('click', () => {
+  closePopovers();
+  state.historyOpen = false;
+  state.settingsOpen = false;
+  state.isNewDraft = true;
+  state.activeRun = null;
+  state.selectedRunId = null;
+  renderAll();
+  els.promptInput.focus();
+});
+
+els.btnModelPicker.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.historyOpen = false;
+  state.settingsOpen = false;
+  renderHistoryDrawer();
+  renderSettingsDrawer();
+  togglePopover('model');
+});
+
+els.btnModePicker.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.historyOpen = false;
+  state.settingsOpen = false;
+  renderHistoryDrawer();
+  renderSettingsDrawer();
+  togglePopover('mode');
+});
+
+els.btnReloadModels.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const payload = await callServer('app_reload_models', { provider: state.activeProvider });
+  applyPayload(payload);
+  showToast(`已重新读取 ${providerDef().label} 模型列表`);
+});
+
+els.btnExtra.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.historyOpen = false;
+  state.settingsOpen = false;
+  renderHistoryDrawer();
+  renderSettingsDrawer();
+  togglePopover('extra');
+});
+
+els.btnUploadFile.addEventListener('click', (e) => {
+  e.stopPropagation();
+  closePopovers();
+  els.fileUploadInput.value = '';
+  els.fileUploadInput.click();
+});
+
+els.fileUploadInput.addEventListener('change', () => {
+  if (els.fileUploadInput.files?.length) {
+    uploadBrowserFiles(els.fileUploadInput.files);
+  }
+  els.fileUploadInput.value = '';
+});
+
+els.btnAddContext.addEventListener('click', (e) => {
+  e.stopPropagation();
+  openContextPicker('', null);
+});
+
+els.btnReloadContext.addEventListener('click', (e) => {
+  e.stopPropagation();
+  loadContextFiles(els.contextSearchInput.value, true);
+});
+
+els.contextSearchInput.addEventListener('input', () => {
+  const q = els.contextSearchInput.value;
+  clearTimeout(state.contextSearchTimer);
+  state.contextSearchTimer = setTimeout(() => {
+    loadContextFiles(q, false);
+  }, 110);
+});
+
+els.contextSearchInput.addEventListener('keydown', (e) => {
+  const len = state.contextFiles.length;
+  if (e.key === 'ArrowDown' && len > 0) {
+    e.preventDefault();
+    state.contextActiveIdx = (state.contextActiveIdx + 1) % len;
+    highlightListActive(els.contextList, state.contextActiveIdx);
+  } else if (e.key === 'ArrowUp' && len > 0) {
+    e.preventDefault();
+    state.contextActiveIdx = (state.contextActiveIdx - 1 + len) % len;
+    highlightListActive(els.contextList, state.contextActiveIdx);
+  } else if (e.key === 'Enter' && len > 0) {
+    e.preventDefault();
+    const item = state.contextFiles[state.contextActiveIdx];
+    if (item) toggleContextAttachment(item);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closePopovers();
+    els.promptInput.focus();
+  }
+});
+
+els.btnSlash.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.historyOpen = false;
+  state.settingsOpen = false;
+  renderHistoryDrawer();
+  renderSettingsDrawer();
+  if (state.openPopover === 'slash') {
+    closePopovers();
+    return;
+  }
+  state.slashQuery = '';
+  state.slashRange = null;
+  state.slashTriggeredByTyping = false;
+  state.slashActiveIdx = 0;
+  state.slashPrefix = '/';
+  togglePopover('slash');
+  renderSlashList();
+  refreshSkills(false);
+});
+
+els.btnReloadSkills.addEventListener('click', (e) => {
+  e.stopPropagation();
+  refreshSkills(true);
+});
+
+els.cwdInput.addEventListener('keydown', async (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    await saveCwdSetting({ closeAfter: true });
+  } else if (e.key === 'Escape') {
+    state.settingsOpen = false;
+    renderSettingsDrawer();
+  }
+});
+
+els.promptInput.addEventListener('input', () => {
+  resizePromptInput();
+  syncSendBtnState();
+  syncInlineTriggers();
+});
+
+els.promptInput.addEventListener('paste', (e) => {
+  const files = e.clipboardData?.files;
+  if (files && files.length > 0) {
+    e.preventDefault();
+    uploadBrowserFiles(files);
+  }
+});
+
+els.composerBox.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  els.composerBox.classList.add('drag-over');
+});
+
+els.composerBox.addEventListener('dragleave', (e) => {
+  if (!els.composerBox.contains(e.relatedTarget)) {
+    els.composerBox.classList.remove('drag-over');
+  }
+});
+
+els.composerBox.addEventListener('drop', (e) => {
+  e.preventDefault();
+  els.composerBox.classList.remove('drag-over');
+  if (e.dataTransfer?.files?.length) {
+    uploadBrowserFiles(e.dataTransfer.files);
+  }
+});
+
+els.promptInput.addEventListener('keydown', (e) => {
+  if (state.openPopover === 'slash') {
+    const items = getFilteredSkills();
+    if (e.key === 'ArrowDown' && items.length > 0) {
+      e.preventDefault();
+      state.slashActiveIdx = (state.slashActiveIdx + 1) % items.length;
+      highlightListActive(els.slashList, state.slashActiveIdx);
+      return;
+    }
+    if (e.key === 'ArrowUp' && items.length > 0) {
+      e.preventDefault();
+      state.slashActiveIdx = (state.slashActiveIdx - 1 + items.length) % items.length;
+      highlightListActive(els.slashList, state.slashActiveIdx);
+      return;
+    }
+    if ((e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) && items.length > 0) {
+      e.preventDefault();
+      selectSkill(items[state.slashActiveIdx] || items[0]);
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closePopovers();
+      return;
+    }
+  }
+
+  if (state.openPopover === 'context' && state.mentionRange) {
+    const len = state.contextFiles.length;
+    if (e.key === 'ArrowDown' && len > 0) {
+      e.preventDefault();
+      state.contextActiveIdx = (state.contextActiveIdx + 1) % len;
+      highlightListActive(els.contextList, state.contextActiveIdx);
+      return;
+    }
+    if (e.key === 'ArrowUp' && len > 0) {
+      e.preventDefault();
+      state.contextActiveIdx = (state.contextActiveIdx - 1 + len) % len;
+      highlightListActive(els.contextList, state.contextActiveIdx);
+      return;
+    }
+    if ((e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) && len > 0) {
+      e.preventDefault();
+      const item = state.contextFiles[state.contextActiveIdx] || state.contextFiles[0];
+      if (item) toggleContextAttachment(item);
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closePopovers();
+      return;
+    }
+  }
+
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    if (state.activeRun?.status === 'running' && !state.isNewDraft) return;
+    submitPrompt();
+  }
+});
+
+document.addEventListener('click', (e) => {
+  if (Date.now() < suppressOutsideClickUntil) return;
+  if (
+    !e.target.closest('.popover') &&
+    !e.target.closest('.picker-trigger') &&
+    !e.target.closest('.mode-trigger') &&
+    !e.target.closest('.toolbar-icon-btn') &&
+    e.target !== els.promptInput
+  ) {
+    closePopovers();
+  }
+  if (state.historyOpen && !e.target.closest('.history-drawer') && !e.target.closest('#btnHistory')) {
+    state.historyOpen = false;
+    renderHistoryDrawer();
+  }
+  if (state.settingsOpen && !e.target.closest('.settings-drawer') && !e.target.closest('#btnSettings')) {
+    state.settingsOpen = false;
+    renderSettingsDrawer();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Connect & Bootstrap
+// ---------------------------------------------------------------------------
+
+async function boot() {
+  if (!reusedBridge?.app) {
+    await app.connect();
+    window.__AGY_CLAUDE_CODEX_HOST_BRIDGE__ = { app, hostContext: app.getHostContext?.() || null };
+  }
+  const ctx = app.getHostContext?.() || reusedBridge?.hostContext;
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+  try {
+    const initial = await callServer('app_get_state', {});
+    applyPayload(initial, { autoFocusLatest: true });
+
+    // Focus the active engine's own latest run (or its empty state) — never another engine's run.
+    const provider = state.activeProvider;
+    const targetRunId = initial?.latestRunIds?.[provider] || null;
+    if (!targetRunId) {
+      state.isNewDraft = true;
+      state.activeRun = null;
+      state.selectedRunId = null;
+      renderAll();
+    } else if (state.activeRun?.id !== targetRunId) {
+      const focused = await callServer('app_get_state', { selectedRunId: targetRunId });
+      applyPayload(focused);
+    }
+  } catch (err) {
+    els.liveStatusText.textContent = '初始化失败';
+    showToast(err?.message || '连接 MCP Server 失败');
+  }
+
+  renderEngineChrome();
+  schedulePoll(1000);
+  liveClockTimer = setInterval(updateLiveClock, 1000);
+  window.__AGY_CLAUDE_CODEX_CLEANUP__ = () => {
+    clearTimeout(state.pollTimer);
+    clearTimeout(state.contextSearchTimer);
+    clearInterval(liveClockTimer);
+  };
+  loadPluginStatus();
+  if (reusedBridge?.app) {
+    showToast('已热加载新版界面');
+  }
+}
+
+boot().catch((err) => {
+  els.liveStatusText.textContent = '连接异常';
+  console.error(err);
+});
