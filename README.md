@@ -92,6 +92,23 @@ npm run build:ui   # 将 ui/template.html + ui/src/app.js 打包为单文件 ui/
 
 修改前端重新执行 `npm run build:ui` 后，在面板右上角 ⚙ 设置里点 **“↻ 刷新插件”** 即可热加载新界面，无需关闭再打开面板；修改 `server/index.mjs` 或 `server/providers/*.mjs` 后同样点“刷新插件”：服务进程无法自行重启（宿主没有把刷新接口凭据交给它），所以面板会在对话里请 Antigravity 代为调用官方 `RefreshMcpServers`；也可以手动在 MCP Servers 设置中重启 `agy-claude-codex_runner`。
 
+---
+
+## 合规与免责说明
+
+### 调用机制
+- 本插件仅在**用户本机**通过子进程直接调用用户自行安装的**未修改官方 CLI**（`claude -p` 与 `codex exec`）；
+- **不读取、不提取、不存储、不中转**任何账号凭证（包括 OAuth Token、Cookie、Session、API Key 等），也不直接调用 Anthropic 或 OpenAI 的私有后端接口。
+
+### 服务条款与使用建议
+使用本插件调用官方账号时，请自行遵守各服务商的最新服务条款：
+- **Claude Code（Anthropic）**：Anthropic 对消费级订阅（Pro / Max）在第三方工具中的使用限制较严，明确禁止凭证代理、多用户共享及高频自动化“订阅套利”。建议仅用于**个人本机按需、低并发的交互式开发辅助**；如需高频自动化、长时间无人值守批处理或团队/商业集成，请使用官方 **Anthropic API Key**（或按量计费方式），并遵守 [Anthropic 条款与 Claude Code 合规文档](https://code.claude.com)。
+- **Codex（OpenAI）**：本插件仅调用官方 `codex exec` 接口并沿用本机官方登录态；请勿提取本地凭证直连接口、绕过限流或共享/转售账号，并遵守 [OpenAI Terms of Use](https://openai.com/policies/terms-of-use/)。
+
+### 禁止行为与免责声明
+- 请勿将本插件用于账号共享、多人号池、对外 API 代理中转或高并发死循环刷量等违反服务商条款的场景；
+- 本项目为独立开源工具，与 Anthropic、OpenAI 及 Google 无任何官方隶属或背书关系；使用过程中因个人使用方式、网络环境或官方政策变动产生的限流、风控或封号等风险，由使用者自行承担。
+
 ## License
 
 [MIT](../LICENSE)
