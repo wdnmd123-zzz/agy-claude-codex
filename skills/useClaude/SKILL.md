@@ -39,8 +39,9 @@ metadata:
      - `resumeSessionId`：仅返工或续聊时传入上一次的 `sessionId`；
      - **不要主动传 `model` / `effort` / `permissionMode`**，除非用户本次明确口头要求临时覆盖——这样会自动沿用用户在 Claude Code 引擎下的实时选择。
    - `claude_start_task` 会自动把侧边栏切到 Claude Code 引擎，便于用户立刻看到执行过程。
-3. **聚焦侧边栏（让用户实时可见）**：
-   - 拿到 `runId` 后，顺手调用一次 `open_panel(provider="claude", runId=runId)` 打开或聚焦右侧 `agy-Claude/Codex` 面板，让用户实时看到思考过程、工具调用卡片和文件改动。
+3. **同步并聚焦侧边栏（让用户实时可见）**：
+   - 拿到 `runId` 后，顺手调用一次 `open_panel(provider="claude", runId=runId)`：右侧 `agy-Claude/Codex` 面板已打开时，会立即切到 Claude 引擎并聚焦该任务（面板为本机 Sidecar 直连，可秒级同步）；未打开时先提示用户从右侧 `+ → 插件` 打开。
+   - 快捷入口：[agy-Claude/Codex](sidecar://agy-claude-codex/agy_claude_codex/)
 4. **等待完成（防超时分段等待）**：
    - 循环调用 `claude_wait_task(runId=runId, timeoutSec=45)`。
    - 若返回 `status === "running"`，用 1 句中文简报当前进度（如轮次、最新执行的工具）后继续调用 `claude_wait_task`，直到状态变为 `completed`、`failed` 或 `stopped`。

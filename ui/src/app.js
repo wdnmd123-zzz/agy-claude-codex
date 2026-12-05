@@ -1,9 +1,3 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
-import { z } from 'zod';
 import { createEffortSlider } from './effort-slider.js';
 
 // ---------------------------------------------------------------------------
@@ -179,7 +173,9 @@ const state = {
   pluginStatus: null,
   pluginBusy: false,
   pluginConfirmUntil: 0,
-  uiMtimeAtLoad: window.__AGY_CLAUDE_CODEX_HOST_BRIDGE__?.appliedUiMtime || 0,
+  uiMtimeAtLoad: 0,
+  // Monotonic seq of the last focusRequest consumed from app_get_state.
+  lastFocusSeq: 0,
   openPopover: null, // 'model' | 'mode' | 'extra' | 'context' | 'slash' | null
   slashQuery: '',
   slashRange: null, // { start, end }
@@ -291,6 +287,9 @@ const els = {
   selectedModeIcon: document.getElementById('selectedModeIcon'),
   selectedModeText: document.getElementById('selectedModeText'),
   actionBtnWrap: document.getElementById('actionBtnWrap'),
+  bootLoading: document.getElementById('bootLoading'),
+  bootLoadingText: document.getElementById('bootLoadingText'),
+  btnBootRetry: document.getElementById('btnBootRetry'),
 };
 
 function showToast(msg) {
@@ -298,6 +297,41 @@ function showToast(msg) {
   els.toast.classList.add('show');
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => els.toast.classList.remove('show'), 2200);
+}
+
+// ---------------------------------------------------------------------------
+// First-paint loading layer.
+// The overlay itself is plain HTML/CSS in template.html, so the browser paints it
+// before this bundle parses. These helpers only drive its text and fade-out.
+// ---------------------------------------------------------------------------
+
+let hasInitialPayload = false;
+let bootHidden = false;
+let bootHideTimer = null;
+
+function setBootLoadingText(text) {
+  if (els.bootLoadingText && text) els.bootLoadingText.textContent = text;
+}
+
+function hideBootLoading() {
+  if (bootHidden || !els.bootLoading) return;
+  bootHidden = true;
+  clearTimeout(bootHideTimer);
+  els.bootLoading.classList.add('is-hidden');
+  // 220ms opacity transition + slack, then take it out of the layout entirely.
+  bootHideTimer = setTimeout(() => {
+    els.bootLoading?.classList.add('is-gone');
+  }, 240);
+}
+
+function showBootError(message) {
+  if (!els.bootLoading) return;
+  bootHidden = false;
+  clearTimeout(bootHideTimer);
+  els.bootLoading.classList.remove('is-hidden', 'is-gone');
+  els.bootLoading.classList.add('has-error');
+  setBootLoadingText(message || '连接 MCP Server 失败');
+  if (els.btnBootRetry) els.btnBootRetry.style.display = 'inline-flex';
 }
 
 function escapeHtml(str) {
@@ -460,12 +494,41 @@ els.btnScrollBottom?.addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------------------
-// MCP App SDK setup (reuses existing connected App instance across hot UI swaps)
+// Local Sidecar bridge (127.0.0.1 direct connection — no MCP App / remote shim)
 // ---------------------------------------------------------------------------
 
-const reusedBridge = window.__AGY_CLAUDE_CODEX_HOST_BRIDGE__ || null;
-const app = reusedBridge?.app || new App({ name: 'agy-claude-codex', version: '1.0.0' }, {});
 let liveClockTimer = null;
+let hostWorkspaceCwd = '';
+
+function currentConvId() {
+  const params = new URLSearchParams(window.location.search || '');
+  return window.sidecar?.conversationId || params.get('conversationId') || '';
+}
+
+function currentHostWorkspaceCwd() {
+  return hostWorkspaceCwd || '';
+}
+
+// Convert a host workspace URI (file:///C:/repo or file:///home/me/repo) to a
+// local path. Non-file URIs (e.g. remote workspaces) are ignored.
+function workspaceUriToPath(uri) {
+  if (!uri || typeof uri !== 'string' || !uri.startsWith('file://')) return '';
+  try {
+    const u = new URL(uri);
+    let p = decodeURIComponent(u.pathname || '');
+    if (/^\/[a-zA-Z]:\//.test(p)) p = p.slice(1);
+    if (u.host) p = `//${u.host}${p}`;
+    return p.replace(/\/+$/, '') || (u.host ? `//${u.host}` : '/');
+  } catch {
+    return '';
+  }
+}
+
+function syncHostWorkspace(uris) {
+  const list = Array.isArray(uris) ? uris : [];
+  const fileUri = list.find((u) => typeof u === 'string' && u.startsWith('file://'));
+  hostWorkspaceCwd = fileUri ? workspaceUriToPath(fileUri) : '';
+}
 
 async function openWorkspaceFile(filePath) {
   const uri = toFileUri(filePath);
@@ -473,29 +536,67 @@ async function openWorkspaceFile(filePath) {
     showToast('无法解析文件路径');
     return;
   }
-  try {
-    const res = await app.request(
-      {
-        method: 'com.google.antigravity/toggle-aux-pane',
-        params: { tabType: 'fileView', uri },
-      },
-      z.object({ isError: z.boolean().optional() }).passthrough()
-    );
-    if (res?.isError) {
-      showToast('当前视图不支持直接打开文件');
-    }
-  } catch {
-    showToast('已复制路径: ' + baseName(filePath));
+  if (window.sidecar?.ui?.toggleAuxPane) {
+    window.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri });
+    return;
   }
+  try {
+    await navigator.clipboard?.writeText(filePath);
+  } catch {
+    // ignore clipboard permission errors
+  }
+  showToast('已复制路径: ' + baseName(filePath));
+}
+
+function remoteFetch() {
+  return window.sidecar?.fetch
+    ? window.sidecar.fetch.bind(window.sidecar)
+    : window.fetch.bind(window);
 }
 
 async function callServer(name, args = {}, options = undefined) {
-  const res = await app.callServerTool({ name, arguments: args }, options);
-  if (res?.isError) {
-    const errText = res?.content?.[0]?.text || `工具 ${name} 调用失败`;
-    throw new Error(errText);
+  const params = new URLSearchParams(window.location.search || '');
+  const token = params.get('token') || '';
+  let url = '/api/tool';
+  const headers = { 'Content-Type': 'application/json' };
+  // Without preload.js (opened directly in a browser), fall back to plain fetch
+  // and pass the token as a query parameter.
+  if (!window.sidecar?.fetch && token) {
+    headers['X-Sidecar-Token'] = token;
+    url += '?token=' + encodeURIComponent(token);
   }
-  return res?.structuredContent ?? null;
+
+  const controller = options?.timeout ? new AbortController() : null;
+  let timer = null;
+  if (controller) {
+    timer = setTimeout(() => controller.abort(), options.timeout);
+  }
+
+  try {
+    const res = await remoteFetch()(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name,
+        arguments: args,
+        conversationId: currentConvId(),
+        workspaceCwd: currentHostWorkspaceCwd(),
+      }),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(text || `HTTP ${res.status}`);
+    }
+    const result = await res.json();
+    if (result?.isError) {
+      const errText = result?.content?.[0]?.text || `工具 ${name} 调用失败`;
+      throw new Error(errText);
+    }
+    return result?.structuredContent ?? null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Cache full run payloads by runId so earlier turns of the same resumed session
@@ -656,6 +757,15 @@ function hydrateThreadRuns(thread) {
 }
 
 function applyPayload(payload, { autoFocusLatest = false, expectedEpoch = null } = {}) {
+  // A new focus request wins over this (possibly stale) payload. The follow-up
+  // app_get_state for the focused run renders the correct view.
+  if (payload?.focusRequest && consumeFocusRequest(payload.focusRequest)) {
+    if (payload.unchanged) {
+      if (payload.revision) state.revision = payload.revision;
+      updateLiveClock();
+    }
+    return;
+  }
   if (!payload || payload.unchanged) {
     if (payload?.revision) state.revision = payload.revision;
     updateLiveClock();
@@ -775,32 +885,119 @@ function applyConfigResponse(res) {
   if (state.openPopover === 'slash') renderSlashList();
 }
 
-// Register handlers BEFORE connect() so no initial notification is missed!
-app.ontoolinput = () => {
-  els.liveStatusText.textContent = '加载中...';
-};
+// ---------------------------------------------------------------------------
+// Host theme + workspace synchronization (Sidecar preload.js)
+// ---------------------------------------------------------------------------
 
-app.ontoolresult = (result) => {
-  if (result?.structuredContent) {
-    // Explicit host-driven focus: bump the epoch so in-flight responses from before
-    // this moment can't overwrite the view this result establishes.
-    state.viewEpoch += 1;
-    state.isNewDraft = false;
-    if (result.structuredContent.activeRun?.id) {
-      state.selectedRunId = result.structuredContent.activeRun.id;
+function detectHostDark() {
+  const rootStyle = getComputedStyle(document.documentElement);
+  const hostBg =
+    rootStyle.getPropertyValue('--background').trim() ||
+    rootStyle.getPropertyValue('--color-background-primary').trim();
+  if (hostBg) {
+    const probe = document.createElement('span');
+    probe.style.cssText = 'position:absolute;visibility:hidden;color:' + hostBg;
+    document.documentElement.appendChild(probe);
+    const c = getComputedStyle(probe).color;
+    probe.remove();
+    const nums = (c.match(/[\d.]+/g) || []).map(Number);
+    if (c.startsWith('oklch(') || c.startsWith('oklab(')) {
+      if (nums.length >= 1) return nums[0] < 0.55;
+    } else if (nums.length >= 3) {
+      const scale = c.startsWith('color(') ? 1 : 255;
+      const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.45;
     }
-    applyPayload(result.structuredContent, { autoFocusLatest: true });
   }
-};
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+}
 
-app.onhostcontextchanged = (ctx) => {
-  if (ctx?.theme) {
-    applyDocumentTheme(ctx.theme);
+let lastAppliedTheme = '';
+
+function syncHostTheme() {
+  const next = detectHostDark() ? 'dark' : 'light';
+  if (document.documentElement.getAttribute('data-theme') !== next) {
+    document.documentElement.setAttribute('data-theme', next);
+  }
+  if (lastAppliedTheme !== next) {
+    lastAppliedTheme = next;
     effortSlider?.refreshColors?.();
     renderUltracodeState();
   }
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-};
+}
+
+function installHostSync() {
+  syncHostTheme();
+  try {
+    new MutationObserver(() => syncHostTheme()).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['style', 'class'],
+    });
+    if (document.head) {
+      new MutationObserver(() => syncHostTheme()).observe(document.head, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    }
+  } catch {
+    // ignore observer errors
+  }
+  window.matchMedia?.('(prefers-color-scheme: dark)')?.addEventListener?.('change', syncHostTheme);
+  window.addEventListener('message', (event) => {
+    if (event?.data?.type === 'theme-change') syncHostTheme();
+  });
+  if (typeof window.sidecar?.onThemeChange === 'function') {
+    window.sidecar.onThemeChange(syncHostTheme);
+  }
+
+  const applyWorkspace = (uris) => {
+    syncHostWorkspace(uris);
+    renderCwdSettings();
+  };
+  if (typeof window.sidecar?.getWorkspaceUris === 'function') {
+    window.sidecar.getWorkspaceUris().then(applyWorkspace).catch(() => {});
+  }
+  if (typeof window.sidecar?.onWorkspaceChange === 'function') {
+    window.sidecar.onWorkspaceChange(applyWorkspace);
+  }
+}
+
+// Antigravity called open_panel / *_start_task on the MCP runner: switch the
+// active engine and focus the requested run when the panel polls a new seq.
+function consumeFocusRequest(focusRequest) {
+  if (!focusRequest || typeof focusRequest.seq !== 'number') return false;
+  if (focusRequest.seq <= (state.lastFocusSeq || 0)) return false;
+  state.lastFocusSeq = focusRequest.seq;
+
+  const provider = PROVIDERS[focusRequest.provider] ? focusRequest.provider : null;
+  if (provider) state.activeProvider = provider;
+  state.viewEpoch += 1;
+  const runId = focusRequest.runId || null;
+  state.isNewDraft = !runId;
+  state.selectedRunId = runId;
+  if (runId) {
+    const known = [...(state.runs || []), ...(state.archivedRuns || [])].find(
+      (r) => r.id === runId
+    );
+    if (known) state.activeRun = known;
+  } else {
+    state.activeRun = null;
+  }
+  renderAll();
+
+  // Fetch the focused run's full event payload (the poll that carried the focus
+  // request may have been built for the previous selection).
+  callServer('app_get_state', runId ? { selectedRunId: runId } : {})
+    .then((payload) => {
+      if (!payload || payload.unchanged) return;
+      state.isNewDraft = !runId;
+      state.selectedRunId = runId;
+      applyPayload(payload);
+    })
+    .catch(() => {});
+  return true;
+}
 
 // ---------------------------------------------------------------------------
 // Rendering
@@ -968,94 +1165,24 @@ async function loadPluginStatus() {
   renderPluginStatus();
 }
 
-// Replace the running panel document with the freshly built UI (no manual panel close/open).
-// Uses DOMParser + head/body/script replacement instead of document.open()/document.write(),
-// because document.open() strips window 'message' listeners and would break PostMessageTransport.
-async function swapToLatestUi() {
-  const res = await callServer('app_get_ui_html');
-  const html = res?.html;
-  if (typeof html !== 'string' || html.length < 5000 || !html.includes('<html')) {
-    throw new Error('读取新版界面失败');
-  }
-  const parsed = new DOMParser().parseFromString(html, 'text/html');
-  const scriptText = Array.from(parsed.querySelectorAll('script'))
-    .map((s) => s.textContent || '')
-    .join('\n')
-    .trim();
-  if (!scriptText) {
-    throw new Error('新版界面缺少脚本内容');
-  }
-  const styles = Array.from(parsed.querySelectorAll('style')).map((s) => s.textContent || '');
-  parsed.querySelectorAll('script').forEach((s) => s.remove());
-  const nextBodyHtml = parsed.body?.innerHTML || '';
-  if (!nextBodyHtml) {
-    throw new Error('新版界面缺少页面内容');
-  }
-
-  window.__AGY_CLAUDE_CODEX_HOST_BRIDGE__ = {
-    app,
-    hostContext: app.getHostContext?.() || reusedBridge?.hostContext || null,
-    appliedUiMtime: res?.uiMtime || state.pluginStatus?.uiMtime || 0,
-  };
-  showToast('正在加载新版界面…');
-  setTimeout(() => {
-    try {
-      window.__AGY_CLAUDE_CODEX_CLEANUP__?.();
-    } catch {
-      // ignore
-    }
-    document.head.querySelectorAll('style').forEach((el) => el.remove());
-    for (const css of styles) {
-      const styleEl = document.createElement('style');
-      styleEl.textContent = css;
-      document.head.appendChild(styleEl);
-    }
-    document.body.innerHTML = nextBodyHtml;
-    const scriptEl = document.createElement('script');
-    scriptEl.textContent = scriptText;
-    document.body.appendChild(scriptEl);
-  }, 150);
-}
-
-async function waitForServerRestart(oldPid, timeoutMs) {
+// Poll the local sidecar /api/health until the restarted process answers with
+// a new PID (Antigravity relaunches it per restart_policy: "always").
+async function waitForSidecarHealth(oldPid, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 1000));
+    await new Promise((r) => setTimeout(r, 500));
     try {
-      const st = (await callServer('app_get_plugin_status'))?.status;
-      if (st && st.pid !== oldPid) {
-        state.pluginStatus = st;
+      const res = await remoteFetch()('/api/health', { method: 'GET' });
+      if (!res.ok) continue;
+      const health = await res.json();
+      if (health?.ok && health.pid && health.pid !== oldPid) {
         return true;
       }
     } catch {
-      // server is restarting; keep waiting
+      // sidecar is restarting; keep waiting
     }
   }
   return false;
-}
-
-// The panel's server process has no credentials to restart itself, so ask the Antigravity agent
-// in the owning conversation to run the documented RefreshMcpServers call from its terminal.
-async function askAgentToRestartServer(serverName) {
-  const canMessage = Boolean(app.getHostCapabilities?.()?.message);
-  if (!canMessage) return false;
-  try {
-    await app.sendMessage({
-      role: 'user',
-      content: [
-        {
-          type: 'text',
-          text:
-            `请重启 agy-Claude/Codex 插件的 MCP 服务（serverName: ${serverName}），让已更新的代码生效。` +
-            '在终端按官方文档调用语言服务的 RefreshMcpServers（使用环境变量 ANTIGRAVITY_LS_ADDRESS 和 ' +
-            'ANTIGRAVITY_CSRF_TOKEN），完成后一句话告知即可，不需要其它操作。',
-        },
-      ],
-    });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 async function refreshPlugin() {
@@ -1071,50 +1198,27 @@ async function refreshPlugin() {
   els.btnPluginRefresh.textContent = '刷新中…';
   renderPluginStatus();
   try {
-    const res = await callServer('app_refresh_plugin', { restartServer: true });
-    const restart = res?.restart;
-    const oldPid = before?.pid ?? res?.status?.pid;
-    const codeChanged = Boolean(res?.status?.serverCodeChanged);
-    let restarted = false;
-    let waitedForAgent = false;
-
-    if (restart?.scheduled) {
-      showToast('已请求宿主重启 MCP 服务…');
-      restarted = await waitForServerRestart(oldPid, 25000);
-    } else if (codeChanged) {
-      // Server code on disk is newer than what is running: a restart is really needed.
-      if (await askAgentToRestartServer(res?.status?.serverName || 'agy-claude-codex_runner')) {
-        waitedForAgent = true;
-        els.btnPluginRefresh.textContent = '等待重启…';
-        showToast('已请 Antigravity 代为重启服务，完成后会自动应用');
-        restarted = await waitForServerRestart(oldPid, 120000);
-      }
+    // UI-only change: the page is served from disk by the sidecar, so a plain
+    // location.reload() is enough (and takes milliseconds).
+    if (!before?.serverCodeChanged) {
+      showToast('正在刷新界面…');
+      window.location.reload();
+      return;
     }
 
-    try {
-      applyConfigResponse(await callServer('app_reload_models', { provider: state.activeProvider }));
-    } catch {
-      // ignore
+    // Backend changed: ask the sidecar to refresh models and relaunch itself;
+    // Antigravity's restart_policy then starts the new server process.
+    showToast('正在重启本机 Sidecar 服务…');
+    els.btnPluginRefresh.textContent = '重启中…';
+    const oldPid = before?.pid ?? null;
+    await callServer('app_reload_plugin', { restartServer: true }).catch(() => null);
+    const restarted = await waitForSidecarHealth(oldPid, 25000);
+    if (!restarted) {
+      showToast('未检测到服务重启，正在刷新界面…');
     }
-    await refreshSkills(false);
-    await loadPluginStatus();
-
-    const uiNew = isUiOutdated(state.pluginStatus);
-    if (restarted) {
-      showToast(uiNew ? '服务已重启，正在应用新版界面' : '服务已重启，插件已刷新');
-    } else if (restart?.scheduled || waitedForAgent) {
-      showToast('未检测到服务重启；若更新未生效，请在 Customizations 关闭再开启插件');
-    } else if (codeChanged) {
-      showToast('服务代码有更新但无法自动重启：请在 Customizations 关闭再开启插件');
-    } else {
-      showToast(uiNew ? '已刷新，正在应用新版界面' : '已刷新模型与 Skill，插件已是最新');
-    }
-    if (uiNew) {
-      await swapToLatestUi();
-    }
+    window.location.reload();
   } catch (err) {
     showToast('刷新失败: ' + (err?.message || err));
-  } finally {
     state.pluginBusy = false;
     els.btnPluginRefresh.textContent = '↻ 刷新插件';
     renderPluginStatus();
@@ -3545,53 +3649,31 @@ document.addEventListener(
 // Connect & Bootstrap
 // ---------------------------------------------------------------------------
 
-async function boot() {
-  if (reusedBridge?.app) {
-    // Defensive re-attach: older builds used document.open(), which strips window 'message'
-    // listeners and leaves PostMessageTransport unable to receive replies from the host.
-    const transport = app.transport || app._transport;
-    if (transport?.messageListener) {
-      window.removeEventListener('message', transport.messageListener);
-      window.addEventListener('message', transport.messageListener);
-    }
-  } else {
-    await app.connect();
-    window.__AGY_CLAUDE_CODEX_HOST_BRIDGE__ = { app, hostContext: app.getHostContext?.() || null };
-  }
-  const ctx = app.getHostContext?.() || reusedBridge?.hostContext;
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  effortSlider?.refreshColors?.();
-  renderUltracodeState();
+let bootLoopsStarted = false;
+let cleanupInstalled = false;
+let bootWatchdogTimer = null;
 
-  try {
-    const initial = await callServer('app_get_state', {});
-    if (disposed) return;
-    applyPayload(initial, { autoFocusLatest: true });
+// A silently hanging connect/fetch would otherwise spin forever: surface the
+// retry affordance after 20s. A later successful load still fades the overlay out.
+function armBootWatchdog() {
+  clearTimeout(bootWatchdogTimer);
+  bootWatchdogTimer = setTimeout(() => {
+    if (disposed || hasInitialPayload) return;
+    showBootError('连接超时，请点击重新连接');
+  }, 20000);
+}
 
-    // Focus the active engine's own latest run (or its empty state) — never another engine's run.
-    const provider = state.activeProvider;
-    const targetRunId = initial?.latestRunIds?.[provider] || null;
-    if (!targetRunId) {
-      state.isNewDraft = true;
-      state.activeRun = null;
-      state.selectedRunId = null;
-      renderAll();
-    } else if (state.activeRun?.id !== targetRunId) {
-      const focused = await callServer('app_get_state', { selectedRunId: targetRunId });
-      if (disposed) return;
-      applyPayload(focused);
-    }
-  } catch (err) {
-    if (disposed) return;
-    els.liveStatusText.textContent = '初始化失败';
-    showToast(err?.message || '连接 MCP Server 失败');
-  }
+function disarmBootWatchdog() {
+  clearTimeout(bootWatchdogTimer);
+  bootWatchdogTimer = null;
+}
 
-  if (disposed) return;
-  renderEngineChrome();
-  schedulePoll(1000);
-  liveClockTimer = setInterval(updateLiveClock, 1000);
+function installCleanup() {
+  // Always take ownership of the global: a hot swap has already invoked the
+  // previous build's cleanup, so keep our own module-scoped guard instead of
+  // trusting whatever closure is still hanging off window.
+  if (cleanupInstalled) return;
+  cleanupInstalled = true;
   window.__AGY_CLAUDE_CODEX_CLEANUP__ = () => {
     disposed = true;
     uiAbort.abort();
@@ -3602,15 +3684,103 @@ async function boot() {
     effortSlider?.destroy?.();
     clearTimeout(state.pollTimer);
     clearTimeout(state.contextSearchTimer);
+    clearTimeout(bootHideTimer);
+    disarmBootWatchdog();
     clearInterval(liveClockTimer);
   };
+}
+
+// Polling, the live clock and the cleanup hook start only once. A retry after a
+// failed boot reuses this instead of stacking duplicate timers.
+function startBootLoops() {
+  installCleanup();
+  if (bootLoopsStarted || disposed) return;
+  bootLoopsStarted = true;
+  renderEngineChrome();
+  schedulePoll(1000);
+  liveClockTimer = setInterval(updateLiveClock, 1000);
   loadPluginStatus();
-  if (reusedBridge?.app) {
-    showToast('已热加载新版界面');
+}
+
+// Apply the first full state snapshot, then focus the active engine's own latest
+// run (or its empty state) — never another engine's run. A second app_get_state is
+// only sent when the focused run has no complete events payload yet.
+async function applyInitialState(initial) {
+  applyPayload(initial, { autoFocusLatest: true });
+
+  const provider = state.activeProvider;
+  const targetRunId = initial?.latestRunIds?.[provider] || null;
+  if (!targetRunId) {
+    state.isNewDraft = true;
+    state.activeRun = null;
+    state.selectedRunId = null;
+    renderAll();
+    return;
+  }
+
+  const hasFullRun = state.activeRun?.id === targetRunId && Array.isArray(state.activeRun.events);
+  if (!hasFullRun) {
+    const focused = await callServer('app_get_state', { selectedRunId: targetRunId });
+    if (disposed) return;
+    applyPayload(focused);
   }
 }
 
+async function boot() {
+  let initFailed = false;
+  armBootWatchdog();
+
+  try {
+    installHostSync();
+    effortSlider?.refreshColors?.();
+    renderUltracodeState();
+
+    setBootLoadingText('正在加载会话与配置...');
+    const initial = await callServer('app_get_state', {});
+    if (disposed) return;
+    hasInitialPayload = true;
+    await applyInitialState(initial);
+  } catch (err) {
+    disarmBootWatchdog();
+    if (disposed) return;
+    els.liveStatusText.textContent = '初始化失败';
+    if (!hasInitialPayload) {
+      // Nothing rendered yet: keep the overlay up and offer a retry instead of
+      // leaving the user staring at an endless spinner.
+      initFailed = true;
+      installCleanup();
+      showBootError(err?.message || '连接本机 Sidecar 失败');
+    } else {
+      showToast(err?.message || '连接本机 Sidecar 失败');
+    }
+  }
+
+  disarmBootWatchdog();
+  if (disposed) return;
+  if (initFailed) return;
+
+  // First render is done (or the panel already had data): reveal it immediately.
+  hideBootLoading();
+  startBootLoops();
+}
+
+// Retry guard: a failed boot leaves the overlay up with this button visible.
+async function retryBoot() {
+  if (els.btnBootRetry) els.btnBootRetry.style.display = 'none';
+  els.bootLoading?.classList.remove('has-error');
+  setBootLoadingText('正在重新连接...');
+  await boot();
+}
+
+els.btnBootRetry?.addEventListener('click', () => {
+  retryBoot().catch((err) => {
+    showBootError(err?.message || '连接 MCP Server 失败');
+    console.error(err);
+  });
+});
+
 boot().catch((err) => {
   els.liveStatusText.textContent = '连接异常';
+  if (!hasInitialPayload) showBootError(err?.message || '连接 MCP Server 失败');
   console.error(err);
 });

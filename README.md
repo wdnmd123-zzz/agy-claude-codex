@@ -1,6 +1,8 @@
 # agy-Claude/Codex
 
-Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件（MCP App Plugin）**：让 Antigravity 负责调研、规划、审查与验收，把具体编码任务派发给本机 Claude Code 或 Codex 执行，并在 Antigravity 侧边栏里像 VS Code 扩展一样实时可视、随时控制。
+Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件**：让 Antigravity 负责调研、规划、审查与验收，把具体编码任务派发给本机 Claude Code 或 Codex 执行，并在 Antigravity 侧边栏里像 VS Code 扩展一样实时可视、随时控制。
+
+右侧面板采用 **Antigravity 本机 Sidecar UI**：由 `sidecars/agy_claude_codex/server.mjs` 在 `127.0.0.1` 上直接提供页面与 API，不经过远程 `*.scf.usercontent.goog/shim.html` 沙箱，因此秒开、无外网白屏；MCP Server（`agy-claude-codex_runner`）只保留 9 个模型工具，并把调用桥接给同一个本机引擎，保证模型派发与面板实时流式体验完全一致。
 
 同一块侧边栏面板、同一份任务历史，**在设置顶部一键切换执行引擎**；两个引擎的模型、推理强度与权限模式各自独立保存、互不覆盖。
 
@@ -42,7 +44,7 @@ Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件�
 
 > [!WARNING]
 > **非 Antigravity (AGY) 环境安装必须重启 Antigravity！**
-> - 本插件的侧边栏面板由后端 MCP Server（`agy-claude-codex_runner`）注册，运行中的 Antigravity 不会自动拉起手动拷入目录的新 MCP 服务。
+> - 本插件的右侧面板由本机 Sidecar（`sidecars/agy_claude_codex/`）提供，模型工具由后端 MCP Server（`agy-claude-codex_runner`）桥接；运行中的 Antigravity 不会自动拉起手动拷入目录的新 Sidecar / MCP 服务。
 > - **只要不是在 Antigravity 自身对话内安装**（例如使用 **Claude Code、OpenAI Codex、Cursor、Windsurf、VS Code 或本机外部终端**执行安装），安装完成后**必须完全退出并重启 Antigravity** 才能生效。
 > - 在非 AGY 环境下安装后，**切勿只按 `Ctrl + R` / `Cmd + R` 重载页面或开关插件**：仅重载页面不会启动后端 MCP 服务，会导致「自定义 → 已安装」里能看到插件，但 MCP 标签页一直卡在 `Starting...` 转圈且右侧插件栏不出现。
 > - **唯一免重启条件**：在 Antigravity 自身对话内安装，且下方**步骤 5 实际输出 `HOT_RELOAD_OK`**（此时只需按 `Ctrl + R` / `Cmd + R` 重载窗口同步前端缓存即可）。
@@ -102,11 +104,11 @@ cd <PLUGIN_DIR>
 node --check server/dist/index.mjs && echo "server bundle ok"
 ```
 
-同时确认这些文件存在：`plugin.json`、`mcp_config.json`、`hooks.json`、`server/dist/index.mjs`、`ui/dist/app.html`、`skills/useClaude/SKILL.md`、`skills/useCodex/SKILL.md`。
+同时确认这些文件存在：`plugin.json`、`mcp_config.json`、`hooks.json`、`server/dist/index.mjs`、`ui/dist/app.html`、`sidecars/agy_claude_codex/sidecar.json`、`sidecars/agy_claude_codex/server.mjs`、`skills/useClaude/SKILL.md`、`skills/useCodex/SKILL.md`。
 
 **5. 触发 Antigravity 热加载（区分 Antigravity 内 / 外部终端）**：
 
-本插件的右侧面板入口由后端 MCP Server（`agy-claude-codex_runner`）注册，前端列表与图标则由窗口缓存维护——**两者缺一不可**。运行下方对应平台的命令，观察输出是 `HOT_RELOAD_OK` 还是 `EXTERNAL_SHELL`：
+本插件的右侧面板入口由本机 Sidecar 提供，模型工具由后端 MCP Server（`agy-claude-codex_runner`）桥接，前端列表与图标则由窗口缓存维护——**三者缺一不可**。运行下方对应平台的命令，观察输出是 `HOT_RELOAD_OK` 还是 `EXTERNAL_SHELL`：
 
 Windows (PowerShell)：
 
@@ -184,7 +186,7 @@ fi
 
 | 工具 | 可见性 | 说明 |
 | :--- | :--- | :--- |
-| `open_panel` | 侧边栏入口 + 模型 | 打开/聚焦面板；可选 `provider`（`claude`/`codex`）切换引擎、`runId` 聚焦指定任务 |
+| `open_panel` | 模型 | 同步并聚焦已打开的本机 Sidecar 面板；可选 `provider`（`claude`/`codex`）切换引擎、`runId` 聚焦指定任务 |
 | `claude_get_config` | 模型 | 读取 Claude Code 引擎当前面板设置与可用模型 |
 | `claude_start_task` | 模型 | 派发任务给 Claude Code（自动切到 Claude 引擎） |
 | `claude_wait_task` / `claude_stop_task` | 模型 | 分段等待 / 停止 Claude 任务 |
@@ -203,10 +205,10 @@ MCP Server 名称为 `agy-claude-codex_runner`（宿主命名空间 `agy-claude-
 npm install
 npm run build         # 同时打包前端 ui/dist/app.html 与零依赖服务端 server/dist/index.mjs
 npm run build:ui      # 仅将 ui/template.html + ui/src/app.js 打包为单文件 ui/dist/app.html
-npm run build:server  # 仅将 server/index.mjs + 依赖打包为零依赖单文件 server/dist/index.mjs
+npm run build:server  # 仅将 server/index.mjs + server/core.mjs + providers 打包为零依赖单文件 server/dist/index.mjs
 ```
 
-修改前端重新执行 `npm run build:ui` 后，在面板右上角 ⚙ 设置里点 **“↻ 刷新插件”** 即可热加载新界面，无需关闭再打开面板；修改 `server/index.mjs` 或 `server/providers/*.mjs` 后先执行 `npm run build:server`（或 `npm run build`），再点“刷新插件”：服务进程无法自行重启（宿主没有把刷新接口凭据交给它），所以面板会在对话里请 Antigravity 代为调用官方 `RefreshMcpServers`；也可以手动在 MCP Servers 设置中重启 `agy-claude-codex_runner`。
+共享业务核心位于 `server/core.mjs`，由 MCP 桥接进程与 Sidecar 进程共同复用。修改前端后执行 `npm run build:ui`，在面板 ⚙ 设置里点 **“↻ 刷新插件”** 会直接 `location.reload()` 秒级应用；修改 `server/core.mjs`、`server/index.mjs`、`server/providers/*.mjs` 或 `sidecars/agy_claude_codex/server.mjs` 后执行 `npm run build`，再点“刷新插件”：Sidecar 会先请宿主 `RefreshMcpServers`，随后自行退出并由 `restart_policy: "always"` 重新拉起。
 
 ---
 

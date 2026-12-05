@@ -4,15 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>agy-Claude/Codex</title>
+  <script src="/preload.js"></script>
   <style>
     :root {
-      --bg-primary: var(--color-background-primary, #0f1014);
-      --bg-secondary: var(--color-background-secondary, #1c1c21);
+      /* Sidecar preload pushes --background/--foreground/--card/--muted-foreground/
+         --border from the host theme; the legacy MCP App tokens remain as fallbacks. */
+      --bg-primary: var(--background, var(--color-background-primary, #0f1014));
+      --bg-secondary: var(--card, var(--color-background-secondary, #1c1c21));
       --bg-tertiary: var(--color-background-tertiary, #2c2c34);
-      --text-primary: var(--color-text-primary, #f5f5f7);
-      --text-secondary: var(--color-text-secondary, rgba(235, 235, 245, 0.68));
+      --text-primary: var(--foreground, var(--color-text-primary, #f5f5f7));
+      --text-secondary: var(--muted-foreground, var(--color-text-secondary, rgba(235, 235, 245, 0.68)));
       --text-tertiary: var(--color-text-tertiary, rgba(235, 235, 245, 0.42));
-      --border-primary: var(--color-border-primary, rgba(255, 255, 255, 0.1));
+      --border-primary: var(--border, var(--color-border-primary, rgba(255, 255, 255, 0.1)));
       --border-secondary: var(--color-border-secondary, rgba(255, 255, 255, 0.06));
       --accent: #d97757;
       --accent-soft: rgba(217, 119, 87, 0.16);
@@ -31,7 +34,7 @@
       --ultracode-bg: rgba(175, 135, 255, 0.16);
       --ultracode-border: rgba(175, 135, 255, 0.44);
       --ultracode-glow: rgba(175, 135, 255, 0.38);
-      --font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif);
+      --font-sans: var(--font-family, -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif);
       --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 
       /* iOS 18 Material & Surface Tokens (Dark default) */
@@ -60,13 +63,13 @@
     }
 
     :root[data-theme="light"] {
-      --bg-primary: var(--color-background-primary, #f2f2f7);
-      --bg-secondary: var(--color-background-secondary, #ffffff);
+      --bg-primary: var(--background, var(--color-background-primary, #f2f2f7));
+      --bg-secondary: var(--card, var(--color-background-secondary, #ffffff));
       --bg-tertiary: var(--color-background-tertiary, #e5e5ea);
-      --text-primary: var(--color-text-primary, #1c1c1e);
-      --text-secondary: var(--color-text-secondary, rgba(60, 60, 67, 0.72));
+      --text-primary: var(--foreground, var(--color-text-primary, #1c1c1e));
+      --text-secondary: var(--muted-foreground, var(--color-text-secondary, rgba(60, 60, 67, 0.72)));
       --text-tertiary: var(--color-text-tertiary, rgba(60, 60, 67, 0.46));
-      --border-primary: var(--color-border-primary, rgba(60, 60, 67, 0.14));
+      --border-primary: var(--border, var(--color-border-primary, rgba(60, 60, 67, 0.14)));
       --border-secondary: var(--color-border-secondary, rgba(60, 60, 67, 0.08));
       --success: var(--color-text-success, #28a745);
       --danger: var(--color-text-danger, #ff3b30);
@@ -101,6 +104,24 @@
       --tnav-bar: rgba(60, 60, 67, 0.34);
       --tnav-bar-mid: rgba(60, 60, 67, 0.56);
       --tnav-bar-near: rgba(28, 28, 30, 0.88);
+    }
+
+    /* First-paint fallback: before the Sidecar preload pushes the host theme
+       variables (or when the host never reports one), follow the OS preference so
+       light-theme users never see a dark flash. An explicit data-theme="dark" wins. */
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) {
+        --bg-primary: var(--color-background-primary, #f2f2f7);
+        --bg-secondary: var(--color-background-secondary, #ffffff);
+        --text-primary: var(--color-text-primary, #1c1c1e);
+        --text-secondary: var(--color-text-secondary, rgba(60, 60, 67, 0.72));
+        --ios-hairline: rgba(60, 60, 67, 0.12);
+        --ios-card-bg: #ffffff;
+        --ios-sheet-bg: rgba(255, 255, 255, 0.97);
+        --ios-bar-bg: rgba(249, 249, 252, 0.9);
+        --ios-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
+        --ios-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.1), 0 2px 6px rgba(0, 0, 0, 0.05);
+      }
     }
 
     /* Engine accent follows the active provider; Antigravity's own light/dark theme is untouched. */
@@ -171,6 +192,154 @@
       min-height: 420px;
       position: relative;
       background: var(--bg-primary);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Zero-JS first-paint loading layer                                   */
+    /* Painted by the browser as soon as the HTML arrives, long before the */
+    /* inlined bundle parses. app.js only drives its fade-out lifecycle.    */
+    /* ------------------------------------------------------------------ */
+    .boot-loading {
+      position: fixed;
+      inset: 0;
+      z-index: 900;
+      background: var(--bg-primary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 1;
+      transition: opacity 0.22s ease;
+    }
+
+    .boot-loading.is-hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .boot-loading.is-gone {
+      display: none;
+    }
+
+    .boot-loading-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 9px;
+      min-width: 178px;
+      padding: 22px 30px 20px;
+      border-radius: 20px;
+      background: var(--ios-card-bg);
+      border: 0.5px solid var(--ios-hairline);
+      box-shadow: var(--ios-shadow-md), var(--ios-specular);
+      animation: bootCardIn 0.36s var(--ios-spring) both;
+    }
+
+    @keyframes bootCardIn {
+      from { opacity: 0; transform: translateY(6px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    .boot-loading-spinner {
+      position: relative;
+      width: 44px;
+      height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 2px;
+    }
+
+    .boot-loading-arc,
+    .boot-loading-arc-soft {
+      position: absolute;
+      border-radius: 50%;
+    }
+
+    .boot-loading-arc {
+      inset: 0;
+      border: 2px solid transparent;
+      border-top-color: var(--accent);
+      border-right-color: rgba(var(--accent-rgb), 0.42);
+      animation: bootSpin 0.9s linear infinite;
+    }
+
+    .boot-loading-arc-soft {
+      inset: 5px;
+      border: 2px solid transparent;
+      border-bottom-color: rgba(var(--accent-rgb), 0.34);
+      border-left-color: rgba(var(--accent-rgb), 0.14);
+      animation: bootSpin 1.4s linear infinite reverse;
+    }
+
+    @keyframes bootSpin {
+      to { transform: rotate(360deg); }
+    }
+
+    .boot-loading-mark {
+      position: relative;
+      z-index: 1;
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: -0.03em;
+      color: var(--accent);
+      text-shadow: 0 0 12px rgba(var(--accent-rgb), 0.42);
+    }
+
+    .boot-loading-brand {
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+    }
+
+    .boot-loading-text {
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--text-secondary);
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+      max-width: 220px;
+    }
+
+    .boot-retry-btn {
+      margin-top: 2px;
+      padding: 5.5px 14px;
+      border-radius: 999px;
+      border: 0.5px solid var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: var(--ios-specular);
+      transition: background 0.16s ease, transform 0.12s var(--ios-spring);
+    }
+
+    .boot-retry-btn:hover {
+      background: rgba(var(--accent-rgb), 0.26);
+    }
+
+    .boot-retry-btn:active {
+      transform: scale(0.95);
+    }
+
+    /* Failure state: freeze the spin and shift the halo to the danger tint. */
+    .boot-loading.has-error .boot-loading-arc {
+      border-top-color: var(--danger);
+      border-right-color: rgba(255, 69, 58, 0.4);
+      animation-play-state: paused;
+    }
+
+    .boot-loading.has-error .boot-loading-arc-soft {
+      border-bottom-color: rgba(255, 69, 58, 0.3);
+      border-left-color: rgba(255, 69, 58, 0.12);
+      animation-play-state: paused;
+    }
+
+    .boot-loading.has-error .boot-loading-mark {
+      color: var(--danger);
+      text-shadow: none;
     }
 
     @keyframes iosSheetIn {
@@ -3302,6 +3471,20 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Zero-JS boot layer: painted immediately, before the bundle below executes. -->
+  <div id="bootLoading" class="boot-loading" role="status" aria-live="polite">
+    <div class="boot-loading-card">
+      <div class="boot-loading-spinner" aria-hidden="true">
+        <span class="boot-loading-arc"></span>
+        <span class="boot-loading-arc-soft"></span>
+        <span class="boot-loading-mark">agy</span>
+      </div>
+      <div class="boot-loading-brand">agy-Claude/Codex</div>
+      <div id="bootLoadingText" class="boot-loading-text">正在连接面板...</div>
+      <button id="btnBootRetry" class="boot-retry-btn" type="button" style="display:none;">重新连接</button>
     </div>
   </div>
 
