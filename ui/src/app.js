@@ -248,6 +248,7 @@ const els = {
   timelineNavTooltip: document.getElementById('timelineNavTooltip'),
   timelineNavTipTitle: document.getElementById('timelineNavTipTitle'),
   timelineNavTipMeta: document.getElementById('timelineNavTipMeta'),
+  btnScrollBottom: document.getElementById('btnScrollBottom'),
   modelPopover: document.getElementById('modelPopover'),
   modelList: document.getElementById('modelList'),
   btnReloadModels: document.getElementById('btnReloadModels'),
@@ -427,15 +428,35 @@ function syncEffortLevels() {
 
 // Track user scroll position so auto-scroll doesn't fight manual reading
 let timelineNavScrollRaf = 0;
+
+function updateScrollToBottomBtn() {
+  const btn = els.btnScrollBottom;
+  if (!btn || !els.timeline) return;
+  const el = els.timeline;
+  const overflow = el.scrollHeight - el.clientHeight;
+  const dist = overflow - el.scrollTop;
+  const show = overflow > 24 && dist > 64;
+  btn.classList.toggle('visible', show);
+  btn.setAttribute('aria-hidden', show ? 'false' : 'true');
+}
+
 els.timeline.addEventListener('scroll', () => {
   const el = els.timeline;
   state.stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+  updateScrollToBottomBtn();
   if (!timelineNavScrollRaf) {
     timelineNavScrollRaf = requestAnimationFrame(() => {
       timelineNavScrollRaf = 0;
       updateActiveTimelineNavTick();
     });
   }
+});
+
+els.btnScrollBottom?.addEventListener('click', () => {
+  state.stickToBottom = true;
+  els.timeline.scrollTop = els.timeline.scrollHeight;
+  updateScrollToBottomBtn();
+  updateActiveTimelineNavTick();
 });
 
 // ---------------------------------------------------------------------------
@@ -1662,6 +1683,7 @@ function renderTimeline() {
       `;
     }
     renderTimelineNav();
+    updateScrollToBottomBtn();
     return;
   }
 
@@ -1981,6 +2003,7 @@ function renderTimeline() {
     els.timeline.scrollTop = els.timeline.scrollHeight;
   }
   renderTimelineNav();
+  updateScrollToBottomBtn();
 }
 
 // ---------------------------------------------------------------------------
@@ -2078,6 +2101,7 @@ function jumpToTimelineNavItem(item) {
   const top = Math.max(0, target.offsetTop - 12);
   els.timeline.scrollTop = top;
   updateActiveTimelineNavTick();
+  updateScrollToBottomBtn();
   target.classList.remove('tnav-flash');
   void target.offsetWidth;
   target.classList.add('tnav-flash');
@@ -3296,6 +3320,16 @@ if (promptResizeObserver && els.promptInput) {
   promptResizeObserver.observe(els.promptInput);
 }
 
+const timelineResizeObserver =
+  typeof ResizeObserver !== 'undefined' && els.timeline
+    ? new ResizeObserver(() => updateScrollToBottomBtn())
+    : null;
+if (timelineResizeObserver && els.timeline) {
+  timelineResizeObserver.observe(els.timeline);
+} else {
+  window.addEventListener('resize', updateScrollToBottomBtn);
+}
+
 els.promptInput.addEventListener('paste', (e) => {
   resetPromptHistoryNav();
   const files = e.clipboardData?.files;
@@ -3562,6 +3596,7 @@ async function boot() {
     disposed = true;
     uiAbort.abort();
     promptResizeObserver?.disconnect();
+    timelineResizeObserver?.disconnect();
     promptMeasureEl?.remove();
     promptMeasureEl = null;
     effortSlider?.destroy?.();
