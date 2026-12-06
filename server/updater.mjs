@@ -194,6 +194,17 @@ function runCommand(command, args, { cwd, timeoutMs = 30_000, env } = {}) {
   });
 }
 
+function hasEnvProxy() {
+  return Boolean(
+    process.env.HTTPS_PROXY ||
+      process.env.https_proxy ||
+      process.env.HTTP_PROXY ||
+      process.env.http_proxy ||
+      process.env.ALL_PROXY ||
+      process.env.all_proxy
+  );
+}
+
 async function detectGitConfiguredProxy() {
   for (const key of ['https.proxy', 'http.proxy']) {
     try {
@@ -233,46 +244,44 @@ async function curlFetchToFile(url, destPath, { timeoutMs = 30_000, headers = {}
 }
 
 async function httpGetJson(url, { timeoutMs = 12_000, headers = {} } = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let fetchErr = null;
-  try {
-    const res = await fetch(url, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        'User-Agent': 'agy-claude-codex-plugin',
-        ...headers,
-      },
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const err = new Error(`HTTP ${res.status}`);
-      err.status = res.status;
-      throw err;
+  const tryFetch = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 10_000));
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'agy-claude-codex-plugin',
+          ...headers,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
+      }
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
     }
-    return await res.json();
-  } catch (err) {
-    if (err?.status === 404) throw err;
-    fetchErr = err;
-  } finally {
-    clearTimeout(timer);
-  }
+  };
 
-  // Fallback to system curl (picks up env proxy / curlrc / git proxy)
-  const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
-  const baseArgs = [
-    '-fsSL',
-    '--max-time',
-    String(Math.max(5, Math.ceil(timeoutMs / 1000))),
-    '-A',
-    'agy-claude-codex-plugin',
-  ];
-  for (const [k, v] of Object.entries(headers || {})) {
-    baseArgs.push('-H', `${k}: ${v}`);
-  }
-
-  try {
+  const tryCurl = async () => {
+    const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
+    const baseArgs = [
+      '-fsSL',
+      '--connect-timeout',
+      '8',
+      '--max-time',
+      String(Math.max(5, Math.ceil(timeoutMs / 1000))),
+      '-A',
+      'agy-claude-codex-plugin',
+    ];
+    for (const [k, v] of Object.entries(headers || {})) {
+      baseArgs.push('-H', `${k}: ${v}`);
+    }
     const res = await runCommand(curlBin, [...baseArgs, url], { timeoutMs: timeoutMs + 5000 });
     if (res.code === 0 && res.stdout.trim()) {
       return JSON.parse(res.stdout);
@@ -296,51 +305,84 @@ async function httpGetJson(url, { timeoutMs = 12_000, headers = {} } = {}) {
         throw e404;
       }
     }
-    throw new Error((res.stderr || fetchErr?.message || '网络请求失败').trim());
+    throw new Error((res.stderr || '网络请求失败').trim());
+  };
+
+  const first = hasEnvProxy() ? tryCurl : tryFetch;
+  const second = hasEnvProxy() ? tryFetch : tryCurl;
+  let firstErr = null;
+  try {
+    return await first();
   } catch (err) {
     if (err?.status === 404) throw err;
-    throw new Error(err?.message || fetchErr?.message || '网络请求失败');
+    firstErr = err;
+  }
+  try {
+    return await second();
+  } catch (err) {
+    if (err?.status === 404) throw err;
+    throw new Error(err?.message || firstErr?.message || '网络请求失败');
   }
 }
 
 async function downloadUrlToFile(url, destPath, { timeoutMs = 90_000 } = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let fetchErr = null;
-  try {
-    const res = await fetch(url, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: { 'User-Agent': 'agy-claude-codex-plugin' },
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const err = new Error(`下载 Release 失败 (HTTP ${res.status})`);
-      err.status = res.status;
-      throw err;
+  const tryFetch = async () => {
+    const controller = new AbortController();
+    // Fast header timeout (10s) so blackholed direct connections fall back to curl quickly;
+    // once headers arrive, extend to full download timeout.
+    let timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: { 'User-Agent': 'agy-claude-codex-plugin' },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+      if (!res.ok) {
+        const err = new Error(`下载 Release 失败 (HTTP ${res.status})`);
+        err.status = res.status;
+        throw err;
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      fs.writeFileSync(destPath, buf);
+    } finally {
+      clearTimeout(timer);
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    fs.writeFileSync(destPath, buf);
+  };
+
+  const tryCurl = async () => {
+    try {
+      await curlFetchToFile(url, destPath, { timeoutMs });
+      return;
+    } catch (curlErr) {
+      if (curlErr?.status === 404) throw curlErr;
+      const gitProxy = await detectGitConfiguredProxy();
+      if (gitProxy) {
+        await curlFetchToFile(url, destPath, { timeoutMs, proxy: gitProxy });
+        return;
+      }
+      throw curlErr;
+    }
+  };
+
+  const first = hasEnvProxy() ? tryCurl : tryFetch;
+  const second = hasEnvProxy() ? tryFetch : tryCurl;
+  let firstErr = null;
+  try {
+    await first();
     return;
   } catch (err) {
     if (err?.status === 404) throw err;
-    fetchErr = err;
-  } finally {
-    clearTimeout(timer);
+    firstErr = err;
   }
-
   try {
-    await curlFetchToFile(url, destPath, { timeoutMs });
-    return;
-  } catch (curlErr) {
-    if (curlErr?.status === 404) throw curlErr;
-    const gitProxy = await detectGitConfiguredProxy();
-    if (gitProxy) {
-      await curlFetchToFile(url, destPath, { timeoutMs, proxy: gitProxy });
-      return;
-    }
+    await second();
+  } catch (err) {
+    if (err?.status === 404) throw err;
     throw new Error(
-      `下载 Release 失败: ${curlErr?.message || fetchErr?.message || '网络连接失败'}`
+      `下载 Release 失败: ${err?.message || firstErr?.message || '网络连接失败'}`
     );
   }
 }
