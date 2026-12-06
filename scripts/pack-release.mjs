@@ -92,7 +92,7 @@ const shortSha = commitSha ? commitSha.slice(0, 7) : 'unknown';
 const logRaw = runGit(['log', '-1', '--format=%s%n%cI']);
 const [commitMessage = '', commitDate = ''] = logRaw.split(/\r?\n/);
 const publishedAt = new Date().toISOString();
-const tag = process.env.RELEASE_TAG || 'latest';
+const tag = process.env.RELEASE_TAG || `main-${shortSha}`;
 
 // Validate built artifacts exist before packaging
 for (const req of FINGERPRINT_FILES) {

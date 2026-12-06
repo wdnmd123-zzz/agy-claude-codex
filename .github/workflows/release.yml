@@ -37,21 +37,20 @@ jobs:
           node --check sidecars/agy_claude_codex/server.mjs
 
       - name: Package Release Assets
-        run: node scripts/pack-release.mjs
-
-      - name: Update rolling latest tag
+        env:
+          RELEASE_TAG: main-${{ github.sha }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -f latest "$GITHUB_SHA"
-          git push -f origin refs/tags/latest
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          export RELEASE_TAG="main-${SHORT_SHA}"
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          node scripts/pack-release.mjs
 
-      - name: Create or update GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="latest"
-          TITLE="$(node -e "const m=JSON.parse(require('fs').readFileSync('release-out/release-manifest.json','utf8')); console.log('v'+m.version+' (main @ '+m.shortSha+')')")"
+          TAG="${RELEASE_TAG}"
+          TITLE="$(node -e "const m=JSON.parse(require('fs').readFileSync('release-out/release-manifest.json','utf8')); console.log('v'+m.version+' ('+m.tag+')')")"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" \
               --title "$TITLE" \
@@ -67,7 +66,20 @@ jobs:
               release-out/agy-claude-codex.tar.gz \
               release-out/agy-claude-codex.zip \
               release-out/release-manifest.json \
+              --target "$GITHUB_SHA" \
               --title "$TITLE" \
               --notes-file release-out/RELEASE_NOTES.md \
               --latest
           fi
+
+      - name: Clean up legacy rolling tag and keep latest 10 releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "latest" >/dev/null 2>&1; then
+            gh release delete "latest" --yes --cleanup-tag || true
+          fi
+          OLD_TAGS="$(gh release list --limit 30 --json tagName,createdAt --jq '[.[] | select(.tagName | startswith("main-"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName')"
+          for t in $OLD_TAGS; do
+            gh release delete "$t" --yes --cleanup-tag || true
+          done

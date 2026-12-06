@@ -569,6 +569,10 @@ export async function fetchLatestRelease(meta) {
         ? data.sha256.trim().toLowerCase()
         : '';
     const releaseKey = commitSha || sha256 || `${tag}:${publishedAt}`;
+    const downloadUrl =
+      tag && tag !== 'latest'
+        ? `${meta.githubUrl}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`
+        : `${meta.githubUrl}/releases/latest/download/${encodeURIComponent(assetName)}`;
     return {
       source: 'release-manifest',
       tag,
@@ -578,9 +582,9 @@ export async function fetchLatestRelease(meta) {
       commitMessage: typeof data?.commitMessage === 'string' ? data.commitMessage : '',
       commitDate: typeof data?.commitDate === 'string' ? data.commitDate : '',
       publishedAt,
-      releaseUrl,
+      releaseUrl: tag && tag !== 'latest' ? `${meta.githubUrl}/releases/tag/${encodeURIComponent(tag)}` : releaseUrl,
       assetName,
-      downloadUrl: `${meta.githubUrl}/releases/latest/download/${encodeURIComponent(assetName)}`,
+      downloadUrl,
       sha256,
       releaseKey,
       fileHashes: data?.fileHashes && typeof data.fileHashes === 'object' ? data.fileHashes : null,
