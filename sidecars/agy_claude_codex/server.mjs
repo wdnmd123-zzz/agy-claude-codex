@@ -75,6 +75,8 @@ async function startServer() {
     watchedFiles: [
       __filename,
       path.join(PLUGIN_ROOT, 'server', 'core.mjs'),
+      path.join(PLUGIN_ROOT, 'server', 'updater.mjs'),
+      path.join(PLUGIN_ROOT, 'server', 'dist', 'index.mjs'),
       path.join(PLUGIN_ROOT, 'ui', 'dist', 'app.html'),
     ],
   });
@@ -122,6 +124,20 @@ async function startServer() {
           };
         }
         setTimeout(() => process.exit(0), 350);
+        return result;
+      }
+
+      if (name === 'app_apply_plugin_update') {
+        const result = await engine.handleToolCall(name, args, callOptions);
+        if (!result?.isError && result?.structuredContent?.requiresRestart) {
+          const restart = engine.requestHostRefresh(120);
+          result.structuredContent = {
+            ...(result.structuredContent || {}),
+            restart,
+            restarting: true,
+          };
+          setTimeout(() => process.exit(0), 350);
+        }
         return result;
       }
 

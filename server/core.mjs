@@ -20,6 +20,14 @@ import {
   findCodexExecutable,
   readCodexUserSettings,
 } from './providers/codex.mjs';
+import {
+  applyPluginUpdate,
+  checkPluginUpdate,
+  isAllowedGithubUrl,
+  openExternalUrl,
+  readPluginMeta,
+  readStoredUpdateMeta,
+} from './updater.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1396,6 +1404,7 @@ export function createRunnerEngine(options = {}) {
   const uiHtmlFallbackPath = path.join(pluginRoot, 'ui', 'dist', 'app.html');
   const defaultWatchedFiles = [
     path.join(pluginRoot, 'server', 'core.mjs'),
+    path.join(pluginRoot, 'server', 'updater.mjs'),
     path.join(pluginRoot, 'server', 'dist', 'index.mjs'),
     uiHtmlFallbackPath,
   ];
@@ -1446,17 +1455,27 @@ export function createRunnerEngine(options = {}) {
     );
   }
 
+  let lastUpdateCheck = null;
+
   function getPluginStatus() {
     const changed = WATCHED_PLUGIN_FILES.filter(
       (p) => fileMtime(p) > (loadedFileMtimes.get(p) || 0)
     );
     const uiMtime = fileMtime(uiHtmlFallbackPath);
+    const meta = readPluginMeta(pluginRoot);
+    const storedUpdate = readStoredUpdateMeta(pluginRoot);
     return {
       pid: process.pid,
-      version: readPluginVersion(),
+      version: meta.version || readPluginVersion(),
+      githubUrl: meta.githubUrl,
+      updateBranch: meta.branch,
+      localCommit: storedUpdate?.commitSha || lastUpdateCheck?.localCommit || null,
+      localShortCommit: storedUpdate?.shortSha || lastUpdateCheck?.localShortCommit || null,
+      localUpdatedAt: storedUpdate?.updatedAt || lastUpdateCheck?.localUpdatedAt || null,
+      lastUpdateCheck,
       serverName: hostServerName(),
       startedAt: PLUGIN_STARTED_AT,
-      serverCodeChanged: changed.some((p) => /(?:core|index|server)\.mjs$/i.test(p)),
+      serverCodeChanged: changed.some((p) => /\.mjs$/i.test(p)),
       uiChanged: changed.some((p) => p.endsWith('app.html')),
       uiMtime,
       activeRuns: activeChildren.size,
@@ -1963,6 +1982,89 @@ export function createRunnerEngine(options = {}) {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: { status },
       };
+    }
+
+    if (tool === 'app_open_external_url') {
+      const meta = readPluginMeta(pluginRoot);
+      const targetUrl =
+        typeof args.url === 'string' && args.url.trim() ? args.url.trim() : meta.githubUrl;
+      if (!isAllowedGithubUrl(targetUrl, meta)) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '仅允许打开当前插件对应的 GitHub 仓库地址' }],
+        };
+      }
+      try {
+        await openExternalUrl(targetUrl);
+        return {
+          content: [{ type: 'text', text: targetUrl }],
+          structuredContent: { ok: true, url: targetUrl },
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `打开浏览器失败: ${err?.message || err}` }],
+        };
+      }
+    }
+
+    if (tool === 'app_check_plugin_update') {
+      try {
+        const update = await checkPluginUpdate(pluginRoot);
+        lastUpdateCheck = update;
+        return {
+          content: [{ type: 'text', text: update.status }],
+          structuredContent: { update, status: getPluginStatus() },
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `检查更新失败: ${err?.message || err}` }],
+        };
+      }
+    }
+
+    if (tool === 'app_apply_plugin_update') {
+      try {
+        const result = await applyPluginUpdate({
+          pluginRoot,
+          dataDir,
+          force: Boolean(args.force),
+        });
+        if (result.afterCommit) {
+          lastUpdateCheck = {
+            checkedAt: Date.now(),
+            branch: result.branch,
+            githubUrl: result.githubUrl,
+            version: result.version,
+            mode: result.mode,
+            localBranch: result.branch,
+            dirty: false,
+            localCommit: result.afterCommit,
+            localShortCommit: result.shortCommit,
+            localUpdatedAt: Date.now(),
+            remoteCommit: result.afterCommit,
+            remoteShortCommit: result.shortCommit,
+            remoteMessage: result.commitMessage,
+            remoteDate: result.commitDate,
+            remoteCommitUrl: `${result.githubUrl}/commit/${result.afterCommit}`,
+            status: 'up-to-date',
+            hasUpdate: false,
+          };
+        }
+        return {
+          content: [{ type: 'text', text: result.updated ? 'updated' : 'up-to-date' }],
+          structuredContent: {
+            ...result,
+            status: getPluginStatus(),
+          },
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `更新插件失败: ${err?.message || err}` }],
+        };
+      }
     }
 
     if (tool === 'app_refresh_plugin') {
