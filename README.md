@@ -30,6 +30,7 @@ Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件**
 - **内置双协作 Skill**：
   - `/useClaude`：规划 → 通过插件派发给 Claude Code → 侧边栏实时直播 → 独立校验验收 → 失败自动带 `sessionId` 续聊返工；
   - `/useCodex`：同样的闭环，执行者为 OpenAI Codex。
+- **GitHub 入口与一键跟随更新**：设置抽屉顶栏提供 GitHub 仓库直达图标，底部支持检查远程 `main` 分支最新提交并一键更新、自动校验且热重启插件服务。
 
 ---
 
@@ -74,10 +75,10 @@ codex --version    # Codex 引擎需要（可选，可不在 PATH，见下方说
 **2. 获取源码**：把仓库克隆到一个**临时目录**（不要克隆到插件目录里），位置由你的环境规则决定，下文以 `<CLONE_DIR>` 表示。
 
 ```bash
-git clone --depth 1 https://github.com/wdnmd123-zzz/agy-plugin.git <CLONE_DIR>
+git clone --depth 1 https://github.com/wdnmd123-zzz/agy-claude-codex.git <CLONE_DIR>
 ```
 
-**3. 复制插件**：清空目标目录内容后再把源码目录内容直接复制进去（Windows 下运行中的 MCP 进程可能占用 `<PLUGIN_DIR>` 本身作为 `cwd`，直接删内容并用 `\*` 复制可避免目录被占用报错或意外多嵌套一层 `agy-claude-codex\`）。复制后 `<PLUGIN_DIR>\plugin.json` 必须直接存在。
+**3. 复制插件**：清空目标目录内容后再把源码目录内容（不含 `.git`）直接复制进去（Windows 下运行中的 MCP 进程可能占用 `<PLUGIN_DIR>` 本身作为 `cwd`，直接删内容再复制可避免目录被占用报错或意外多嵌套一层 `agy-claude-codex\`）。复制后 `<PLUGIN_DIR>\plugin.json` 必须直接存在。
 
 Windows (PowerShell)：
 
@@ -85,7 +86,7 @@ Windows (PowerShell)：
 $dst = "$env:USERPROFILE\.gemini\config\plugins\agy-claude-codex"
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
 Get-ChildItem -Path $dst -Force | Remove-Item -Recurse -Force
-Copy-Item -Recurse -Force "<CLONE_DIR>\agy-claude-codex\*" $dst
+Get-ChildItem -Path "<CLONE_DIR>" -Force | Where-Object { $_.Name -ne '.git' } | Copy-Item -Recurse -Force -Destination $dst
 ```
 
 macOS / Linux：
@@ -94,7 +95,8 @@ macOS / Linux：
 dst=~/.gemini/config/plugins/agy-claude-codex
 mkdir -p "$dst"
 rm -rf "$dst"/*
-cp -R "<CLONE_DIR>/agy-claude-codex/." "$dst/"
+cp -R "<CLONE_DIR>/." "$dst/"
+rm -rf "$dst/.git"
 ```
 
 **4. 验证安装**（全部通过才算成功）：
@@ -229,4 +231,4 @@ npm run build:server  # 仅将 server/index.mjs + server/core.mjs + providers �
 
 ## License
 
-[MIT](../LICENSE)
+[MIT](./LICENSE)

@@ -5,7 +5,7 @@ import path from 'node:path';
 
 export const UPDATE_BRANCH = 'main';
 const DEFAULT_OWNER = 'wdnmd123-zzz';
-const DEFAULT_REPO = 'agy-plugin';
+const DEFAULT_REPO = 'agy-claude-codex';
 const DEFAULT_PLUGIN_SUBDIR = 'agy-claude-codex';
 const UPDATE_META_FILENAME = '.agy-update-meta.json';
 const REQUIRED_PLUGIN_FILES = [
@@ -471,12 +471,12 @@ function listRelativeFiles(rootDir, relBase = '') {
 }
 
 function locateSourcePluginDir(treeDir, expectedSubdir) {
+  if (fs.existsSync(path.join(treeDir, 'plugin.json'))) {
+    return treeDir;
+  }
   const nested = path.join(treeDir, expectedSubdir || DEFAULT_PLUGIN_SUBDIR);
   if (fs.existsSync(path.join(nested, 'plugin.json'))) {
     return nested;
-  }
-  if (fs.existsSync(path.join(treeDir, 'plugin.json'))) {
-    return treeDir;
   }
   return null;
 }
@@ -714,7 +714,7 @@ export function applyPluginUpdate({ pluginRoot, dataDir, force = false }) {
       const downloaded = await downloadMainToStaging(meta, stagingDir);
       const srcPluginDir = locateSourcePluginDir(downloaded.treeDir, meta.name);
       if (!srcPluginDir) {
-        throw new Error(`远程 ${meta.branch} 分支中未找到插件目录 (${meta.name}/plugin.json)`);
+        throw new Error(`远程 ${meta.branch} 分支中未找到插件清单 (plugin.json)`);
       }
       await validatePluginDir(srcPluginDir);
 

@@ -1254,7 +1254,7 @@ function isUiOutdated(s) {
   return Boolean(s && state.uiMtimeAtLoad && s.uiMtime && s.uiMtime !== state.uiMtimeAtLoad);
 }
 
-const DEFAULT_GITHUB_URL = 'https://github.com/wdnmd123-zzz/agy-plugin';
+const DEFAULT_GITHUB_URL = 'https://github.com/wdnmd123-zzz/agy-claude-codex';
 const AUTO_UPDATE_CHECK_TTL_MS = 10 * 60 * 1000;
 
 function formatCommitDate(isoStr) {
