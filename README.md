@@ -65,20 +65,22 @@ Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件**
 
 ```bash
 node -v        # 必须 >= 20
-git --version
+tar --version  # Windows 10/11、macOS、Linux 均自带
 claude --version   # Claude Code 引擎需要（可选）
 codex --version    # Codex 引擎需要（可选，可不在 PATH，见下方说明）
 ```
 
-`claude` 和 `codex` 至少要装一个；两个都没有时，插件能装上但无法执行任务。
+`claude` 和 `codex` 至少要装一个；两个都没有时，插件能装上但无法执行任务。安装全程直接拉取 GitHub Release 预构建包，**无需安装 `git` 或执行 `npm install`**。
 
-**2. 获取源码**：把仓库克隆到一个**临时目录**（不要克隆到插件目录里），位置由你的环境规则决定，下文以 `<CLONE_DIR>` 表示。
+**2. 下载最新 Release 安装包**：把最新 Release 压缩包下载到一个**临时路径**（不要直接下载到插件目录里），位置由你的环境规则决定，下文以 `<ARCHIVE_PATH>` 表示（如 `.../agy-claude-codex.tar.gz`）。
 
 ```bash
-git clone --depth 1 https://github.com/wdnmd123-zzz/agy-claude-codex.git <CLONE_DIR>
+curl -fsSL -o "<ARCHIVE_PATH>" https://github.com/wdnmd123-zzz/agy-claude-codex/releases/latest/download/agy-claude-codex.tar.gz
 ```
 
-**3. 复制插件**：清空目标目录内容后再把源码目录内容（不含 `.git`）直接复制进去（Windows 下运行中的 MCP 进程可能占用 `<PLUGIN_DIR>` 本身作为 `cwd`，直接删内容再复制可避免目录被占用报错或意外多嵌套一层 `agy-claude-codex\`）。复制后 `<PLUGIN_DIR>\plugin.json` 必须直接存在。
+> 手动安装也可前往 [GitHub Releases](https://github.com/wdnmd123-zzz/agy-claude-codex/releases/latest) 直接下载 `agy-claude-codex.tar.gz` 或 `agy-claude-codex.zip`。
+
+**3. 解压安装到插件目录**：清空目标目录内容后再把 Release 压缩包直接解压进去（Release 包根目录直接是插件文件并内置版本记录，不含 `.git` / `.github`；Windows 下运行中的 MCP 进程可能占用 `<PLUGIN_DIR>` 本身作为 `cwd`，直接删内容再解压可避免目录被占用报错或意外多嵌套一层目录）。解压后 `<PLUGIN_DIR>\plugin.json` 必须直接存在。
 
 Windows (PowerShell)：
 
@@ -86,7 +88,7 @@ Windows (PowerShell)：
 $dst = "$env:USERPROFILE\.gemini\config\plugins\agy-claude-codex"
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
 Get-ChildItem -Path $dst -Force | Remove-Item -Recurse -Force
-Get-ChildItem -Path "<CLONE_DIR>" -Force | Where-Object { $_.Name -ne '.git' } | Copy-Item -Recurse -Force -Destination $dst
+tar -xzf "<ARCHIVE_PATH>" -C $dst
 ```
 
 macOS / Linux：
@@ -94,19 +96,18 @@ macOS / Linux：
 ```bash
 dst=~/.gemini/config/plugins/agy-claude-codex
 mkdir -p "$dst"
-rm -rf "$dst"/*
-cp -R "<CLONE_DIR>/." "$dst/"
-rm -rf "$dst/.git"
+rm -rf "$dst"/* "$dst"/.[!.]* 2>/dev/null || true
+tar -xzf "<ARCHIVE_PATH>" -C "$dst"
 ```
 
 **4. 验证安装**（全部通过才算成功）：
 
 ```bash
 cd <PLUGIN_DIR>
-node --check server/dist/index.mjs && echo "server bundle ok"
+node --check server/dist/index.mjs && node --check server/updater.mjs && echo "server bundle ok"
 ```
 
-同时确认这些文件存在：`plugin.json`、`mcp_config.json`、`hooks.json`、`server/dist/index.mjs`、`ui/dist/app.html`、`sidecars/agy_claude_codex/sidecar.json`、`sidecars/agy_claude_codex/server.mjs`、`skills/useClaude/SKILL.md`、`skills/useCodex/SKILL.md`。
+同时确认这些文件存在：`plugin.json`、`mcp_config.json`、`hooks.json`、`server/updater.mjs`、`server/dist/index.mjs`、`ui/dist/app.html`、`sidecars/agy_claude_codex/sidecar.json`、`sidecars/agy_claude_codex/server.mjs`、`skills/useClaude/SKILL.md`、`skills/useCodex/SKILL.md`。
 
 **5. 触发 Antigravity 热加载（区分 Antigravity 内 / 外部终端）**：
 
@@ -180,7 +181,7 @@ fi
 | 缺少 `server/dist/index.mjs` | 说明使用了未构建的源码目录；在插件目录执行 `npm install && npm run build` 即可生成 |
 | 面板提示找不到 Codex | `codex` 不在 `PATH` 时，设置环境变量 `AGY_CODEX_BIN` 指向 `codex` 可执行文件；插件也会自动扫描 VS Code 系扩展目录里的 `openai.chatgpt-*` 内置二进制 |
 | 面板提示找不到 Claude | 确认终端里 `claude --version` 可用，并已登录 |
-| 升级 / 卸载重装插件 | 重新执行步骤 2–5 即可（步骤 3 会清空旧文件后覆盖）；任务历史、上传附件与双引擎配置持久化保存在 `~/.gemini/config/agy-claude-codex/`（不在插件目录或宿主 `plugin_data` 内），卸载重装或覆盖升级均不会丢失（从旧版升级首次启动时会自动迁移原有 `plugin_data` 记录） |
+| 升级 / 卸载重装插件 | **升级**：直接在面板右上角 **⚙ 设置 → 检查更新 / 立即更新** 即可自动下载最新 GitHub Release、校验 SHA-256 并热重启应用；**重装**：重新执行步骤 2–5 即可。任务历史、上传附件与双引擎配置持久化保存在 `~/.gemini/config/agy-claude-codex/`（不在插件目录或宿主 `plugin_data` 内），升级或卸载重装均不会丢失（从旧版升级首次启动时会自动迁移原有 `plugin_data` 记录） |
 
 ---
 
@@ -195,7 +196,7 @@ fi
 | `codex_get_config` | 模型 | 读取 Codex 引擎当前面板设置与可用模型 |
 | `codex_start_task` | 模型 | 派发任务给 Codex（自动切到 Codex 引擎） |
 | `codex_wait_task` / `codex_stop_task` | 模型 | 分段等待 / 停止 Codex 任务 |
-| `app_*` | 仅面板 | 面板内部使用的状态读取、配置保存、目录选择、上传、Skill 列表、插件刷新等 |
+| `app_*` | 仅面板 | 面板内部使用的状态读取、配置保存、目录选择、上传、Skill 列表、插件刷新、GitHub 跳转与 Release 检查/更新等 |
 
 MCP Server 名称为 `agy-claude-codex_runner`（宿主命名空间 `agy-claude-codex_runner`）。
 
