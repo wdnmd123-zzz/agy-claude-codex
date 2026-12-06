@@ -3,10 +3,18 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- Follow the system/host preference before any JS runs, so the first paint
+       never declares the wrong used color-scheme. app.js pins it per theme later. -->
+  <meta name="color-scheme" content="light dark" />
   <title>agy-Claude/Codex</title>
   <script src="/preload.js"></script>
   <style>
     :root {
+      /* Must match the host parent document's used color-scheme. A mismatch makes
+         Chromium paint an opaque Canvas behind the iframe (white for light),
+         which kills the wallpaper transparency and hides light-on-dark text. */
+      color-scheme: dark;
+
       /* Sidecar preload pushes --background/--foreground/--card/--muted-foreground/
          --border from the host theme; the legacy MCP App tokens remain as fallbacks. */
       --bg-primary: var(--background, var(--color-background-primary, #0f1014));
@@ -37,32 +45,39 @@
       --font-sans: var(--font-family, -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif);
       --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 
-      /* iOS 18 Material & Surface Tokens (Dark default) */
-      --ios-bar-bg: rgba(22, 22, 27, 0.88);
-      --ios-sheet-bg: rgba(28, 28, 34, 0.96);
-      --ios-card-bg: rgba(34, 34, 41, 0.88);
-      --ios-card-hover: rgba(48, 48, 58, 0.84);
+      /* iOS 18 Material & Surface Tokens (Dark default). Wallpaper-transparent
+         surfaces stay deliberately restrained: enough tint to keep text legible
+         over any wallpaper, thin enough that the host backdrop still reads. */
+      --ios-bar-bg: rgba(22, 22, 27, 0.56);
+      --ios-sheet-bg: rgba(28, 28, 34, 0.86);
+      --ios-card-bg: rgba(34, 34, 41, 0.66);
+      --ios-card-hover: rgba(48, 48, 58, 0.76);
       --ios-fill-secondary: rgba(120, 120, 128, 0.24);
       --ios-fill-tertiary: rgba(120, 120, 128, 0.16);
       --ios-fill-quaternary: rgba(120, 120, 128, 0.1);
       --ios-hairline: rgba(255, 255, 255, 0.1);
       --ios-hairline-soft: rgba(255, 255, 255, 0.06);
       --ios-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
-      --ios-seg-active-bg: rgba(62, 62, 72, 0.92);
+      --ios-seg-active-bg: rgba(62, 62, 72, 0.82);
       --ios-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.24);
       --ios-shadow-md: 0 10px 30px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.28);
       --ios-shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.54), 0 2px 8px rgba(0, 0, 0, 0.32);
       --ios-switch-off: rgba(120, 120, 128, 0.36);
       --ios-switch-on: #30d158;
       --ios-toast-bg: rgba(32, 32, 38, 0.92);
-      --ios-code-bg: rgba(12, 12, 16, 0.58);
+      --ios-code-bg: rgba(12, 12, 16, 0.48);
       --ios-spring: cubic-bezier(0.22, 1, 0.36, 1);
       --tnav-bar: rgba(235, 235, 245, 0.46);
       --tnav-bar-mid: rgba(235, 235, 245, 0.68);
       --tnav-bar-near: rgba(255, 255, 255, 0.94);
     }
 
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+    }
+
     :root[data-theme="light"] {
+      color-scheme: light;
       --bg-primary: var(--background, var(--color-background-primary, #f2f2f7));
       --bg-secondary: var(--card, var(--color-background-secondary, #ffffff));
       --bg-tertiary: var(--color-background-tertiary, #e5e5ea);
@@ -83,45 +98,58 @@
       --ultracode-border: rgba(135, 0, 255, 0.34);
       --ultracode-glow: rgba(135, 0, 255, 0.32);
 
-      --ios-bar-bg: rgba(249, 249, 252, 0.9);
-      --ios-sheet-bg: rgba(255, 255, 255, 0.97);
-      --ios-card-bg: #ffffff;
-      --ios-card-hover: rgba(242, 242, 247, 0.92);
+      --ios-bar-bg: rgba(255, 255, 255, 0.54);
+      --ios-sheet-bg: rgba(255, 255, 255, 0.86);
+      --ios-card-bg: rgba(255, 255, 255, 0.68);
+      --ios-card-hover: rgba(255, 255, 255, 0.82);
       --ios-fill-secondary: rgba(120, 120, 128, 0.14);
       --ios-fill-tertiary: rgba(118, 118, 128, 0.1);
       --ios-fill-quaternary: rgba(116, 116, 128, 0.06);
       --ios-hairline: rgba(60, 60, 67, 0.12);
       --ios-hairline-soft: rgba(60, 60, 67, 0.07);
       --ios-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
-      --ios-seg-active-bg: #ffffff;
+      --ios-seg-active-bg: rgba(255, 255, 255, 0.84);
       --ios-shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.06), 0 0.5px 1px rgba(0, 0, 0, 0.04);
       --ios-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.1), 0 2px 6px rgba(0, 0, 0, 0.05);
       --ios-shadow-lg: 0 16px 44px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06);
       --ios-switch-off: rgba(120, 120, 128, 0.26);
       --ios-switch-on: #34c759;
       --ios-toast-bg: rgba(28, 28, 30, 0.88);
-      --ios-code-bg: rgba(242, 242, 247, 0.86);
+      --ios-code-bg: rgba(242, 242, 247, 0.68);
       --tnav-bar: rgba(60, 60, 67, 0.34);
       --tnav-bar-mid: rgba(60, 60, 67, 0.56);
       --tnav-bar-near: rgba(28, 28, 30, 0.88);
     }
 
-    /* First-paint fallback: before the Sidecar preload pushes the host theme
-       variables (or when the host never reports one), follow the OS preference so
-       light-theme users never see a dark flash. An explicit data-theme="dark" wins. */
+    /* First-paint fallback: only before app.js sets data-theme (or when the host
+       never reports one), follow the OS preference so light-theme users never see
+       a dark flash. It must never override an explicit data-theme="light", which
+       carries the host's own --background value. */
     @media (prefers-color-scheme: light) {
-      :root:not([data-theme="dark"]) {
-        --bg-primary: var(--color-background-primary, #f2f2f7);
-        --bg-secondary: var(--color-background-secondary, #ffffff);
-        --text-primary: var(--color-text-primary, #1c1c1e);
-        --text-secondary: var(--color-text-secondary, rgba(60, 60, 67, 0.72));
+      :root:not([data-theme]) {
+        color-scheme: light;
+        --bg-primary: var(--background, var(--color-background-primary, #f2f2f7));
+        --bg-secondary: var(--card, var(--color-background-secondary, #ffffff));
+        --text-primary: var(--foreground, var(--color-text-primary, #1c1c1e));
+        --text-secondary: var(--muted-foreground, var(--color-text-secondary, rgba(60, 60, 67, 0.72)));
+        --border-primary: var(--border, var(--color-border-primary, rgba(60, 60, 67, 0.14)));
         --ios-hairline: rgba(60, 60, 67, 0.12);
-        --ios-card-bg: #ffffff;
-        --ios-sheet-bg: rgba(255, 255, 255, 0.97);
-        --ios-bar-bg: rgba(249, 249, 252, 0.9);
         --ios-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
         --ios-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.1), 0 2px 6px rgba(0, 0, 0, 0.05);
+        --ios-bar-bg: rgba(255, 255, 255, 0.54);
+        --ios-sheet-bg: rgba(255, 255, 255, 0.86);
+        --ios-card-bg: rgba(255, 255, 255, 0.68);
+        --ios-card-hover: rgba(255, 255, 255, 0.82);
+        --ios-seg-active-bg: rgba(255, 255, 255, 0.84);
+        --ios-code-bg: rgba(242, 242, 247, 0.68);
       }
+    }
+
+    /* The wallpaper host can zero out --border (borderGlow: 0). Fall back to the
+       theme hairline so panel edges never vanish. Placed after both theme blocks
+       so it wins at equal specificity. */
+    :root[data-host-border-clear="true"] {
+      --border-primary: var(--ios-hairline);
     }
 
     /* Engine accent follows the active provider; Antigravity's own light/dark theme is untouched. */
@@ -185,12 +213,37 @@
       text-rendering: optimizeLegibility;
     }
 
+    /* Embedded in Antigravity: stay fully transparent so the host panel surface
+       (wallpaper frosted glass, or its native solid background) shows through.
+       preload.js writes an inline body background, hence !important.
+
+       Transparency only works when this document's used color-scheme matches the
+       host parent's (dark → dark, light → light): on a mismatch Chromium forces an
+       opaque Canvas behind the iframe (white for light), covering the wallpaper
+       and swallowing light text. app.js keeps root.style.colorScheme in lockstep
+       with data-theme; the :root rules above cover the pre-JS first paint. */
+    html:not([data-standalone="true"]),
+    html:not([data-standalone="true"]) body {
+      background: transparent !important;
+    }
+
     .app-shell {
       display: flex;
       flex-direction: column;
       height: 100vh;
       min-height: 420px;
       position: relative;
+      background: transparent;
+    }
+
+    /* Opened directly in a browser (window.parent === window): restore a solid
+       native surface instead of showing the browser's blank page behind. */
+    :root[data-standalone="true"],
+    :root[data-standalone="true"] body {
+      background: var(--bg-primary);
+    }
+
+    :root[data-standalone="true"] .app-shell {
       background: var(--bg-primary);
     }
 
@@ -203,12 +256,26 @@
       position: fixed;
       inset: 0;
       z-index: 900;
-      background: var(--bg-primary);
+      /* A gentle translucent veil, never an opaque slab: the wallpaper stays
+         visible even during boot / reconnect. */
+      background: rgba(15, 16, 20, 0.30);
+      -webkit-backdrop-filter: blur(8px);
+      backdrop-filter: blur(8px);
       display: flex;
       align-items: center;
       justify-content: center;
       opacity: 1;
       transition: opacity 0.22s ease;
+    }
+
+    :root[data-theme="light"] .boot-loading {
+      background: rgba(242, 242, 247, 0.28);
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme]) .boot-loading {
+        background: rgba(242, 242, 247, 0.28);
+      }
     }
 
     .boot-loading.is-hidden {
@@ -229,6 +296,8 @@
       padding: 22px 30px 20px;
       border-radius: 20px;
       background: var(--ios-card-bg);
+      backdrop-filter: blur(12px) saturate(150%);
+      -webkit-backdrop-filter: blur(12px) saturate(150%);
       border: 0.5px solid var(--ios-hairline);
       box-shadow: var(--ios-shadow-md), var(--ios-specular);
       animation: bootCardIn 0.36s var(--ios-spring) both;
@@ -1898,6 +1967,8 @@
     .prompt-card {
       position: relative;
       background: var(--ios-card-bg);
+      backdrop-filter: blur(12px) saturate(150%);
+      -webkit-backdrop-filter: blur(12px) saturate(150%);
       border: 0.5px solid var(--ios-hairline);
       border-radius: 15px;
       padding: 11px 13px 11px 16px;
@@ -2227,7 +2298,8 @@
     .composer-wrap {
       padding: 8px 10px 11px;
       border-top: 0.5px solid var(--ios-hairline-soft);
-      background: var(--bg-primary);
+      /* Transparent: the composer box floats over the host wallpaper directly. */
+      background: transparent;
       position: relative;
       z-index: 50;
       flex-shrink: 0;
@@ -2237,6 +2309,8 @@
       border: 0.5px solid var(--ios-hairline);
       border-radius: 20px;
       background: var(--ios-card-bg);
+      backdrop-filter: blur(12px) saturate(150%);
+      -webkit-backdrop-filter: blur(12px) saturate(150%);
       box-shadow: var(--ios-shadow-sm), var(--ios-specular);
       display: flex;
       flex-direction: column;

@@ -889,36 +889,142 @@ function applyConfigResponse(res) {
 // Host theme + workspace synchronization (Sidecar preload.js)
 // ---------------------------------------------------------------------------
 
+const clamp01 = (n) => Math.min(1, Math.max(0, n));
+
+// Parse any CSS color into perceived luminance (0..1) plus alpha (0..1).
+// Supports rgb()/rgba(), oklch()/oklab(), color( ... ) and the ` / alpha` form;
+// a missing alpha means fully opaque. Returns null when the value is unusable.
+function probeCssColor(value) {
+  let raw = String(value || '').trim();
+  if (!raw) return null;
+  if (raw === 'transparent') return { luma: 0, alpha: 0 };
+
+  // Let the engine canonicalise named colors / hex before parsing.
+  try {
+    const probe = document.createElement('span');
+    probe.style.cssText = 'position:absolute;visibility:hidden;color:' + raw;
+    document.documentElement.appendChild(probe);
+    raw = getComputedStyle(probe).color || raw;
+    probe.remove();
+  } catch {
+    // Parse the raw value directly.
+  }
+  if (raw === 'transparent') return { luma: 0, alpha: 0 };
+
+  const open = raw.indexOf('(');
+  const close = raw.lastIndexOf(')');
+  if (open < 0 || close <= open) return null;
+
+  const fn = raw.slice(0, open).trim().toLowerCase();
+  const body = raw.slice(open + 1, close);
+  const slash = body.indexOf('/');
+  const alphaRaw = slash >= 0 ? body.slice(slash + 1) : '';
+  const channelPart = slash >= 0 ? body.slice(0, slash) : body;
+  let channels = channelPart.includes(',')
+    ? channelPart.split(',').map((s) => s.trim()).filter(Boolean)
+    : channelPart.trim().split(/\s+/).filter(Boolean);
+
+  const parseAlpha = (token) => {
+    if (token == null || token === '' || token === 'none') return 1;
+    const n = Number.parseFloat(token);
+    if (!Number.isFinite(n)) return 1;
+    return clamp01(token.trim().endsWith('%') ? n / 100 : n);
+  };
+
+  // Legacy rgba() carries alpha as the 4th channel. color(...) never does:
+  // its 4th token is the blue component and its alpha only comes from `/ a`.
+  const legacyAlpha = (fn === 'rgb' || fn === 'rgba') && !alphaRaw && channels.length >= 4;
+  const alpha = parseAlpha(legacyAlpha ? channels[3] : alphaRaw);
+  if (legacyAlpha) channels = channels.slice(0, 3);
+
+  if (fn === 'oklch' || fn === 'oklab') {
+    const first = channels[0] || '';
+    let l = Number.parseFloat(first);
+    if (!Number.isFinite(l)) return null;
+    if (first.endsWith('%')) l /= 100;
+    return { luma: clamp01(l), alpha };
+  }
+
+  if (fn === 'color') {
+    // color( <space> r g b [ / a ] ): channels[0] is the color space name.
+    const comps = channels.slice(1, 4).map((token) => {
+      const n = Number.parseFloat(token);
+      if (!Number.isFinite(n)) return NaN;
+      return token.endsWith('%') ? n / 100 : n;
+    });
+    if (comps.length < 3 || comps.some((n) => !Number.isFinite(n))) return null;
+    const [r, g, b] = comps.map(clamp01);
+    return { luma: 0.2126 * r + 0.7152 * g + 0.0722 * b, alpha };
+  }
+
+  if (fn === 'rgb' || fn === 'rgba') {
+    const comps = channels.slice(0, 3).map((token) => {
+      const n = Number.parseFloat(token);
+      if (!Number.isFinite(n)) return NaN;
+      return token.endsWith('%') ? (n / 100) * 255 : n;
+    });
+    if (comps.length < 3 || comps.some((n) => !Number.isFinite(n))) return null;
+    const [r, g, b] = comps.map((n) => clamp01(n / 255));
+    return { luma: 0.2126 * r + 0.7152 * g + 0.0722 * b, alpha };
+  }
+
+  return null;
+}
+
+function readHostVar(style, names) {
+  for (const name of names) {
+    const value = style.getPropertyValue(name).trim();
+    if (value) return value;
+  }
+  return '';
+}
+
 function detectHostDark() {
   const rootStyle = getComputedStyle(document.documentElement);
-  const hostBg =
-    rootStyle.getPropertyValue('--background').trim() ||
-    rootStyle.getPropertyValue('--color-background-primary').trim();
-  if (hostBg) {
-    const probe = document.createElement('span');
-    probe.style.cssText = 'position:absolute;visibility:hidden;color:' + hostBg;
-    document.documentElement.appendChild(probe);
-    const c = getComputedStyle(probe).color;
-    probe.remove();
-    const nums = (c.match(/[\d.]+/g) || []).map(Number);
-    if (c.startsWith('oklch(') || c.startsWith('oklab(')) {
-      if (nums.length >= 1) return nums[0] < 0.55;
-    } else if (nums.length >= 3) {
-      const scale = c.startsWith('color(') ? 1 : 255;
-      const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.45;
-    }
-  }
+  const isOpaque = (color) => Boolean(color) && color.alpha >= 0.15;
+
+  // 1. A solid host background decides outright.
+  const bg = probeCssColor(readHostVar(rootStyle, ['--background', '--color-background-primary']));
+  if (isOpaque(bg)) return bg.luma < 0.45;
+
+  // 2. Wallpaper mode: --background is transparent, so its RGB is black by
+  //    default and carries no brightness signal. The card surface still does.
+  const card = probeCssColor(rootStyle.getPropertyValue('--card').trim());
+  if (isOpaque(card)) return card.luma < 0.45;
+
+  // 3. Last host signal: text color is inverted relative to the surface.
+  const fg = probeCssColor(readHostVar(rootStyle, ['--foreground', '--color-text-primary']));
+  if (isOpaque(fg)) return fg.luma > 0.55;
+
+  // 4. Nothing usable from the host — follow the OS preference.
   return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
 }
 
 let lastAppliedTheme = '';
 
 function syncHostTheme() {
+  const root = document.documentElement;
+
   const next = detectHostDark() ? 'dark' : 'light';
-  if (document.documentElement.getAttribute('data-theme') !== next) {
-    document.documentElement.setAttribute('data-theme', next);
+  if (root.getAttribute('data-theme') !== next) {
+    root.setAttribute('data-theme', next);
   }
+  // Pin the used color-scheme in the same tick as data-theme. Chromium paints an
+  // opaque Canvas behind an iframe whose color-scheme differs from its host, so
+  // this must never lag behind a host dark/light switch.
+  if (root.style.colorScheme !== next) {
+    root.style.colorScheme = next;
+  }
+
+  // The wallpaper host may zero out --border (borderGlow: 0); flag it so CSS
+  // falls back to the theme hairline instead of losing every panel edge.
+  const hostBorder = probeCssColor(getComputedStyle(root).getPropertyValue('--border').trim());
+  if (!hostBorder || hostBorder.alpha < 0.05) {
+    root.setAttribute('data-host-border-clear', 'true');
+  } else {
+    root.removeAttribute('data-host-border-clear');
+  }
+
   if (lastAppliedTheme !== next) {
     lastAppliedTheme = next;
     effortSlider?.refreshColors?.();
@@ -927,6 +1033,11 @@ function syncHostTheme() {
 }
 
 function installHostSync() {
+  // Direct browser open (no host iframe): restore the solid native surface.
+  // Inside Antigravity the CSS keeps html/body/app-shell transparent instead.
+  if (window.parent === window) {
+    document.documentElement.setAttribute('data-standalone', 'true');
+  }
   syncHostTheme();
   try {
     new MutationObserver(() => syncHostTheme()).observe(document.documentElement, {
