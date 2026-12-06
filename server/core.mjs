@@ -318,6 +318,7 @@ export function createRunnerEngine(options = {}) {
       activeProvider,
       defaultCwd: validSavedCwd || os.homedir(),
       followConversationCwd: saved.followConversationCwd !== false,
+      notifyUpdates: saved.notifyUpdates !== false,
       providers,
     };
   }
@@ -362,6 +363,9 @@ export function createRunnerEngine(options = {}) {
     }
     if (typeof patch.followConversationCwd === 'boolean') {
       next.followConversationCwd = patch.followConversationCwd;
+    }
+    if (typeof patch.notifyUpdates === 'boolean') {
+      next.notifyUpdates = patch.notifyUpdates;
     }
     if (isProviderId(patch.activeProvider)) {
       next.activeProvider = patch.activeProvider;
@@ -489,6 +493,7 @@ export function createRunnerEngine(options = {}) {
       providers: currentConfig.providers,
       defaultCwd: currentConfig.defaultCwd,
       followConversationCwd: currentConfig.followConversationCwd,
+      notifyUpdates: currentConfig.notifyUpdates !== false,
       effectiveCwd,
       conversationCwd: conversationCwd || '',
       cwdSource,
@@ -2031,23 +2036,24 @@ export function createRunnerEngine(options = {}) {
           dataDir,
           force: Boolean(args.force),
         });
-        if (result.afterCommit) {
+        if (result.afterCommit || result.releaseKey) {
           lastUpdateCheck = {
             checkedAt: Date.now(),
+            channel: 'release',
+            tag: result.tag || 'latest',
             branch: result.branch,
             githubUrl: result.githubUrl,
+            releaseUrl: result.releaseUrl || `${result.githubUrl}/releases/latest`,
             version: result.version,
-            mode: result.mode,
-            localBranch: result.branch,
+            remoteVersion: result.version,
+            mode: 'copy',
             dirty: false,
-            localCommit: result.afterCommit,
-            localShortCommit: result.shortCommit,
-            localUpdatedAt: Date.now(),
-            remoteCommit: result.afterCommit,
-            remoteShortCommit: result.shortCommit,
-            remoteMessage: result.commitMessage,
-            remoteDate: result.commitDate,
-            remoteCommitUrl: `${result.githubUrl}/commit/${result.afterCommit}`,
+            localCommit: result.afterCommit || null,
+            localShortCommit: result.shortCommit || null,
+            remoteCommit: result.afterCommit || null,
+            remoteShortCommit: result.shortCommit || null,
+            releaseKey: result.releaseKey || '',
+            publishedAt: result.publishedAt || '',
             status: 'up-to-date',
             hasUpdate: false,
           };

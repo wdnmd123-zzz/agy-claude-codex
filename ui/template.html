@@ -1043,30 +1043,6 @@
       margin-top: 2px;
     }
 
-    .plugin-section-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 4px;
-    }
-
-    .plugin-branch-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 1.5px 7px;
-      border-radius: 999px;
-      font-family: var(--font-mono);
-      font-size: 10px;
-      font-weight: 600;
-      color: var(--text-secondary);
-      background: var(--ios-fill-tertiary);
-      border: 0.5px solid var(--ios-hairline-soft);
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-
     .settings-github-btn {
       display: inline-flex;
       align-items: center;
@@ -1092,6 +1068,23 @@
       transform: scale(0.92);
     }
 
+    .btn-ghost.has-update-dot {
+      position: relative;
+    }
+
+    .btn-ghost.has-update-dot::after {
+      content: '';
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--accent);
+      box-shadow: 0 0 0 1.5px var(--ios-bar-bg);
+      pointer-events: none;
+    }
+
     .plugin-status {
       font-size: 11.5px;
       line-height: 1.55;
@@ -1104,72 +1097,8 @@
       font-weight: 500;
     }
 
-    .plugin-update-box {
+    .plugin-notify-toggle {
       margin-top: 7px;
-      padding: 7px 9px;
-      border-radius: 10px;
-      border: 0.5px solid var(--ios-hairline-soft);
-      background: var(--ios-fill-tertiary);
-      font-size: 11px;
-      line-height: 1.48;
-      color: var(--text-secondary);
-      word-break: break-word;
-    }
-
-    .plugin-update-box.has-update {
-      background: var(--accent-soft);
-      border-color: var(--accent-border);
-      color: var(--text-primary);
-    }
-
-    .plugin-update-box.is-error {
-      border-color: rgba(255, 69, 58, 0.36);
-      color: var(--danger);
-    }
-
-    .plugin-update-title {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      font-weight: 500;
-    }
-
-    .plugin-update-ok {
-      color: var(--success);
-      font-weight: 600;
-    }
-
-    .plugin-update-commit {
-      border: none;
-      background: transparent;
-      padding: 0;
-      font-family: var(--font-mono);
-      font-size: 10.5px;
-      font-weight: 600;
-      color: var(--accent);
-      cursor: pointer;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-
-    .plugin-update-commit:hover {
-      text-decoration: underline;
-    }
-
-    .plugin-update-msg {
-      margin-top: 3px;
-      color: var(--text-secondary);
-      overflow: hidden;
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
-    }
-
-    .plugin-update-meta {
-      margin-top: 2px;
-      font-size: 10.5px;
-      color: var(--text-tertiary);
     }
 
     .plugin-actions-row {
@@ -3522,16 +3451,16 @@
             </button>
           </div>
           <div class="plugin-section">
-            <div class="plugin-section-head">
-              <div class="extra-label">插件 / MCP 服务</div>
-              <span id="pluginBranchBadge" class="plugin-branch-pill" title="更新跟随远程 main 分支">main</span>
-            </div>
+            <div class="extra-label" style="margin-bottom:4px;">插件 / MCP 服务</div>
             <div id="pluginStatusLine" class="plugin-status">读取中…</div>
-            <div id="pluginUpdateBox" class="plugin-update-box" style="display:none;"></div>
+            <label class="resume-toggle plugin-notify-toggle">
+              <input id="chkNotifyUpdate" type="checkbox" checked />
+              <span>有新版本时提示更新</span>
+            </label>
             <div class="settings-row plugin-actions-row">
               <button id="btnPluginRefresh" class="btn-save-inline" type="button" title="重新加载模型/Skill，并让宿主重启本插件的 MCP 服务以应用更新">↻ 刷新插件</button>
-              <button id="btnCheckUpdate" class="btn-save-inline" type="button" title="检查远程 main 分支是否有更新">检查更新</button>
-              <button id="btnApplyUpdate" class="btn-save-inline btn-update-primary" type="button" style="display:none;" title="从远程 main 分支拉取最新版本并自动重启插件">↑ 立即更新</button>
+              <button id="btnCheckUpdate" class="btn-save-inline" type="button" title="检查 GitHub Release 是否有新版本">检查更新</button>
+              <button id="btnApplyUpdate" class="btn-save-inline btn-update-primary" type="button" style="display:none;" title="从 GitHub Release 下载最新版本并自动重启插件">↑ 立即更新</button>
             </div>
           </div>
         </div>

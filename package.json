@@ -7,6 +7,7 @@
     "build": "node scripts/build-ui.mjs && node scripts/build-server.mjs",
     "build:ui": "node scripts/build-ui.mjs",
     "build:server": "node scripts/build-server.mjs",
+    "pack:release": "node scripts/pack-release.mjs",
     "start": "node server/dist/index.mjs",
     "start:dev": "node server/index.mjs"
   },

@@ -30,7 +30,7 @@ Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件**
 - **内置双协作 Skill**：
   - `/useClaude`：规划 → 通过插件派发给 Claude Code → 侧边栏实时直播 → 独立校验验收 → 失败自动带 `sessionId` 续聊返工；
   - `/useCodex`：同样的闭环，执行者为 OpenAI Codex。
-- **GitHub 入口与一键跟随更新**：设置抽屉顶栏提供 GitHub 仓库直达图标，底部支持检查远程 `main` 分支最新提交并一键更新、自动校验且热重启插件服务。
+- **GitHub 入口与 Release 自动更新**：设置抽屉顶栏提供 GitHub 仓库直达图标；`main` 每次更新会自动打包发布最新 GitHub Release，面板内支持开关「有新版本时提示更新」、检查更新并通过 Release 校验一键升级重启。
 
 ---
 

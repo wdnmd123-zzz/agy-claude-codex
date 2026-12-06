@@ -8,6 +8,9 @@ const DEFAULT_OWNER = 'wdnmd123-zzz';
 const DEFAULT_REPO = 'agy-claude-codex';
 const DEFAULT_PLUGIN_SUBDIR = 'agy-claude-codex';
 const UPDATE_META_FILENAME = '.agy-update-meta.json';
+const RELEASE_MANIFEST_ASSET = 'release-manifest.json';
+const DEFAULT_RELEASE_ASSET = 'agy-claude-codex.tar.gz';
+
 const REQUIRED_PLUGIN_FILES = [
   'plugin.json',
   'mcp_config.json',
@@ -15,17 +18,6 @@ const REQUIRED_PLUGIN_FILES = [
   'ui/dist/app.html',
   'sidecars/agy_claude_codex/server.mjs',
   'sidecars/agy_claude_codex/sidecar.json',
-];
-const FINGERPRINT_PLUGIN_FILES = [
-  'plugin.json',
-  'mcp_config.json',
-  'hooks.json',
-  'server/core.mjs',
-  'server/updater.mjs',
-  'server/dist/index.mjs',
-  'sidecars/agy_claude_codex/server.mjs',
-  'sidecars/agy_claude_codex/sidecar.json',
-  'ui/dist/app.html',
 ];
 const PROTECTED_TOP_ENTRIES = new Set(['.git', 'node_modules', UPDATE_META_FILENAME]);
 
@@ -202,6 +194,157 @@ function runCommand(command, args, { cwd, timeoutMs = 30_000, env } = {}) {
   });
 }
 
+async function detectGitConfiguredProxy() {
+  for (const key of ['https.proxy', 'http.proxy']) {
+    try {
+      const res = await runCommand('git', ['config', '--get', key], { timeoutMs: 2500 });
+      if (res.code === 0 && res.stdout.trim()) {
+        return res.stdout.trim();
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return '';
+}
+
+async function curlFetchToFile(url, destPath, { timeoutMs = 30_000, headers = {}, proxy = '' } = {}) {
+  const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
+  const args = [
+    '-fsSL',
+    '--max-time',
+    String(Math.max(5, Math.ceil(timeoutMs / 1000))),
+    '-A',
+    'agy-claude-codex-plugin',
+  ];
+  for (const [k, v] of Object.entries(headers || {})) {
+    args.push('-H', `${k}: ${v}`);
+  }
+  if (proxy) {
+    args.push('--proxy', proxy);
+  }
+  args.push('-o', destPath, url);
+  const res = await runCommand(curlBin, args, { timeoutMs: timeoutMs + 5000 });
+  if (res.code !== 0) {
+    const err = new Error((res.stderr || res.stdout || `curl exit ${res.code}`).trim());
+    if (/\b404\b/.test(err.message)) err.status = 404;
+    throw err;
+  }
+}
+
+async function httpGetJson(url, { timeoutMs = 12_000, headers = {} } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let fetchErr = null;
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'agy-claude-codex-plugin',
+        ...headers,
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return await res.json();
+  } catch (err) {
+    if (err?.status === 404) throw err;
+    fetchErr = err;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  // Fallback to system curl (picks up env proxy / curlrc / git proxy)
+  const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
+  const baseArgs = [
+    '-fsSL',
+    '--max-time',
+    String(Math.max(5, Math.ceil(timeoutMs / 1000))),
+    '-A',
+    'agy-claude-codex-plugin',
+  ];
+  for (const [k, v] of Object.entries(headers || {})) {
+    baseArgs.push('-H', `${k}: ${v}`);
+  }
+
+  try {
+    const res = await runCommand(curlBin, [...baseArgs, url], { timeoutMs: timeoutMs + 5000 });
+    if (res.code === 0 && res.stdout.trim()) {
+      return JSON.parse(res.stdout);
+    }
+    if (/\b404\b/.test(res.stderr || '')) {
+      const e404 = new Error('HTTP 404');
+      e404.status = 404;
+      throw e404;
+    }
+    const gitProxy = await detectGitConfiguredProxy();
+    if (gitProxy) {
+      const pRes = await runCommand(curlBin, [...baseArgs, '--proxy', gitProxy, url], {
+        timeoutMs: timeoutMs + 5000,
+      });
+      if (pRes.code === 0 && pRes.stdout.trim()) {
+        return JSON.parse(pRes.stdout);
+      }
+      if (/\b404\b/.test(pRes.stderr || '')) {
+        const e404 = new Error('HTTP 404');
+        e404.status = 404;
+        throw e404;
+      }
+    }
+    throw new Error((res.stderr || fetchErr?.message || '网络请求失败').trim());
+  } catch (err) {
+    if (err?.status === 404) throw err;
+    throw new Error(err?.message || fetchErr?.message || '网络请求失败');
+  }
+}
+
+async function downloadUrlToFile(url, destPath, { timeoutMs = 90_000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let fetchErr = null;
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: { 'User-Agent': 'agy-claude-codex-plugin' },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const err = new Error(`下载 Release 失败 (HTTP ${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    fs.writeFileSync(destPath, buf);
+    return;
+  } catch (err) {
+    if (err?.status === 404) throw err;
+    fetchErr = err;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  try {
+    await curlFetchToFile(url, destPath, { timeoutMs });
+    return;
+  } catch (curlErr) {
+    if (curlErr?.status === 404) throw curlErr;
+    const gitProxy = await detectGitConfiguredProxy();
+    if (gitProxy) {
+      await curlFetchToFile(url, destPath, { timeoutMs, proxy: gitProxy });
+      return;
+    }
+    throw new Error(
+      `下载 Release 失败: ${curlErr?.message || fetchErr?.message || '网络连接失败'}`
+    );
+  }
+}
+
 export function readStoredUpdateMeta(pluginRoot) {
   try {
     const raw = JSON.parse(
@@ -215,6 +358,8 @@ export function readStoredUpdateMeta(pluginRoot) {
     return {
       repoUrl: typeof raw.repoUrl === 'string' ? raw.repoUrl : '',
       branch: typeof raw.branch === 'string' && raw.branch ? raw.branch : UPDATE_BRANCH,
+      tag: typeof raw.tag === 'string' ? raw.tag : '',
+      releaseKey: typeof raw.releaseKey === 'string' ? raw.releaseKey : '',
       commitSha,
       shortSha:
         typeof raw.shortSha === 'string' && raw.shortSha
@@ -224,6 +369,7 @@ export function readStoredUpdateMeta(pluginRoot) {
             : '',
       commitMessage: typeof raw.commitMessage === 'string' ? raw.commitMessage : '',
       commitDate: typeof raw.commitDate === 'string' ? raw.commitDate : '',
+      publishedAt: typeof raw.publishedAt === 'string' ? raw.publishedAt : '',
       version: typeof raw.version === 'string' ? raw.version : '',
       updatedAt: Number(raw.updatedAt) || 0,
       managedFiles: Array.isArray(raw.managedFiles)
@@ -267,8 +413,6 @@ async function detectGitInstall(pluginRoot) {
     const repoRoot = top.stdout.trim();
     if (!repoRoot) return null;
 
-    // Guard against unrelated parent git repos (e.g., an accidental ~/.git):
-    // pluginRoot must be either repoRoot itself or repoRoot/agy-claude-codex.
     const rootPluginJson = path.join(repoRoot, 'plugin.json');
     const subPluginJson = path.join(repoRoot, DEFAULT_PLUGIN_SUBDIR, 'plugin.json');
     const targetPluginJson = path.join(pluginRoot, 'plugin.json');
@@ -277,21 +421,15 @@ async function detectGitInstall(pluginRoot) {
       (fs.existsSync(subPluginJson) && samePath(subPluginJson, targetPluginJson));
     if (!matchesRepo) return null;
 
-    const [headRes, branchRes, logRes, statusRes] = await Promise.all([
+    const [headRes, branchRes, statusRes] = await Promise.all([
       runCommand('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { timeoutMs: 5000 }),
       runCommand('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], {
-        timeoutMs: 5000,
-      }),
-      runCommand('git', ['-C', repoRoot, 'log', '-1', '--format=%s%n%cI'], {
         timeoutMs: 5000,
       }),
       runCommand('git', ['-C', repoRoot, 'status', '--porcelain'], { timeoutMs: 5000 }),
     ]);
     const commitSha = headRes.code === 0 ? headRes.stdout.trim().toLowerCase() : '';
     const branch = branchRes.code === 0 ? branchRes.stdout.trim() : '';
-    const logLines = logRes.code === 0 ? logRes.stdout.split(/\r?\n/) : [];
-    const commitMessage = (logLines[0] || '').trim();
-    const commitDate = (logLines[1] || '').trim();
     const dirty = statusRes.code === 0 && Boolean(statusRes.stdout.trim());
 
     return {
@@ -300,8 +438,7 @@ async function detectGitInstall(pluginRoot) {
       branch,
       commitSha,
       shortSha: commitSha ? commitSha.slice(0, 7) : '',
-      commitMessage,
-      commitDate,
+      releaseKey: '',
       dirty,
       updatedAt: 0,
     };
@@ -320,95 +457,10 @@ export async function getLocalUpdateInfo(pluginRoot) {
     branch: stored?.branch || UPDATE_BRANCH,
     commitSha: stored?.commitSha || '',
     shortSha: stored?.shortSha || '',
-    commitMessage: stored?.commitMessage || '',
-    commitDate: stored?.commitDate || '',
+    releaseKey: stored?.releaseKey || '',
     dirty: false,
     updatedAt: stored?.updatedAt || 0,
   };
-}
-
-async function fetchRemoteViaGithubApi(meta) {
-  const apiUrl = `https://api.github.com/repos/${encodeURIComponent(meta.owner)}/${encodeURIComponent(meta.repo)}/commits/${encodeURIComponent(meta.branch)}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
-  try {
-    const res = await fetch(apiUrl, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'agy-claude-codex-plugin',
-      },
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      throw new Error(`GitHub API HTTP ${res.status}`);
-    }
-    const data = await res.json();
-    const sha = typeof data?.sha === 'string' ? data.sha.trim().toLowerCase() : '';
-    if (!/^[0-9a-f]{40}$/.test(sha)) {
-      throw new Error('GitHub API 返回了无效的提交哈希');
-    }
-    const rawMsg = typeof data?.commit?.message === 'string' ? data.commit.message : '';
-    const commitMessage = rawMsg.split(/\r?\n/)[0].trim();
-    const commitDate =
-      typeof data?.commit?.committer?.date === 'string'
-        ? data.commit.committer.date
-        : typeof data?.commit?.author?.date === 'string'
-          ? data.commit.author.date
-          : '';
-    const commitUrl =
-      typeof data?.html_url === 'string' && data.html_url
-        ? data.html_url
-        : `${meta.githubUrl}/commit/${sha}`;
-    const treeSha =
-      typeof data?.commit?.tree?.sha === 'string' && /^[0-9a-f]{40}$/i.test(data.commit.tree.sha)
-        ? data.commit.tree.sha.trim().toLowerCase()
-        : '';
-    return {
-      commitSha: sha,
-      shortSha: sha.slice(0, 7),
-      commitMessage,
-      commitDate,
-      commitUrl,
-      treeSha,
-      source: 'github-api',
-    };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function fetchRemoteViaGitLsRemote(meta) {
-  const res = await runCommand(
-    'git',
-    ['ls-remote', '--heads', meta.repoUrl, meta.branch],
-    { timeoutMs: 15_000 }
-  );
-  if (res.code !== 0) {
-    throw new Error((res.stderr || res.stdout || `git ls-remote exit ${res.code}`).trim());
-  }
-  const line = res.stdout
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => l.endsWith(`refs/heads/${meta.branch}`));
-  const sha = line ? line.split(/\s+/)[0].toLowerCase() : '';
-  if (!/^[0-9a-f]{40}$/.test(sha)) {
-    throw new Error(`未在远程找到 ${meta.branch} 分支`);
-  }
-  return {
-    commitSha: sha,
-    shortSha: sha.slice(0, 7),
-    commitMessage: '',
-    commitDate: '',
-    commitUrl: `${meta.githubUrl}/commit/${sha}`,
-    treeSha: '',
-    source: 'git-ls-remote',
-  };
-}
-
-function gitBlobSha(buf) {
-  const header = Buffer.from(`blob ${buf.length}\0`, 'utf8');
-  return crypto.createHash('sha1').update(header).update(buf).digest('hex');
 }
 
 function bufferCrlfToLf(buf) {
@@ -421,116 +473,128 @@ function bufferCrlfToLf(buf) {
   return j === buf.length ? buf : out.subarray(0, j);
 }
 
-function bufferLfToCrlf(buf) {
-  let extra = 0;
-  for (let i = 0; i < buf.length; i += 1) {
-    if (buf[i] === 0x0a && (i === 0 || buf[i - 1] !== 0x0d)) extra += 1;
-  }
-  if (extra === 0) return buf;
-  const out = Buffer.allocUnsafe(buf.length + extra);
-  let j = 0;
-  for (let i = 0; i < buf.length; i += 1) {
-    if (buf[i] === 0x0a && (i === 0 || buf[i - 1] !== 0x0d)) {
-      out[j++] = 0x0d;
-    }
-    out[j++] = buf[i];
-  }
-  return out;
-}
-
-function localFileMatchesGitBlob(filePath, expectedSha) {
-  let buf;
+function normalizedFileSha256(filePath) {
   try {
-    buf = fs.readFileSync(filePath);
+    const raw = fs.readFileSync(filePath);
+    return crypto.createHash('sha256').update(bufferCrlfToLf(raw)).digest('hex');
   } catch {
-    return false;
-  }
-  if (gitBlobSha(buf) === expectedSha) return true;
-  const lfBuf = bufferCrlfToLf(buf);
-  if (lfBuf !== buf && gitBlobSha(lfBuf) === expectedSha) return true;
-  const crlfBuf = bufferLfToCrlf(lfBuf);
-  if (crlfBuf !== buf && crlfBuf !== lfBuf && gitBlobSha(crlfBuf) === expectedSha) return true;
-  return false;
-}
-
-async function fetchRemoteTreeBlobs(meta, treeSha) {
-  if (!treeSha) return null;
-  const apiUrl = `https://api.github.com/repos/${encodeURIComponent(meta.owner)}/${encodeURIComponent(meta.repo)}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
-  try {
-    const res = await fetch(apiUrl, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'agy-claude-codex-plugin',
-      },
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!Array.isArray(data?.tree)) return null;
-    const blobs = new Map();
-    for (const item of data.tree) {
-      if (item?.type === 'blob' && typeof item.path === 'string' && typeof item.sha === 'string') {
-        blobs.set(item.path, item.sha.toLowerCase());
-      }
-    }
-    return blobs;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+    return '';
   }
 }
 
-async function verifyCopyMatchesRemoteTree(pluginRoot, meta, remote) {
-  const blobs = await fetchRemoteTreeBlobs(meta, remote.treeSha);
-  if (!blobs || blobs.size === 0) return { checked: false, matched: false, managedFiles: [] };
+function fileSha256(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
 
-  let prefix = '';
-  if (!blobs.has('plugin.json') && blobs.has(`${meta.name}/plugin.json`)) {
-    prefix = `${meta.name}/`;
-  } else if (!blobs.has('plugin.json') && blobs.has(`${DEFAULT_PLUGIN_SUBDIR}/plugin.json`)) {
-    prefix = `${DEFAULT_PLUGIN_SUBDIR}/`;
+function verifyLocalFilesAgainstManifest(pluginRoot, fileHashes) {
+  if (!fileHashes || typeof fileHashes !== 'object') {
+    return { checked: false, matched: false };
   }
-
-  const targets = FINGERPRINT_PLUGIN_FILES.filter((rel) => blobs.has(`${prefix}${rel}`));
-  if (targets.length < 3) return { checked: false, matched: false, managedFiles: [] };
-
-  for (const rel of targets) {
-    const remoteSha = blobs.get(`${prefix}${rel}`);
+  const entries = Object.entries(fileHashes).filter(
+    ([rel, hash]) => typeof rel === 'string' && typeof hash === 'string' && /^[0-9a-f]{64}$/i.test(hash)
+  );
+  if (entries.length < 3) return { checked: false, matched: false };
+  for (const [rel, expectedHash] of entries) {
     const localPath = path.join(pluginRoot, ...rel.split('/'));
-    if (!localFileMatchesGitBlob(localPath, remoteSha)) {
-      return { checked: true, matched: false, managedFiles: [] };
+    const actual = normalizedFileSha256(localPath);
+    if (!actual || actual !== expectedHash.toLowerCase()) {
+      return { checked: true, matched: false };
     }
   }
-
-  const managedFiles = [];
-  for (const fullPath of blobs.keys()) {
-    if (prefix && !fullPath.startsWith(prefix)) continue;
-    const rel = prefix ? fullPath.slice(prefix.length) : fullPath;
-    if (!rel) continue;
-    const topSeg = rel.split('/')[0];
-    if (PROTECTED_TOP_ENTRIES.has(topSeg)) continue;
-    managedFiles.push(rel);
-  }
-  return { checked: true, matched: true, managedFiles };
+  return { checked: true, matched: true };
 }
 
-export async function fetchRemoteMainInfo(meta) {
-  let apiErr = null;
+export async function fetchLatestRelease(meta) {
+  const releaseUrl = `${meta.githubUrl}/releases/latest`;
+  const manifestUrl = `${meta.githubUrl}/releases/latest/download/${RELEASE_MANIFEST_ASSET}`;
+  let manifestErr = null;
+
+  // Primary: direct Release CDN manifest (no 60/hr GitHub REST API rate limit)
   try {
-    return await fetchRemoteViaGithubApi(meta);
+    const data = await httpGetJson(manifestUrl, { timeoutMs: 12_000 });
+    const commitSha =
+      typeof data?.commitSha === 'string' && /^[0-9a-f]{7,40}$/i.test(data.commitSha.trim())
+        ? data.commitSha.trim().toLowerCase()
+        : '';
+    const assetName =
+      typeof data?.assetName === 'string' && data.assetName.trim()
+        ? data.assetName.trim()
+        : DEFAULT_RELEASE_ASSET;
+    const tag = typeof data?.tag === 'string' && data.tag.trim() ? data.tag.trim() : 'latest';
+    const publishedAt = typeof data?.publishedAt === 'string' ? data.publishedAt : '';
+    const sha256 =
+      typeof data?.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(data.sha256.trim())
+        ? data.sha256.trim().toLowerCase()
+        : '';
+    const releaseKey = commitSha || sha256 || `${tag}:${publishedAt}`;
+    return {
+      source: 'release-manifest',
+      tag,
+      version: typeof data?.version === 'string' ? data.version : meta.version,
+      commitSha,
+      shortSha: commitSha ? commitSha.slice(0, 7) : '',
+      commitMessage: typeof data?.commitMessage === 'string' ? data.commitMessage : '',
+      commitDate: typeof data?.commitDate === 'string' ? data.commitDate : '',
+      publishedAt,
+      releaseUrl,
+      assetName,
+      downloadUrl: `${meta.githubUrl}/releases/latest/download/${encodeURIComponent(assetName)}`,
+      sha256,
+      releaseKey,
+      fileHashes: data?.fileHashes && typeof data.fileHashes === 'object' ? data.fileHashes : null,
+      managedFiles: Array.isArray(data?.managedFiles)
+        ? data.managedFiles.filter((f) => typeof f === 'string' && f.trim())
+        : [],
+    };
   } catch (err) {
-    apiErr = err;
+    manifestErr = err;
   }
+
+  // Fallback: GitHub Releases REST API
+  const apiUrl = `https://api.github.com/repos/${encodeURIComponent(meta.owner)}/${encodeURIComponent(meta.repo)}/releases/latest`;
   try {
-    return await fetchRemoteViaGitLsRemote(meta);
-  } catch (gitErr) {
-    const apiMsg = apiErr?.message || String(apiErr || '');
-    const gitMsg = gitErr?.message || String(gitErr || '');
-    throw new Error(`无法连接远程仓库（${apiMsg}；git 回退失败: ${gitMsg}）`);
+    const data = await httpGetJson(apiUrl, {
+      timeoutMs: 12_000,
+      headers: { Accept: 'application/vnd.github+json' },
+    });
+    const assets = Array.isArray(data?.assets) ? data.assets : [];
+    const tarAsset =
+      assets.find((a) => a?.name === DEFAULT_RELEASE_ASSET && a?.browser_download_url) ||
+      assets.find((a) => typeof a?.name === 'string' && a.name.endsWith('.tar.gz') && a?.browser_download_url);
+    const downloadUrl = tarAsset?.browser_download_url || data?.tarball_url || '';
+    if (!downloadUrl) {
+      throw new Error('Release 中未找到可下载的压缩包');
+    }
+    const tag = typeof data?.tag_name === 'string' && data.tag_name ? data.tag_name : 'latest';
+    const publishedAt =
+      (typeof tarAsset?.updated_at === 'string' && tarAsset.updated_at) ||
+      (typeof data?.published_at === 'string' && data.published_at) ||
+      '';
+    const releaseKey = `${tag}:${tarAsset?.id || data?.id || ''}:${publishedAt}`;
+    return {
+      source: 'github-release-api',
+      tag,
+      version: tag.replace(/^v/i, '') || meta.version,
+      commitSha: '',
+      shortSha: '',
+      commitMessage: typeof data?.name === 'string' ? data.name : '',
+      commitDate: publishedAt,
+      publishedAt,
+      releaseUrl: typeof data?.html_url === 'string' && data.html_url ? data.html_url : releaseUrl,
+      assetName: tarAsset?.name || DEFAULT_RELEASE_ASSET,
+      downloadUrl,
+      sha256: '',
+      releaseKey,
+      fileHashes: null,
+      managedFiles: [],
+    };
+  } catch (apiErr) {
+    if (manifestErr?.status === 404 && apiErr?.status === 404) {
+      throw new Error('远程仓库尚未发布可用的 GitHub Release，请稍后重试');
+    }
+    throw new Error(
+      `检查 Release 更新失败: ${apiErr?.message || manifestErr?.message || '网络连接失败'}`
+    );
   }
 }
 
@@ -538,79 +602,83 @@ export async function checkPluginUpdate(pluginRoot) {
   const meta = readPluginMeta(pluginRoot);
   const [local, remote] = await Promise.all([
     getLocalUpdateInfo(pluginRoot),
-    fetchRemoteMainInfo(meta),
+    fetchLatestRelease(meta),
   ]);
 
   let status;
-  if (!local.commitSha) {
-    if (local.mode === 'copy' && remote.treeSha) {
-      const verified = await verifyCopyMatchesRemoteTree(pluginRoot, meta, remote);
-      if (verified.checked && verified.matched) {
-        const now = Date.now();
-        local.commitSha = remote.commitSha;
-        local.shortSha = remote.shortSha;
-        local.updatedAt = now;
-        try {
-          writeStoredUpdateMeta(pluginRoot, {
-            repoUrl: meta.repoUrl,
-            branch: meta.branch,
-            commitSha: remote.commitSha,
-            shortSha: remote.shortSha,
-            commitMessage: remote.commitMessage || '',
-            commitDate: remote.commitDate || '',
-            version: meta.version,
-            updatedAt: now,
-            managedFiles: verified.managedFiles,
-          });
-        } catch {
-          // ignore if pluginRoot is read-only
-        }
-        status = 'up-to-date';
-      } else if (verified.checked && !verified.matched) {
-        status = 'update-available';
-      } else {
-        status = 'unknown-local';
-      }
+  if (local.commitSha && remote.commitSha) {
+    if (local.commitSha === remote.commitSha) {
+      status = 'up-to-date';
     } else {
-      status = 'unknown-local';
+      status = 'update-available';
+      if (local.mode === 'git' && local.repoRoot) {
+        const anc = await runCommand(
+          'git',
+          ['-C', local.repoRoot, 'merge-base', '--is-ancestor', remote.commitSha, local.commitSha],
+          { timeoutMs: 4000 }
+        ).catch(() => null);
+        if (anc && anc.code === 0) {
+          status = 'ahead';
+        }
+      }
     }
-  } else if (local.commitSha === remote.commitSha) {
+  } else if (!local.commitSha && local.mode === 'copy' && remote.fileHashes) {
+    const verified = verifyLocalFilesAgainstManifest(pluginRoot, remote.fileHashes);
+    if (verified.checked && verified.matched) {
+      const now = Date.now();
+      local.commitSha = remote.commitSha;
+      local.shortSha = remote.shortSha;
+      local.releaseKey = remote.releaseKey;
+      local.updatedAt = now;
+      try {
+        writeStoredUpdateMeta(pluginRoot, {
+          repoUrl: meta.repoUrl,
+          branch: meta.branch,
+          tag: remote.tag,
+          releaseChannel: 'release',
+          releaseKey: remote.releaseKey,
+          commitSha: remote.commitSha,
+          shortSha: remote.shortSha,
+          commitMessage: remote.commitMessage,
+          commitDate: remote.commitDate,
+          publishedAt: remote.publishedAt,
+          version: meta.version,
+          updatedAt: now,
+          managedFiles: remote.managedFiles,
+        });
+      } catch {
+        // ignore if pluginRoot is read-only
+      }
+      status = 'up-to-date';
+    } else {
+      status = 'update-available';
+    }
+  } else if (local.releaseKey && remote.releaseKey && local.releaseKey === remote.releaseKey) {
     status = 'up-to-date';
   } else {
     status = 'update-available';
-    if (local.mode === 'git' && local.repoRoot) {
-      // If remote commit is already an ancestor of local HEAD, local has unpushed commits.
-      const anc = await runCommand(
-        'git',
-        ['-C', local.repoRoot, 'merge-base', '--is-ancestor', remote.commitSha, local.commitSha],
-        { timeoutMs: 4000 }
-      ).catch(() => null);
-      if (anc && anc.code === 0) {
-        status = 'ahead';
-      }
-    }
   }
 
   return {
     checkedAt: Date.now(),
+    channel: 'release',
+    tag: remote.tag,
     branch: meta.branch,
     githubUrl: meta.githubUrl,
-    repoUrl: meta.repoUrl,
+    releaseUrl: remote.releaseUrl,
     version: meta.version,
+    remoteVersion: remote.version,
     mode: local.mode,
-    localBranch: local.branch,
     dirty: Boolean(local.dirty),
     localCommit: local.commitSha || null,
     localShortCommit: local.shortSha || null,
-    localUpdatedAt: local.updatedAt || null,
-    remoteCommit: remote.commitSha,
-    remoteShortCommit: remote.shortSha,
-    remoteMessage: remote.commitMessage || '',
-    remoteDate: remote.commitDate || '',
-    remoteCommitUrl: remote.commitUrl || meta.githubUrl,
+    remoteCommit: remote.commitSha || null,
+    remoteShortCommit: remote.shortSha || null,
+    releaseKey: remote.releaseKey,
+    publishedAt: remote.publishedAt || '',
     source: remote.source,
     status,
-    hasUpdate: status === 'update-available' || status === 'unknown-local',
+    hasUpdate: status === 'update-available',
   };
 }
 
@@ -629,13 +697,26 @@ function listRelativeFiles(rootDir, relBase = '') {
   return out;
 }
 
-function locateSourcePluginDir(treeDir, expectedSubdir) {
-  if (fs.existsSync(path.join(treeDir, 'plugin.json'))) {
-    return treeDir;
+function locateSourcePluginDir(extractDir, expectedSubdir) {
+  if (fs.existsSync(path.join(extractDir, 'plugin.json'))) {
+    return extractDir;
   }
-  const nested = path.join(treeDir, expectedSubdir || DEFAULT_PLUGIN_SUBDIR);
+  const nested = path.join(extractDir, expectedSubdir || DEFAULT_PLUGIN_SUBDIR);
   if (fs.existsSync(path.join(nested, 'plugin.json'))) {
     return nested;
+  }
+  const topDirs = fs
+    .readdirSync(extractDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory());
+  if (topDirs.length === 1) {
+    const single = path.join(extractDir, topDirs[0].name);
+    if (fs.existsSync(path.join(single, 'plugin.json'))) {
+      return single;
+    }
+    const singleNested = path.join(single, expectedSubdir || DEFAULT_PLUGIN_SUBDIR);
+    if (fs.existsSync(path.join(singleNested, 'plugin.json'))) {
+      return singleNested;
+    }
   }
   return null;
 }
@@ -645,119 +726,22 @@ async function validatePluginDir(srcDir) {
     (rel) => !fs.existsSync(path.join(srcDir, ...rel.split('/')))
   );
   if (missing.length > 0) {
-    throw new Error(`远程包缺少必要文件: ${missing.join(', ')}`);
+    throw new Error(`Release 包缺少必要文件: ${missing.join(', ')}`);
   }
   try {
     JSON.parse(fs.readFileSync(path.join(srcDir, 'plugin.json'), 'utf8'));
   } catch (err) {
-    throw new Error(`远程 plugin.json 解析失败: ${err?.message || err}`);
+    throw new Error(`Release plugin.json 解析失败: ${err?.message || err}`);
   }
   for (const jsRel of ['server/dist/index.mjs', 'sidecars/agy_claude_codex/server.mjs']) {
     const target = path.join(srcDir, ...jsRel.split('/'));
     const check = await runCommand(process.execPath, ['--check', target], { timeoutMs: 15_000 });
     if (check.code !== 0) {
       throw new Error(
-        `远程脚本语法校验失败 (${jsRel}): ${(check.stderr || check.stdout || '').trim()}`
+        `Release 脚本语法校验失败 (${jsRel}): ${(check.stderr || check.stdout || '').trim()}`
       );
     }
   }
-}
-
-async function downloadMainToStaging(meta, stagingDir) {
-  const cloneDir = path.join(stagingDir, 'repo');
-  let gitMissing = false;
-  try {
-    const cloneRes = await runCommand(
-      'git',
-      [
-        'clone',
-        '--depth',
-        '1',
-        '--branch',
-        meta.branch,
-        '--single-branch',
-        meta.repoUrl,
-        cloneDir,
-      ],
-      { timeoutMs: 90_000 }
-    );
-    if (cloneRes.code !== 0) {
-      throw new Error(
-        (cloneRes.stderr || cloneRes.stdout || `git clone exit ${cloneRes.code}`).trim()
-      );
-    }
-    const [headRes, logRes] = await Promise.all([
-      runCommand('git', ['-C', cloneDir, 'rev-parse', 'HEAD'], { timeoutMs: 5000 }),
-      runCommand('git', ['-C', cloneDir, 'log', '-1', '--format=%s%n%cI'], {
-        timeoutMs: 5000,
-      }),
-    ]);
-    const commitSha = headRes.code === 0 ? headRes.stdout.trim().toLowerCase() : '';
-    const logLines = logRes.code === 0 ? logRes.stdout.split(/\r?\n/) : [];
-    return {
-      treeDir: cloneDir,
-      commitSha,
-      shortSha: commitSha ? commitSha.slice(0, 7) : '',
-      commitMessage: (logLines[0] || '').trim(),
-      commitDate: (logLines[1] || '').trim(),
-    };
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      gitMissing = true;
-    } else {
-      throw err;
-    }
-  }
-
-  // Fallback when git is not installed: fetch GitHub main tarball and unpack with system tar.
-  if (!gitMissing) {
-    throw new Error('下载远程 main 分支失败');
-  }
-  const tarballUrl = `https://codeload.github.com/${encodeURIComponent(meta.owner)}/${encodeURIComponent(meta.repo)}/tar.gz/refs/heads/${encodeURIComponent(meta.branch)}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90_000);
-  const tgzPath = path.join(stagingDir, 'main.tar.gz');
-  const extractDir = path.join(stagingDir, 'extract');
-  fs.mkdirSync(extractDir, { recursive: true });
-  try {
-    const res = await fetch(tarballUrl, {
-      method: 'GET',
-      headers: { 'User-Agent': 'agy-claude-codex-plugin' },
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      throw new Error(`下载源码包失败 (HTTP ${res.status})`);
-    }
-    const buf = Buffer.from(await res.arrayBuffer());
-    fs.writeFileSync(tgzPath, buf);
-  } finally {
-    clearTimeout(timer);
-  }
-
-  const tarRes = await runCommand('tar', ['-xzf', tgzPath, '-C', extractDir], {
-    timeoutMs: 60_000,
-  });
-  if (tarRes.code !== 0) {
-    throw new Error(`解压更新包失败: ${(tarRes.stderr || tarRes.stdout || '').trim()}`);
-  }
-  const topEntries = fs
-    .readdirSync(extractDir, { withFileTypes: true })
-    .filter((d) => d.isDirectory());
-  const treeDir =
-    topEntries.length === 1 ? path.join(extractDir, topEntries[0].name) : extractDir;
-  const remoteInfo = await fetchRemoteViaGithubApi(meta).catch(() => ({
-    commitSha: '',
-    shortSha: '',
-    commitMessage: '',
-    commitDate: '',
-  }));
-  return {
-    treeDir,
-    commitSha: remoteInfo.commitSha,
-    shortSha: remoteInfo.shortSha,
-    commitMessage: remoteInfo.commitMessage,
-    commitDate: remoteInfo.commitDate,
-  };
 }
 
 function pruneEmptyParents(filePath, stopDir) {
@@ -785,7 +769,6 @@ function syncDirectoryFiles(srcDir, dstDir, previousManagedFiles) {
     fs.copyFileSync(srcPath, dstPath);
   }
 
-  // Clean up files removed in the newer release (only from our previous managed manifest).
   for (const oldRel of previousManagedFiles || []) {
     if (nextSet.has(oldRel)) continue;
     const topSeg = oldRel.split('/')[0];
@@ -812,90 +795,65 @@ export function applyPluginUpdate({ pluginRoot, dataDir, force = false }) {
   const job = (async () => {
     const meta = readPluginMeta(pluginRoot);
     const local = await getLocalUpdateInfo(pluginRoot);
+    if (local.mode === 'git' && local.dirty) {
+      throw new Error('插件目录位于 Git 仓库且存在未提交改动，已取消更新以避免覆盖本地修改');
+    }
 
-    if (local.mode === 'git' && local.repoRoot) {
-      if (local.dirty) {
-        throw new Error('插件目录位于 Git 仓库且存在未提交改动，已取消更新以避免覆盖本地修改');
-      }
-      if (local.branch !== meta.branch) {
-        throw new Error(`当前 Git 分支为 ${local.branch || 'detached'}（非 ${meta.branch}），请先切换到 ${meta.branch} 分支后再更新`);
-      }
-
-      const fetchRes = await runCommand(
-        'git',
-        ['-C', local.repoRoot, 'fetch', 'origin', meta.branch],
-        { timeoutMs: 60_000 }
-      );
-      if (fetchRes.code !== 0) {
-        throw new Error(`拉取远程 ${meta.branch} 失败: ${(fetchRes.stderr || fetchRes.stdout || '').trim()}`);
-      }
-
-      const pullRes = await runCommand(
-        'git',
-        ['-C', local.repoRoot, 'pull', '--ff-only', 'origin', meta.branch],
-        { timeoutMs: 60_000 }
-      );
-      if (pullRes.code !== 0) {
-        throw new Error(
-          `快进合并远程 ${meta.branch} 失败（本地分支可能已分叉）: ${(pullRes.stderr || pullRes.stdout || '').trim()}`
-        );
-      }
-
-      await validatePluginDir(pluginRoot);
-      const afterLocal = await getLocalUpdateInfo(pluginRoot);
-      const afterMeta = readPluginMeta(pluginRoot);
-      const changed = Boolean(afterLocal.commitSha && afterLocal.commitSha !== local.commitSha);
+    const remote = await fetchLatestRelease(meta);
+    const sameCommit =
+      !force &&
+      ((local.commitSha && remote.commitSha && local.commitSha === remote.commitSha) ||
+        (local.releaseKey && remote.releaseKey && local.releaseKey === remote.releaseKey));
+    if (sameCommit) {
       return {
-        updated: changed,
-        alreadyUpToDate: !changed,
-        requiresRestart: changed || Boolean(force),
-        mode: 'git',
+        updated: false,
+        alreadyUpToDate: true,
+        requiresRestart: false,
+        channel: 'release',
+        tag: remote.tag,
         branch: meta.branch,
         beforeCommit: local.commitSha || null,
-        afterCommit: afterLocal.commitSha || null,
-        shortCommit: afterLocal.shortSha || '',
-        commitMessage: afterLocal.commitMessage || '',
-        commitDate: afterLocal.commitDate || '',
-        version: afterMeta.version,
-        githubUrl: afterMeta.githubUrl,
+        afterCommit: remote.commitSha || null,
+        shortCommit: remote.shortSha || '',
+        releaseKey: remote.releaseKey,
+        publishedAt: remote.publishedAt,
+        version: meta.version,
+        githubUrl: meta.githubUrl,
+        releaseUrl: remote.releaseUrl,
       };
     }
 
-    // Standard copied plugin installation: clone/fetch remote main to staging, validate, sync.
     const stagingRoot = path.join(dataDir, '.update-staging');
     const stagingDir = path.join(
       stagingRoot,
-      `run-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+      `release-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
     );
-    fs.mkdirSync(stagingDir, { recursive: true });
+    const tarPath = path.join(stagingDir, remote.assetName || DEFAULT_RELEASE_ASSET);
+    const extractDir = path.join(stagingDir, 'extract');
+    fs.mkdirSync(extractDir, { recursive: true });
 
     try {
-      const downloaded = await downloadMainToStaging(meta, stagingDir);
-      const srcPluginDir = locateSourcePluginDir(downloaded.treeDir, meta.name);
+      await downloadUrlToFile(remote.downloadUrl, tarPath, { timeoutMs: 90_000 });
+
+      if (remote.sha256) {
+        const actualSha = fileSha256(tarPath);
+        if (actualSha !== remote.sha256) {
+          throw new Error('Release 安装包 SHA-256 校验失败，已中止更新');
+        }
+      }
+
+      const tarRes = await runCommand('tar', ['-xzf', tarPath, '-C', extractDir], {
+        timeoutMs: 60_000,
+      });
+      if (tarRes.code !== 0) {
+        throw new Error(`解压 Release 包失败: ${(tarRes.stderr || tarRes.stdout || '').trim()}`);
+      }
+
+      const srcPluginDir = locateSourcePluginDir(extractDir, meta.name);
       if (!srcPluginDir) {
-        throw new Error(`远程 ${meta.branch} 分支中未找到插件清单 (plugin.json)`);
+        throw new Error('Release 包中未找到插件清单 (plugin.json)');
       }
       await validatePluginDir(srcPluginDir);
-
-      const alreadySame =
-        !force &&
-        Boolean(local.commitSha && downloaded.commitSha && local.commitSha === downloaded.commitSha);
-      if (alreadySame) {
-        return {
-          updated: false,
-          alreadyUpToDate: true,
-          requiresRestart: false,
-          mode: 'copy',
-          branch: meta.branch,
-          beforeCommit: local.commitSha,
-          afterCommit: downloaded.commitSha,
-          shortCommit: downloaded.shortSha,
-          commitMessage: downloaded.commitMessage,
-          commitDate: downloaded.commitDate,
-          version: meta.version,
-          githubUrl: meta.githubUrl,
-        };
-      }
 
       const prevStored = readStoredUpdateMeta(pluginRoot);
       const managedFiles = syncDirectoryFiles(
@@ -908,10 +866,14 @@ export function applyPluginUpdate({ pluginRoot, dataDir, force = false }) {
       writeStoredUpdateMeta(pluginRoot, {
         repoUrl: meta.repoUrl,
         branch: meta.branch,
-        commitSha: downloaded.commitSha,
-        shortSha: downloaded.shortSha,
-        commitMessage: downloaded.commitMessage,
-        commitDate: downloaded.commitDate,
+        tag: remote.tag,
+        releaseChannel: 'release',
+        releaseKey: remote.releaseKey,
+        commitSha: remote.commitSha,
+        shortSha: remote.shortSha,
+        commitMessage: remote.commitMessage,
+        commitDate: remote.commitDate,
+        publishedAt: remote.publishedAt,
         version: afterMeta.version,
         updatedAt: Date.now(),
         managedFiles,
@@ -921,15 +883,17 @@ export function applyPluginUpdate({ pluginRoot, dataDir, force = false }) {
         updated: true,
         alreadyUpToDate: false,
         requiresRestart: true,
-        mode: 'copy',
+        channel: 'release',
+        tag: remote.tag,
         branch: meta.branch,
         beforeCommit: local.commitSha || null,
-        afterCommit: downloaded.commitSha || null,
-        shortCommit: downloaded.shortSha,
-        commitMessage: downloaded.commitMessage,
-        commitDate: downloaded.commitDate,
+        afterCommit: remote.commitSha || null,
+        shortCommit: remote.shortSha || '',
+        releaseKey: remote.releaseKey,
+        publishedAt: remote.publishedAt,
         version: afterMeta.version,
         githubUrl: afterMeta.githubUrl,
+        releaseUrl: remote.releaseUrl,
       };
     } finally {
       try {

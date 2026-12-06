@@ -152,6 +152,7 @@ const state = {
     defaultCwd: '',
     effectiveCwd: '',
     followConversationCwd: true,
+    notifyUpdates: true,
     cwdSource: 'manual',
     conversationCwd: '',
   },
@@ -178,9 +179,9 @@ const state = {
   updateChecking: false,
   updateCheckingSilent: false,
   updateApplying: false,
-  updateError: '',
   updateConfirmUntil: 0,
   lastAutoUpdateCheckAt: 0,
+  notifiedReleaseKey: '',
   // Monotonic seq of the last focusRequest consumed from app_get_state.
   lastFocusSeq: 0,
   openPopover: null, // 'model' | 'mode' | 'extra' | 'context' | 'slash' | null
@@ -236,9 +237,8 @@ const els = {
   chkFollowCwd: document.getElementById('chkFollowCwd'),
   cwdStatusHint: document.getElementById('cwdStatusHint'),
   btnOpenGithub: document.getElementById('btnOpenGithub'),
-  pluginBranchBadge: document.getElementById('pluginBranchBadge'),
+  chkNotifyUpdate: document.getElementById('chkNotifyUpdate'),
   pluginStatusLine: document.getElementById('pluginStatusLine'),
-  pluginUpdateBox: document.getElementById('pluginUpdateBox'),
   btnPluginRefresh: document.getElementById('btnPluginRefresh'),
   btnCheckUpdate: document.getElementById('btnCheckUpdate'),
   btnApplyUpdate: document.getElementById('btnApplyUpdate'),
@@ -1242,6 +1242,7 @@ function renderSettingsDrawer() {
   if (state.settingsOpen) {
     renderCwdSettings();
     renderEngineChrome();
+    renderUpdateSection();
     if (state.settingsView === 'archive') {
       renderArchivedList();
     }
@@ -1255,16 +1256,10 @@ function isUiOutdated(s) {
 }
 
 const DEFAULT_GITHUB_URL = 'https://github.com/wdnmd123-zzz/agy-claude-codex';
-const AUTO_UPDATE_CHECK_TTL_MS = 10 * 60 * 1000;
+const AUTO_UPDATE_CHECK_TTL_MS = 15 * 60 * 1000;
 
-function formatCommitDate(isoStr) {
-  if (!isoStr) return '';
-  const d = new Date(isoStr);
-  if (Number.isNaN(d.getTime())) return '';
-  const now = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  return d.getFullYear() === now.getFullYear() ? md : `${d.getFullYear()}-${md}`;
+function isNotifyUpdatesEnabled() {
+  return state.config?.notifyUpdates !== false;
 }
 
 async function openGithubUrl(targetUrl) {
@@ -1293,76 +1288,18 @@ async function openGithubUrl(targetUrl) {
 function renderUpdateSection() {
   const s = state.pluginStatus;
   const info = state.updateInfo;
-  const branch = info?.branch || s?.updateBranch || 'main';
-  const localShort = info?.localShortCommit || s?.localShortCommit || '';
   const githubUrl = s?.githubUrl || info?.githubUrl || DEFAULT_GITHUB_URL;
+  const notifyEnabled = isNotifyUpdatesEnabled();
+  const hasUpdate = Boolean(info?.hasUpdate);
 
   if (els.btnOpenGithub) {
     els.btnOpenGithub.title = `打开 GitHub 仓库 (${githubUrl.replace(/^https?:\/\//, '')})`;
   }
-  if (els.pluginBranchBadge) {
-    els.pluginBranchBadge.textContent = localShort ? `${branch} @ ${localShort}` : branch;
-    els.pluginBranchBadge.title = localShort
-      ? `当前跟踪远程 ${branch} 分支（本地提交 ${localShort}）`
-      : `更新跟随远程 ${branch} 分支`;
+  if (els.chkNotifyUpdate) {
+    els.chkNotifyUpdate.checked = notifyEnabled;
   }
-
-  const box = els.pluginUpdateBox;
-  if (box) {
-    box.className = 'plugin-update-box';
-    if (state.updateApplying) {
-      box.style.display = '';
-      box.textContent = `正在从远程 ${branch} 拉取最新版本并校验文件…`;
-    } else if (state.updateChecking && !state.updateCheckingSilent) {
-      box.style.display = '';
-      box.textContent = `正在检查远程 ${branch} 分支…`;
-    } else if (state.updateError) {
-      box.style.display = '';
-      box.classList.add('is-error');
-      box.textContent = state.updateError;
-    } else if (info) {
-      box.style.display = '';
-      const commitBtn = info.remoteShortCommit
-        ? `<button type="button" class="plugin-update-commit" data-url="${escapeHtml(info.remoteCommitUrl || githubUrl)}" title="在 GitHub 查看该提交">${escapeHtml(info.branch || 'main')} @ ${escapeHtml(info.remoteShortCommit)}</button>`
-        : '';
-      const dateStr = formatCommitDate(info.remoteDate);
-      const msgHtml = info.remoteMessage
-        ? `<div class="plugin-update-msg">${escapeHtml(info.remoteMessage)}</div>`
-        : '';
-      let titleLeft = '';
-      let metaParts = [];
-
-      if (info.status === 'up-to-date') {
-        titleLeft = `<span class="plugin-update-ok">✓ 已是最新</span>`;
-        if (dateStr) metaParts.push(`更新于 ${dateStr}`);
-      } else if (info.status === 'ahead') {
-        titleLeft = `<span>本地提交领先远程</span>`;
-        if (info.localShortCommit) metaParts.push(`本地 ${info.localShortCommit}`);
-        if (dateStr) metaParts.push(`远程提交于 ${dateStr}`);
-      } else if (info.status === 'update-available') {
-        box.classList.add('has-update');
-        titleLeft = `<span>发现远程新版本</span>`;
-        if (info.localShortCommit) metaParts.push(`当前 ${info.localShortCommit}`);
-        if (dateStr) metaParts.push(`提交于 ${dateStr}`);
-      } else {
-        box.classList.add('has-update');
-        titleLeft = `<span>远程 ${escapeHtml(branch)} 最新提交</span>`;
-        if (dateStr) metaParts.push(`提交于 ${dateStr}`);
-        metaParts.push('本地尚未记录提交版本，可点击同步更新');
-      }
-
-      if (info.dirty) {
-        metaParts.push('Git 工作区有未提交改动，暂不可自动更新');
-      }
-
-      const metaHtml = metaParts.length
-        ? `<div class="plugin-update-meta">${escapeHtml(metaParts.join(' · '))}</div>`
-        : '';
-      box.innerHTML = `<div class="plugin-update-title">${titleLeft}${commitBtn}</div>${msgHtml}${metaHtml}`;
-    } else {
-      box.style.display = 'none';
-      box.textContent = '';
-    }
+  if (els.btnSettings) {
+    els.btnSettings.classList.toggle('has-update-dot', notifyEnabled && hasUpdate);
   }
 
   const hardBusy = state.pluginBusy || state.updateApplying;
@@ -1374,18 +1311,13 @@ function renderUpdateSection() {
       state.updateChecking && !state.updateCheckingSilent ? '检查中…' : '检查更新';
   }
   if (els.btnApplyUpdate) {
-    const canOfferUpdate =
-      state.updateApplying ||
-      (info && (info.status === 'update-available' || info.status === 'unknown-local'));
-    els.btnApplyUpdate.style.display = canOfferUpdate ? '' : 'none';
+    const showUpdateBtn = state.updateApplying || hasUpdate;
+    els.btnApplyUpdate.style.display = showUpdateBtn ? '' : 'none';
     els.btnApplyUpdate.disabled = checkBusy || Boolean(info?.dirty);
-    if (state.updateApplying) {
-      els.btnApplyUpdate.textContent = '更新中…';
-    } else if (info?.status === 'unknown-local') {
-      els.btnApplyUpdate.textContent = `↑ 同步 ${branch}`;
-    } else {
-      els.btnApplyUpdate.textContent = '↑ 立即更新';
-    }
+    els.btnApplyUpdate.textContent = state.updateApplying ? '更新中…' : '↑ 立即更新';
+    els.btnApplyUpdate.title = info?.dirty
+      ? 'Git 工作区有未提交改动，暂不可自动更新'
+      : '从 GitHub Release 下载最新版本并自动重启插件';
   }
 }
 
@@ -1440,30 +1372,38 @@ async function checkPluginUpdate({ silent = false } = {}) {
   }
   state.updateChecking = true;
   state.updateCheckingSilent = Boolean(silent);
-  if (!silent) state.updateError = '';
   renderUpdateSection();
   try {
     const res = await callServer('app_check_plugin_update', {}, { timeout: 25000 });
     state.updateInfo = res?.update || null;
     if (res?.status) state.pluginStatus = res.status;
-    state.updateError = '';
     state.lastAutoUpdateCheckAt = Date.now();
-    if (!state.updateCheckingSilent && state.updateInfo) {
-      if (state.updateInfo.status === 'up-to-date') {
-        showToast(`已是最新版本 (${state.updateInfo.branch} @ ${state.updateInfo.remoteShortCommit})`);
-      } else if (state.updateInfo.status === 'update-available') {
-        showToast(`发现新版本: ${state.updateInfo.branch} @ ${state.updateInfo.remoteShortCommit}`);
-      } else if (state.updateInfo.status === 'ahead') {
-        showToast('当前本地提交领先远程 main');
+    const info = state.updateInfo;
+    if (!state.updateCheckingSilent && info) {
+      if (info.hasUpdate) {
+        showToast(
+          info.dirty
+            ? '发现新版本，但当前 Git 工作区有未提交改动'
+            : '发现新版本，点击「立即更新」即可升级'
+        );
+      } else if (info.status === 'ahead') {
+        showToast('当前本地版本领先最新 Release');
       } else {
-        showToast(`远程 ${state.updateInfo.branch} 最新: ${state.updateInfo.remoteShortCommit}`);
+        showToast('当前已是最新版本');
       }
+    } else if (
+      state.updateCheckingSilent &&
+      info?.hasUpdate &&
+      isNotifyUpdatesEnabled() &&
+      info.releaseKey &&
+      info.releaseKey !== state.notifiedReleaseKey
+    ) {
+      state.notifiedReleaseKey = info.releaseKey;
+      showToast('发现插件新版本，可在 ⚙ 设置中更新');
     }
   } catch (err) {
     if (!state.updateCheckingSilent) {
-      const msg = err?.message || String(err);
-      state.updateError = msg;
-      showToast(msg);
+      showToast(err?.message || String(err));
     }
   } finally {
     state.updateChecking = false;
@@ -1482,9 +1422,8 @@ async function applyPluginUpdate() {
   }
   state.updateConfirmUntil = 0;
   state.updateApplying = true;
-  state.updateError = '';
   renderUpdateSection();
-  showToast('正在从远程 main 拉取更新…');
+  showToast('正在从 GitHub Release 下载更新…');
 
   try {
     const oldPid = before?.pid ?? null;
@@ -1497,23 +1436,20 @@ async function applyPluginUpdate() {
         state.updateInfo = res.status.lastUpdateCheck;
       }
       renderPluginStatus();
-      showToast('当前已是远程 main 最新版本');
+      showToast('当前已是最新版本');
       return;
     }
 
-    const tag = res?.shortCommit ? `main @ ${res.shortCommit}` : '最新 main';
-    showToast(`已更新至 ${tag}，正在重启插件服务…`);
+    showToast('更新完成，正在重启插件服务…');
     const restarted = await waitForSidecarHealth(oldPid, 25000);
     if (!restarted) {
       showToast('更新已写入，正在刷新界面…');
     }
     window.location.reload();
   } catch (err) {
-    const msg = err?.message || String(err);
-    state.updateError = msg;
     state.updateApplying = false;
     renderPluginStatus();
-    showToast(msg);
+    showToast(err?.message || String(err));
   }
 }
 
@@ -1597,11 +1533,20 @@ els.btnApplyUpdate?.addEventListener('click', (e) => {
   applyPluginUpdate();
 });
 
-els.pluginUpdateBox?.addEventListener('click', (e) => {
-  const commitBtn = e.target.closest('.plugin-update-commit');
-  if (!commitBtn) return;
+els.chkNotifyUpdate?.addEventListener('change', async (e) => {
   e.stopPropagation();
-  openGithubUrl(commitBtn.dataset.url || '');
+  const enabled = Boolean(els.chkNotifyUpdate.checked);
+  try {
+    await updateConfig({ notifyUpdates: enabled });
+    renderUpdateSection();
+    showToast(enabled ? '已开启新版本更新提示' : '已关闭新版本更新提示');
+    if (enabled && Date.now() - state.lastAutoUpdateCheckAt > AUTO_UPDATE_CHECK_TTL_MS) {
+      checkPluginUpdate({ silent: true });
+    }
+  } catch (err) {
+    els.chkNotifyUpdate.checked = !enabled;
+    showToast('保存设置失败: ' + (err?.message || err));
+  }
 });
 
 function renderAttachments() {
@@ -3525,6 +3470,7 @@ els.btnSettings.addEventListener('click', (e) => {
     loadPluginStatus().then(() => {
       if (
         state.settingsOpen &&
+        isNotifyUpdatesEnabled() &&
         Date.now() - state.lastAutoUpdateCheckAt > AUTO_UPDATE_CHECK_TTL_MS
       ) {
         checkPluginUpdate({ silent: true });
@@ -4080,7 +4026,15 @@ function startBootLoops() {
   renderEngineChrome();
   schedulePoll(1000);
   liveClockTimer = setInterval(updateLiveClock, 1000);
-  loadPluginStatus();
+  loadPluginStatus().then(() => {
+    if (
+      !disposed &&
+      isNotifyUpdatesEnabled() &&
+      Date.now() - state.lastAutoUpdateCheckAt > AUTO_UPDATE_CHECK_TTL_MS
+    ) {
+      checkPluginUpdate({ silent: true });
+    }
+  });
 }
 
 // Apply the first full state snapshot, then focus the active engine's own latest
