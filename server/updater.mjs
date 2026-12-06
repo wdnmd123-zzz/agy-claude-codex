@@ -16,6 +16,17 @@ const REQUIRED_PLUGIN_FILES = [
   'sidecars/agy_claude_codex/server.mjs',
   'sidecars/agy_claude_codex/sidecar.json',
 ];
+const FINGERPRINT_PLUGIN_FILES = [
+  'plugin.json',
+  'mcp_config.json',
+  'hooks.json',
+  'server/core.mjs',
+  'server/updater.mjs',
+  'server/dist/index.mjs',
+  'sidecars/agy_claude_codex/server.mjs',
+  'sidecars/agy_claude_codex/sidecar.json',
+  'ui/dist/app.html',
+];
 const PROTECTED_TOP_ENTRIES = new Set(['.git', 'node_modules', UPDATE_META_FILENAME]);
 
 function parseGithubSlug(rawUrl) {
@@ -349,12 +360,17 @@ async function fetchRemoteViaGithubApi(meta) {
       typeof data?.html_url === 'string' && data.html_url
         ? data.html_url
         : `${meta.githubUrl}/commit/${sha}`;
+    const treeSha =
+      typeof data?.commit?.tree?.sha === 'string' && /^[0-9a-f]{40}$/i.test(data.commit.tree.sha)
+        ? data.commit.tree.sha.trim().toLowerCase()
+        : '';
     return {
       commitSha: sha,
       shortSha: sha.slice(0, 7),
       commitMessage,
       commitDate,
       commitUrl,
+      treeSha,
       source: 'github-api',
     };
   } finally {
@@ -385,8 +401,121 @@ async function fetchRemoteViaGitLsRemote(meta) {
     commitMessage: '',
     commitDate: '',
     commitUrl: `${meta.githubUrl}/commit/${sha}`,
+    treeSha: '',
     source: 'git-ls-remote',
   };
+}
+
+function gitBlobSha(buf) {
+  const header = Buffer.from(`blob ${buf.length}\0`, 'utf8');
+  return crypto.createHash('sha1').update(header).update(buf).digest('hex');
+}
+
+function bufferCrlfToLf(buf) {
+  const out = Buffer.allocUnsafe(buf.length);
+  let j = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0d && i + 1 < buf.length && buf[i + 1] === 0x0a) continue;
+    out[j++] = buf[i];
+  }
+  return j === buf.length ? buf : out.subarray(0, j);
+}
+
+function bufferLfToCrlf(buf) {
+  let extra = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0a && (i === 0 || buf[i - 1] !== 0x0d)) extra += 1;
+  }
+  if (extra === 0) return buf;
+  const out = Buffer.allocUnsafe(buf.length + extra);
+  let j = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0a && (i === 0 || buf[i - 1] !== 0x0d)) {
+      out[j++] = 0x0d;
+    }
+    out[j++] = buf[i];
+  }
+  return out;
+}
+
+function localFileMatchesGitBlob(filePath, expectedSha) {
+  let buf;
+  try {
+    buf = fs.readFileSync(filePath);
+  } catch {
+    return false;
+  }
+  if (gitBlobSha(buf) === expectedSha) return true;
+  const lfBuf = bufferCrlfToLf(buf);
+  if (lfBuf !== buf && gitBlobSha(lfBuf) === expectedSha) return true;
+  const crlfBuf = bufferLfToCrlf(lfBuf);
+  if (crlfBuf !== buf && crlfBuf !== lfBuf && gitBlobSha(crlfBuf) === expectedSha) return true;
+  return false;
+}
+
+async function fetchRemoteTreeBlobs(meta, treeSha) {
+  if (!treeSha) return null;
+  const apiUrl = `https://api.github.com/repos/${encodeURIComponent(meta.owner)}/${encodeURIComponent(meta.repo)}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetch(apiUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'agy-claude-codex-plugin',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!Array.isArray(data?.tree)) return null;
+    const blobs = new Map();
+    for (const item of data.tree) {
+      if (item?.type === 'blob' && typeof item.path === 'string' && typeof item.sha === 'string') {
+        blobs.set(item.path, item.sha.toLowerCase());
+      }
+    }
+    return blobs;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyCopyMatchesRemoteTree(pluginRoot, meta, remote) {
+  const blobs = await fetchRemoteTreeBlobs(meta, remote.treeSha);
+  if (!blobs || blobs.size === 0) return { checked: false, matched: false, managedFiles: [] };
+
+  let prefix = '';
+  if (!blobs.has('plugin.json') && blobs.has(`${meta.name}/plugin.json`)) {
+    prefix = `${meta.name}/`;
+  } else if (!blobs.has('plugin.json') && blobs.has(`${DEFAULT_PLUGIN_SUBDIR}/plugin.json`)) {
+    prefix = `${DEFAULT_PLUGIN_SUBDIR}/`;
+  }
+
+  const targets = FINGERPRINT_PLUGIN_FILES.filter((rel) => blobs.has(`${prefix}${rel}`));
+  if (targets.length < 3) return { checked: false, matched: false, managedFiles: [] };
+
+  for (const rel of targets) {
+    const remoteSha = blobs.get(`${prefix}${rel}`);
+    const localPath = path.join(pluginRoot, ...rel.split('/'));
+    if (!localFileMatchesGitBlob(localPath, remoteSha)) {
+      return { checked: true, matched: false, managedFiles: [] };
+    }
+  }
+
+  const managedFiles = [];
+  for (const fullPath of blobs.keys()) {
+    if (prefix && !fullPath.startsWith(prefix)) continue;
+    const rel = prefix ? fullPath.slice(prefix.length) : fullPath;
+    if (!rel) continue;
+    const topSeg = rel.split('/')[0];
+    if (PROTECTED_TOP_ENTRIES.has(topSeg)) continue;
+    managedFiles.push(rel);
+  }
+  return { checked: true, matched: true, managedFiles };
 }
 
 export async function fetchRemoteMainInfo(meta) {
@@ -414,7 +543,37 @@ export async function checkPluginUpdate(pluginRoot) {
 
   let status;
   if (!local.commitSha) {
-    status = 'unknown-local';
+    if (local.mode === 'copy' && remote.treeSha) {
+      const verified = await verifyCopyMatchesRemoteTree(pluginRoot, meta, remote);
+      if (verified.checked && verified.matched) {
+        const now = Date.now();
+        local.commitSha = remote.commitSha;
+        local.shortSha = remote.shortSha;
+        local.updatedAt = now;
+        try {
+          writeStoredUpdateMeta(pluginRoot, {
+            repoUrl: meta.repoUrl,
+            branch: meta.branch,
+            commitSha: remote.commitSha,
+            shortSha: remote.shortSha,
+            commitMessage: remote.commitMessage || '',
+            commitDate: remote.commitDate || '',
+            version: meta.version,
+            updatedAt: now,
+            managedFiles: verified.managedFiles,
+          });
+        } catch {
+          // ignore if pluginRoot is read-only
+        }
+        status = 'up-to-date';
+      } else if (verified.checked && !verified.matched) {
+        status = 'update-available';
+      } else {
+        status = 'unknown-local';
+      }
+    } else {
+      status = 'unknown-local';
+    }
   } else if (local.commitSha === remote.commitSha) {
     status = 'up-to-date';
   } else {
