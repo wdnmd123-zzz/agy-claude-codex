@@ -1081,16 +1081,44 @@ export function createRunnerEngine(options = {}) {
       resumeSessionId,
       attachments: cleanAttachments,
     });
+    const finalArgs = [...(Array.isArray(cli.argsPrefix) ? cli.argsPrefix : []), ...args];
+
+    const quoteWinCmdToken = (token, isCommand = false) => {
+      const str = String(token ?? '');
+      if (!str) return '""';
+      if (isCommand) {
+        return /[\s&|<>^()]/.test(str) && !(str.startsWith('"') && str.endsWith('"'))
+          ? `"${str.replace(/"/g, '')}"`
+          : str;
+      }
+      if (!/[\s"&|<>^()]/.test(str)) return str;
+      return `"${str.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+    };
 
     let child;
     try {
-      child = spawn(cli.command, args, {
+      const spawnOpts = {
         cwd: resolvedCwd,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
-        shell: cli.useShell,
         env: { ...process.env },
-      });
+      };
+      if (process.platform === 'win32' && cli.useShell) {
+        const cmdLine = [
+          quoteWinCmdToken(cli.command, true),
+          ...finalArgs.map((a) => quoteWinCmdToken(a, false)),
+        ].join(' ');
+        child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${cmdLine}"`], {
+          ...spawnOpts,
+          shell: false,
+          windowsVerbatimArguments: true,
+        });
+      } else {
+        child = spawn(cli.command, finalArgs, {
+          ...spawnOpts,
+          shell: Boolean(cli.useShell),
+        });
+      }
     } catch (err) {
       run.status = 'failed';
       run.isError = true;

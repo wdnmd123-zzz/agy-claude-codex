@@ -119,9 +119,71 @@ function cleanShellCommand(command) {
   return cmd;
 }
 
+function resolveNodeForShim(shimDir) {
+  if (process.platform === 'win32') {
+    const sibling = path.join(shimDir, 'node.exe');
+    if (isFile(sibling)) return sibling;
+  }
+  return process.execPath;
+}
+
+// Unwrap Windows npm/pnpm/yarn `.cmd`/`.bat` shims so we can spawn `node.exe <script.js>`
+// or a native `.exe` directly with `shell: false`. This avoids cmd.exe splitting paths
+// containing spaces (e.g. `C:\Program Files\nodejs\codex.cmd`) and mangling quoted flags
+// like `-c model_reasoning_effort="medium"`.
+function unwrapWindowsCmdShim(filePath) {
+  const dir = path.dirname(filePath);
+  const ignoredRuntimeExes = new Set(['node.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe']);
+  try {
+    const content = fs.readFileSync(filePath, 'utf8');
+    const matches = content.matchAll(/"%(?:~?dp0)%?[\\/]+([^"\r\n]+?\.(?:[cm]?js|exe))"/gi);
+    let fallbackExe = null;
+    for (const m of matches) {
+      const rel = m[1].replace(/[\\/]+/g, path.sep);
+      const target = path.resolve(dir, rel);
+      if (!isFile(target)) continue;
+      const targetExt = path.extname(target).toLowerCase();
+      if (targetExt === '.exe') {
+        if (!ignoredRuntimeExes.has(path.basename(target).toLowerCase()) && !fallbackExe) {
+          fallbackExe = target;
+        }
+        continue;
+      }
+      return { command: resolveNodeForShim(dir), argsPrefix: [target], useShell: false };
+    }
+    if (fallbackExe) {
+      return { command: fallbackExe, argsPrefix: [], useShell: false };
+    }
+  } catch {
+    // fall through to conventional sibling lookup
+  }
+
+  const conventionalJs = path.join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+  if (isFile(conventionalJs)) {
+    return { command: resolveNodeForShim(dir), argsPrefix: [conventionalJs], useShell: false };
+  }
+  const conventionalExe = path.join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.exe');
+  if (isFile(conventionalExe)) {
+    return { command: conventionalExe, argsPrefix: [], useShell: false };
+  }
+  return null;
+}
+
 function executableFor(filePath) {
   const ext = path.extname(filePath).toLowerCase();
-  return { command: filePath, useShell: ext === '.cmd' || ext === '.bat' };
+  if (process.platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
+    const unwrapped = unwrapWindowsCmdShim(filePath);
+    if (unwrapped) return unwrapped;
+    return { command: filePath, argsPrefix: [], useShell: true };
+  }
+  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+    return {
+      command: resolveNodeForShim(path.dirname(filePath)),
+      argsPrefix: [filePath],
+      useShell: false,
+    };
+  }
+  return { command: filePath, argsPrefix: [], useShell: ext === '.cmd' || ext === '.bat' };
 }
 
 function findCodexInPath() {
@@ -206,8 +268,13 @@ function npmGlobalCandidates() {
     const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
     out.push(path.join(appData, 'npm', 'codex.cmd'));
     out.push(path.join(appData, 'npm', 'codex.exe'));
+    out.push(path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'));
     out.push(path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.exe'));
+    out.push(path.join(nodeDir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js'));
     out.push(path.join(nodeDir, 'node_modules', '@openai', 'codex', 'bin', 'codex.exe'));
+    out.push(
+      path.join('C:\\Program Files\\nodejs', 'node_modules', '@openai', 'codex', 'bin', 'codex.js')
+    );
     out.push(
       path.join('C:\\Program Files\\nodejs', 'node_modules', '@openai', 'codex', 'bin', 'codex.exe')
     );
