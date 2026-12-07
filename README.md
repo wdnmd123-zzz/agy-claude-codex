@@ -229,6 +229,9 @@ npm run build:server  # 仅将 server/index.mjs + server/core.mjs + providers �
 ### 禁止行为与免责声明
 - 请勿将本插件用于账号共享、多人号池、对外 API 代理中转或高并发死循环刷量等违反服务商条款的场景；
 - 本项目为独立开源工具，与 Anthropic、OpenAI 及 Google 无任何官方隶属或背书关系；使用过程中因个人使用方式、网络环境或官方政策变动产生的限流、风控或封号等风险，由使用者自行承担。
+- 
+## 社区
+欢迎到 [LINUX DO](https://linux.do/) 社区交流使用体验、反馈问题和分享配置。
 
 ## License
 
