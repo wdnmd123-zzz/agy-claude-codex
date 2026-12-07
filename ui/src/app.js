@@ -171,6 +171,8 @@ const state = {
   filesExpanded: false,
   filesExpandedRunId: null,
   pickingCwd: false,
+  cliStatus: null,
+  checkingCli: false,
   pluginStatus: null,
   pluginBusy: false,
   pluginConfirmUntil: 0,
@@ -230,6 +232,17 @@ const els = {
   archivedList: document.getElementById('archivedList'),
   engineBadge: document.getElementById('engineBadge'),
   engineBadgeText: document.getElementById('engineBadgeText'),
+  engineClaudeStatus: document.getElementById('engineClaudeStatus'),
+  engineCodexStatus: document.getElementById('engineCodexStatus'),
+  cliStatusText: document.getElementById('cliStatusText'),
+  btnCheckCli: document.getElementById('btnCheckCli'),
+  cliMissingBanner: document.getElementById('cliMissingBanner'),
+  cliMissingTitle: document.getElementById('cliMissingTitle'),
+  cliMissingDesc: document.getElementById('cliMissingDesc'),
+  cliMissingCommand: document.getElementById('cliMissingCommand'),
+  btnCopyCliCmd: document.getElementById('btnCopyCliCmd'),
+  btnRecheckCli: document.getElementById('btnRecheckCli'),
+  btnSwitchOtherEngine: document.getElementById('btnSwitchOtherEngine'),
   headerRunTitle: document.getElementById('headerRunTitle'),
   btnEngineClaude: document.getElementById('btnEngineClaude'),
   btnEngineCodex: document.getElementById('btnEngineCodex'),
@@ -846,6 +859,9 @@ function applyPayload(payload, { autoFocusLatest = false, expectedEpoch = null }
   if (payload.config) state.config = payload.config;
   if (Array.isArray(payload.availableModels)) state.availableModels = payload.availableModels;
   if (Array.isArray(payload.skills)) state.skills = payload.skills;
+  if (payload.cliStatus && typeof payload.cliStatus === 'object') {
+    state.cliStatus = payload.cliStatus;
+  }
 
   if (shouldAutoFocus) {
     state.isNewDraft = false;
@@ -886,6 +902,9 @@ function applyConfigResponse(res) {
   if (res?.config) state.config = res.config;
   if (Array.isArray(res?.availableModels)) state.availableModels = res.availableModels;
   if (Array.isArray(res?.skills)) state.skills = res.skills;
+  if (res?.cliStatus && typeof res.cliStatus === 'object') {
+    state.cliStatus = res.cliStatus;
+  }
   if (res?.latestRunIds && typeof res.latestRunIds === 'object') {
     state.latestRunIds = {
       claude: res.latestRunIds.claude || null,
@@ -1150,6 +1169,177 @@ function updateLiveClock() {
   els.liveStatusPill.title = statusStr;
 }
 
+// ---------------------------------------------------------------------------
+// Local CLI detection status (Claude Code / Codex)
+// ---------------------------------------------------------------------------
+
+const CLI_SOURCE_LABELS = {
+  env: '环境变量',
+  native: '原生安装',
+  path: 'PATH',
+  npm: 'npm 全局',
+  extension: '编辑器扩展',
+  'not-found': '未找到',
+};
+
+function cliStatusFor(providerId = state.activeProvider) {
+  return state.cliStatus?.[providerId] || null;
+}
+
+function cliSourceLabel(source) {
+  return CLI_SOURCE_LABELS[source] || source || '';
+}
+
+function renderCliStatus() {
+  const active = state.activeProvider;
+  const current = cliStatusFor(active);
+  const otherId = active === 'claude' ? 'codex' : 'claude';
+  const other = cliStatusFor(otherId);
+  const currentMissing = Boolean(current && !current.installed);
+  const def = providerDef(active);
+
+  // Header badge: amber warning only while the active engine's CLI is missing.
+  if (els.engineBadge) {
+    const nextDef = providerDef(otherId);
+    els.engineBadge.classList.toggle('is-missing', currentMissing);
+    if (currentMissing) {
+      const bothMissing = Boolean(other && !other.installed);
+      els.engineBadge.title = bothMissing
+        ? `${def.label} 未安装`
+        : `${def.label} 未安装，点击切换至 ${nextDef.label}`;
+      els.engineBadge.setAttribute('aria-label', els.engineBadge.title);
+    }
+  }
+
+  // Segmented control: compact "未安装" chip, path/source via title when installed.
+  const applySegStatus = (id, node) => {
+    const info = cliStatusFor(id);
+    if (node) node.hidden = !(info && !info.installed);
+    const btn = id === 'claude' ? els.btnEngineClaude : els.btnEngineCodex;
+    if (!btn) return;
+    if (!info) {
+      btn.title = '';
+    } else if (info.installed) {
+      const src = info.source ? `（${cliSourceLabel(info.source)}）` : '';
+      btn.title = `已安装${src}${info.executablePath ? `：${info.executablePath}` : ''}`;
+    } else {
+      btn.title = `未安装 · 安装命令：${info.installCommand || ''}`;
+    }
+  };
+  applySegStatus('claude', els.engineClaudeStatus);
+  applySegStatus('codex', els.engineCodexStatus);
+
+  // Settings drawer detection row.
+  if (els.cliStatusText) {
+    if (!current) {
+      els.cliStatusText.textContent = '正在检测本机 CLI…';
+      els.cliStatusText.classList.remove('is-missing');
+      els.cliStatusText.title = '';
+    } else if (current.installed) {
+      const src = current.source ? ` · ${cliSourceLabel(current.source)}` : '';
+      els.cliStatusText.textContent = `本机 CLI：已安装${src}${current.executablePath ? ` · ${current.executablePath}` : ''}`;
+      els.cliStatusText.classList.remove('is-missing');
+      els.cliStatusText.title = current.executablePath || '';
+    } else {
+      els.cliStatusText.textContent = other?.installed
+        ? `本机 CLI：未检测到 ${def.label}（可切换至 ${providerLabel(otherId)}）`
+        : `本机 CLI：未检测到 ${def.label}`;
+      els.cliStatusText.classList.add('is-missing');
+      els.cliStatusText.title = current.installCommand || '';
+    }
+  }
+  if (els.btnCheckCli) els.btnCheckCli.disabled = state.checkingCli;
+
+  // Main-area missing banner. Hidden entirely when the active engine is installed.
+  const banner = els.cliMissingBanner;
+  if (!banner) return;
+  if (!currentMissing) {
+    banner.style.display = 'none';
+    return;
+  }
+  banner.style.display = 'flex';
+  const bothMissing = Boolean(other && !other.installed);
+
+  if (els.cliMissingTitle) {
+    els.cliMissingTitle.textContent = bothMissing
+      ? '未检测到 Claude Code / Codex CLI'
+      : `未检测到 ${def.label} CLI`;
+  }
+  if (els.cliMissingDesc) {
+    els.cliMissingDesc.textContent =
+      active === 'codex'
+        ? '请先安装 Codex CLI，也支持使用 VS Code / Antigravity / Cursor 中的 Codex 扩展，或通过 CODEX_BIN 环境变量指定可执行文件。安装后点击「重新检测」。'
+        : '请先安装 Claude Code CLI（需要 Node.js 18+）。安装完成后点击「重新检测」，无需重启面板。';
+  }
+  if (els.cliMissingCommand) {
+    els.cliMissingCommand.textContent = current.installCommand || '';
+  }
+  if (els.btnSwitchOtherEngine) {
+    const canSwitch = Boolean(other?.installed);
+    els.btnSwitchOtherEngine.style.display = canSwitch ? '' : 'none';
+    if (canSwitch) {
+      els.btnSwitchOtherEngine.textContent = `切换至 ${providerLabel(otherId)}`;
+      els.btnSwitchOtherEngine.dataset.target = otherId;
+    }
+  }
+  if (els.btnRecheckCli) els.btnRecheckCli.disabled = state.checkingCli;
+}
+
+async function copyTextToClipboard(text) {
+  const value = String(text || '');
+  if (!value) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // fall through to the legacy path
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-1000px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function checkCliStatus({ silent = false } = {}) {
+  if (state.checkingCli) return null;
+  state.checkingCli = true;
+  renderCliStatus();
+  try {
+    const res = await callServer('app_check_cli_status', {});
+    if (res?.cliStatus) state.cliStatus = res.cliStatus;
+    applyConfigResponse(res || {});
+    renderAll();
+    if (!silent) {
+      const active = cliStatusFor();
+      if (active?.installed) {
+        showToast(`已检测到 ${providerLabel()} CLI`);
+      } else {
+        showToast(`仍未检测到 ${providerLabel()} CLI，请确认安装后重试`);
+      }
+    }
+    return res;
+  } catch (err) {
+    if (!silent) showToast('重新检测失败: ' + (err?.message || err));
+    return null;
+  } finally {
+    state.checkingCli = false;
+    renderCliStatus();
+  }
+}
+
 // Engine chrome: accent theme, badge, segmented control, effort title and placeholder.
 function renderEngineChrome() {
   const def = providerDef();
@@ -1171,6 +1361,7 @@ function renderEngineChrome() {
   state.slashPrefix = def.slashPrefix;
   effortSlider.setTheme(def.id);
   syncPromptHighlight();
+  renderCliStatus();
 }
 
 function syncSendBtnState() {
@@ -3354,6 +3545,13 @@ async function submitPrompt() {
   }
   const text = els.promptInput.value.trim();
   if (!text && state.attachments.length === 0) return;
+  // Keep the draft (text + attachments) intact when the local CLI is missing; the
+  // user can install it, hit "重新检测", and send without retyping anything.
+  const activeCli = cliStatusFor();
+  if (activeCli && !activeCli.installed) {
+    showToast(`请先安装 ${providerLabel()} CLI，并点击「重新检测」后再发送`);
+    return;
+  }
   resetPromptHistoryNav();
 
   const thread = getActiveThread();
@@ -3449,6 +3647,31 @@ els.btnEngineClaude.addEventListener('click', (e) => {
 els.btnEngineCodex.addEventListener('click', (e) => {
   e.stopPropagation();
   switchProvider('codex');
+});
+
+els.btnCheckCli?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  checkCliStatus();
+});
+
+els.btnRecheckCli?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  checkCliStatus();
+});
+
+els.btnCopyCliCmd?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const command = cliStatusFor()?.installCommand || '';
+  const ok = await copyTextToClipboard(command);
+  showToast(ok ? '安装命令已复制' : '复制失败，请手动选择命令复制');
+});
+
+els.btnSwitchOtherEngine?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const target =
+    els.btnSwitchOtherEngine.dataset.target ||
+    (state.activeProvider === 'claude' ? 'codex' : 'claude');
+  switchProvider(target);
 });
 
 els.btnHistory.addEventListener('click', (e) => {

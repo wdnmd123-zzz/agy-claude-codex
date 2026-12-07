@@ -186,9 +186,25 @@ function executableFor(filePath) {
   return { command: filePath, argsPrefix: [], useShell: ext === '.cmd' || ext === '.bat' };
 }
 
+function stripPathQuotes(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^"+|"+$/g, '');
+}
+
+function codexExecutableFor(filePath, source) {
+  return {
+    ...executableFor(filePath),
+    found: true,
+    executablePath: filePath,
+    source,
+  };
+}
+
 function findCodexInPath() {
   const dirs = String(process.env.PATH || '')
     .split(path.delimiter)
+    .map((dir) => stripPathQuotes(dir))
     .filter(Boolean);
   const names =
     process.platform === 'win32'
@@ -197,7 +213,7 @@ function findCodexInPath() {
   for (const dir of dirs) {
     for (const name of names) {
       const full = path.join(dir, name);
-      if (isFile(full)) return executableFor(full);
+      if (isFile(full)) return full;
     }
   }
   return null;
@@ -291,13 +307,14 @@ function npmGlobalCandidates() {
 export function findCodexExecutable() {
   for (const envName of ['AGY_CODEX_BIN', 'CODEX_BIN']) {
     const raw = process.env[envName];
-    if (raw && raw.trim() && isFile(raw.trim())) {
-      return executableFor(path.resolve(raw.trim()));
+    if (raw && raw.trim()) {
+      const resolved = path.resolve(stripPathQuotes(raw));
+      if (isFile(resolved)) return codexExecutableFor(resolved, 'env');
     }
   }
 
   const pathHit = findCodexInPath();
-  if (pathHit) return pathHit;
+  if (pathHit) return codexExecutableFor(pathHit, 'path');
 
   const extRoots = [
     path.join(os.homedir(), '.vscode', 'extensions'),
@@ -306,14 +323,20 @@ export function findCodexExecutable() {
     path.join(os.homedir(), '.windsurf', 'extensions'),
   ];
   for (const candidate of extensionCodexCandidates(extRoots)) {
-    if (isFile(candidate)) return executableFor(candidate);
+    if (isFile(candidate)) return codexExecutableFor(candidate, 'extension');
   }
 
   for (const candidate of npmGlobalCandidates()) {
-    if (candidate && isFile(candidate)) return executableFor(candidate);
+    if (candidate && isFile(candidate)) return codexExecutableFor(candidate, 'npm');
   }
 
-  return { command: 'codex', useShell: process.platform === 'win32' };
+  return {
+    command: 'codex',
+    useShell: process.platform === 'win32',
+    found: false,
+    executablePath: null,
+    source: 'not-found',
+  };
 }
 
 function getCodexHome() {

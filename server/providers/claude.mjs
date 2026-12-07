@@ -139,21 +139,103 @@ function normCwdKey(cwd) {
   return String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
 
-export function findClaudeExecutable() {
-  const candidates = [];
-  if (process.platform === 'win32') {
-    candidates.push(
-      path.join(path.dirname(process.execPath), 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
-      'C:\\Program Files\\nodejs\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe',
-      path.join(process.env.APPDATA || '', 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')
-    );
-  }
-  for (const c of candidates) {
-    if (c && isFile(c)) {
-      return { command: c, useShell: false };
+function stripPathQuotes(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^"+|"+$/g, '');
+}
+
+function claudeUseShell(filePath) {
+  if (process.platform !== 'win32') return false;
+  const ext = path.extname(filePath).toLowerCase();
+  return ext === '.cmd' || ext === '.bat';
+}
+
+function claudeExecutableFor(filePath, source) {
+  return {
+    command: filePath,
+    useShell: claudeUseShell(filePath),
+    found: true,
+    executablePath: filePath,
+    source,
+  };
+}
+
+function findClaudeInPath() {
+  const dirs = String(process.env.PATH || '')
+    .split(path.delimiter)
+    .map((dir) => stripPathQuotes(dir))
+    .filter(Boolean);
+  const names =
+    process.platform === 'win32'
+      ? ['claude.exe', 'claude.cmd', 'claude.bat', 'claude']
+      : ['claude'];
+  for (const dir of dirs) {
+    for (const name of names) {
+      const full = path.join(dir, name);
+      if (isFile(full)) return full;
     }
   }
-  return { command: 'claude', useShell: process.platform === 'win32' };
+  return null;
+}
+
+export function findClaudeExecutable() {
+  // 1) Explicit override via environment variable.
+  for (const envName of ['AGY_CLAUDE_BIN', 'CLAUDE_BIN']) {
+    const raw = process.env[envName];
+    if (raw && raw.trim()) {
+      const resolved = path.resolve(stripPathQuotes(raw));
+      if (isFile(resolved)) return claudeExecutableFor(resolved, 'env');
+    }
+  }
+
+  // 2) Native Windows .exe installs (node_modules and per-user locations).
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || '';
+    const nativeCandidates = [
+      path.join(path.dirname(process.execPath), 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
+      'C:\\Program Files\\nodejs\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe',
+      path.join(appData, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
+      path.join(os.homedir(), '.local', 'bin', 'claude.exe'),
+      path.join(appData, 'npm', 'claude.exe'),
+    ];
+    for (const candidate of nativeCandidates) {
+      if (candidate && isFile(candidate)) return claudeExecutableFor(candidate, 'native');
+    }
+  }
+
+  // 3) PATH scan (prefer .exe before shell shims on Windows).
+  const pathHit = findClaudeInPath();
+  if (pathHit) return claudeExecutableFor(pathHit, 'path');
+
+  // 4) Common global install locations.
+  const globalCandidates =
+    process.platform === 'win32'
+      ? [
+          { file: path.join(process.env.APPDATA || '', 'npm', 'claude.cmd'), source: 'npm' },
+          { file: path.join(process.env.APPDATA || '', 'npm', 'claude.bat'), source: 'npm' },
+          { file: path.join(os.homedir(), '.local', 'bin', 'claude.cmd'), source: 'native' },
+        ]
+      : [
+          { file: path.join(os.homedir(), '.local', 'bin', 'claude'), source: 'native' },
+          { file: '/usr/local/bin/claude', source: 'native' },
+          { file: '/opt/homebrew/bin/claude', source: 'native' },
+          { file: path.join(os.homedir(), '.npm-global', 'bin', 'claude'), source: 'npm' },
+          { file: path.join(path.dirname(process.execPath), 'claude'), source: 'native' },
+        ];
+  for (const candidate of globalCandidates) {
+    if (candidate.file && isFile(candidate.file)) {
+      return claudeExecutableFor(candidate.file, candidate.source);
+    }
+  }
+
+  return {
+    command: 'claude',
+    useShell: process.platform === 'win32',
+    found: false,
+    executablePath: null,
+    source: 'not-found',
+  };
 }
 
 export function readClaudeUserSettings() {
@@ -226,6 +308,19 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
   const claudeReportedCache = new Map(); // normalized cwd -> { ts, commands, skills:Set, terminal }
   let lastReportedClaude = null;
   const claudeProbeInflight = new Map();
+  // discoverSkills runs on every UI poll; cache the filesystem/PATH lookup briefly so
+  // the "is Claude installed?" gate stays cheap (probeCommands still re-checks fresh).
+  const CLAUDE_PRESENCE_TTL_MS = 15 * 1000;
+  let claudePresenceCache = { ts: 0, found: false };
+
+  function isClaudeCliPresent() {
+    if (Date.now() - claudePresenceCache.ts < CLAUDE_PRESENCE_TTL_MS) {
+      return claudePresenceCache.found;
+    }
+    const found = findClaudeExecutable().found;
+    claudePresenceCache = { ts: Date.now(), found };
+    return found;
+  }
 
   function scanSkillsDir(dirPath, source, seen, out) {
     if (!dirPath || !fs.existsSync(dirPath)) return;
@@ -344,6 +439,9 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
   // Spawn `claude -p` just long enough to read its `init` event (emitted before any model
   // request), then kill it. A local slash command is used as stdin so no model call is needed.
   function probeCommands(cwd, force = false) {
+    // Never spawn a probe when the CLI is not installed; there is nothing to learn
+    // and a missing executable would only produce ENOENT noise.
+    if (!findClaudeExecutable().found) return Promise.resolve(null);
     const key = normCwdKey(cwd);
     const cached = claudeReportedCache.get(key);
     if (!force && cached && Date.now() - cached.ts < CLAUDE_PROBE_TTL_MS) return Promise.resolve(cached);
@@ -457,8 +555,10 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
     skills.push(...builtins);
 
     // Refresh Claude's reported list in the background when stale (non-blocking).
+    // Skip the probe entirely when the CLI is not installed, so we never spawn a
+    // doomed child process (and cmd.exe ENOENT noise) on machines without Claude Code.
     if (!reported || Date.now() - reported.ts > CLAUDE_PROBE_TTL_MS) {
-      probeCommands(effCwd).catch(() => {});
+      if (isClaudeCliPresent()) probeCommands(effCwd).catch(() => {});
     }
 
     return skills;

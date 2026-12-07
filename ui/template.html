@@ -532,6 +532,26 @@
       border-color: rgba(2, 132, 199, 0.32);
     }
 
+    /* Missing local CLI: soft amber warning state (only when not installed). */
+    .engine-badge.is-missing,
+    .engine-badge.is-missing:hover:not(:disabled) {
+      background: rgba(255, 159, 10, 0.16) !important;
+      border-color: rgba(255, 159, 10, 0.46) !important;
+      color: #ffb340 !important;
+    }
+
+    .engine-badge.is-missing .engine-badge-dot {
+      background: #ff9f0a;
+      box-shadow: 0 0 6px rgba(255, 159, 10, 0.9);
+    }
+
+    :root[data-theme="light"] .engine-badge.is-missing,
+    :root[data-theme="light"] .engine-badge.is-missing:hover:not(:disabled) {
+      background: rgba(255, 159, 10, 0.14) !important;
+      border-color: rgba(214, 128, 0, 0.44) !important;
+      color: #b86e00 !important;
+    }
+
     .engine-badge .engine-badge-dot {
       width: 5.5px;
       height: 5.5px;
@@ -642,6 +662,83 @@
     }
 
     .engine-seg-btn:disabled { cursor: default; opacity: 0.6; }
+
+    .engine-seg-status {
+      display: inline-flex;
+      align-items: center;
+      font-size: 9.5px;
+      font-weight: 600;
+      line-height: 1.3;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: rgba(255, 159, 10, 0.16);
+      border: 0.5px solid rgba(255, 159, 10, 0.4);
+      color: #ffb340;
+      white-space: nowrap;
+    }
+
+    .engine-seg-status[hidden] { display: none; }
+
+    :root[data-theme="light"] .engine-seg-status {
+      color: #a86200;
+      background: rgba(255, 159, 10, 0.14);
+      border-color: rgba(214, 128, 0, 0.36);
+    }
+
+    /* Compact "local CLI detected" row under the engine segmented control. */
+    .engine-cli-status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      padding: 0 2px;
+      font-size: 11px;
+      color: var(--text-tertiary);
+    }
+
+    .engine-cli-status-text {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .engine-cli-status-text.is-missing {
+      color: #ffb340;
+    }
+
+    :root[data-theme="light"] .engine-cli-status-text.is-missing {
+      color: #a86200;
+    }
+
+    .engine-cli-status-btn {
+      flex-shrink: 0;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 3px 8px;
+      border-radius: 7px;
+      border: 0.5px solid var(--ios-hairline);
+      background: var(--ios-fill-tertiary);
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.12s var(--ios-spring);
+    }
+
+    .engine-cli-status-btn:hover:not(:disabled) {
+      background: var(--ios-fill-secondary);
+      color: var(--text-primary);
+    }
+
+    .engine-cli-status-btn:active:not(:disabled) {
+      transform: scale(0.95);
+    }
+
+    .engine-cli-status-btn:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
 
     .status-pill {
       display: inline-flex;
@@ -1637,6 +1734,144 @@
     .icon-unarchive:active {
       transform: scale(0.9);
     }
+
+    /* Missing CLI banner (main area, only shown when the active engine is absent). */
+    .cli-missing-banner {
+      margin: 8px 12px 0;
+      padding: 10px 12px;
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      flex-shrink: 0;
+      border-radius: 13px;
+      border: 0.5px solid rgba(255, 159, 10, 0.36);
+      background: rgba(255, 159, 10, 0.1);
+      box-shadow: var(--ios-specular), var(--ios-shadow-sm);
+      backdrop-filter: blur(18px) saturate(160%);
+      -webkit-backdrop-filter: blur(18px) saturate(160%);
+    }
+
+    :root[data-theme="light"] .cli-missing-banner {
+      background: rgba(255, 159, 10, 0.12);
+      border-color: rgba(214, 128, 0, 0.32);
+    }
+
+    .cli-missing-icon {
+      flex-shrink: 0;
+      width: 18px;
+      height: 18px;
+      margin-top: 1px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 159, 10, 0.22);
+      color: #ffb340;
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1;
+    }
+
+    :root[data-theme="light"] .cli-missing-icon {
+      color: #a86200;
+      background: rgba(255, 159, 10, 0.18);
+    }
+
+    .cli-missing-body {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .cli-missing-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+    }
+
+    .cli-missing-desc {
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--text-secondary);
+    }
+
+    .cli-missing-cmd-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .cli-missing-cmd {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 7px;
+      background: var(--ios-code-bg);
+      border: 0.5px solid var(--ios-hairline-soft);
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow-x: auto;
+    }
+
+    .cli-missing-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .cli-missing-btn {
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 4px 9px;
+      border-radius: 7px;
+      border: 0.5px solid var(--ios-hairline);
+      background: var(--ios-fill-tertiary);
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.12s var(--ios-spring);
+    }
+
+    .cli-missing-btn:hover:not(:disabled) {
+      background: var(--ios-fill-secondary);
+      color: var(--text-primary);
+    }
+
+    .cli-missing-btn:active:not(:disabled) {
+      transform: scale(0.95);
+    }
+
+    .cli-missing-btn.primary {
+      color: #ffb340;
+      border-color: rgba(255, 159, 10, 0.4);
+      background: rgba(255, 159, 10, 0.14);
+    }
+
+    .cli-missing-btn.primary:hover:not(:disabled) {
+      background: rgba(255, 159, 10, 0.22);
+      color: #ffc266;
+    }
+
+    :root[data-theme="light"] .cli-missing-btn.primary {
+      color: #a86200;
+      border-color: rgba(214, 128, 0, 0.36);
+      background: rgba(255, 159, 10, 0.14);
+    }
+
+    .cli-missing-btn:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+
+    .cli-missing-btn[hidden] { display: none; }
 
     /* Run Info Strip */
     .run-strip {
@@ -3415,8 +3650,12 @@
           <div class="engine-switch">
             <div class="engine-switch-label">执行引擎</div>
             <div id="engineSegmented" class="engine-segmented" role="group" aria-label="执行引擎">
-              <button id="btnEngineClaude" class="engine-seg-btn" data-engine="claude" type="button"><span class="engine-dot"></span>Claude Code</button>
-              <button id="btnEngineCodex" class="engine-seg-btn" data-engine="codex" type="button"><span class="engine-dot"></span>Codex</button>
+              <button id="btnEngineClaude" class="engine-seg-btn" data-engine="claude" type="button"><span class="engine-dot"></span>Claude Code<span id="engineClaudeStatus" class="engine-seg-status" hidden>未安装</span></button>
+              <button id="btnEngineCodex" class="engine-seg-btn" data-engine="codex" type="button"><span class="engine-dot"></span>Codex<span id="engineCodexStatus" class="engine-seg-status" hidden>未安装</span></button>
+            </div>
+            <div class="engine-cli-status">
+              <span id="cliStatusText" class="engine-cli-status-text">正在检测本机 CLI…</span>
+              <button id="btnCheckCli" class="engine-cli-status-btn" type="button" title="重新检测本机 CLI 安装状态">重新检测</button>
             </div>
           </div>
           <div>
@@ -3494,6 +3733,22 @@
         <button id="btnUnarchiveActive" class="archived-banner-btn" type="button">取消归档</button>
       </div>
       <div id="runFilesRow" class="run-files-row" style="display:none;"></div>
+    </div>
+
+    <div id="cliMissingBanner" class="cli-missing-banner" style="display:none;">
+      <div class="cli-missing-icon" aria-hidden="true">!</div>
+      <div class="cli-missing-body">
+        <div id="cliMissingTitle" class="cli-missing-title"></div>
+        <div id="cliMissingDesc" class="cli-missing-desc"></div>
+        <div class="cli-missing-cmd-row">
+          <code id="cliMissingCommand" class="cli-missing-cmd"></code>
+          <button id="btnCopyCliCmd" class="cli-missing-btn" type="button">复制命令</button>
+        </div>
+        <div class="cli-missing-actions">
+          <button id="btnRecheckCli" class="cli-missing-btn primary" type="button">重新检测</button>
+          <button id="btnSwitchOtherEngine" class="cli-missing-btn" type="button" style="display:none;"></button>
+        </div>
+      </div>
     </div>
 
     <div id="timelineStage" class="timeline-stage">

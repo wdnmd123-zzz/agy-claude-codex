@@ -134,6 +134,7 @@ export function createRunnerEngine(options = {}) {
       validModes: CLAUDE_VALID_MODES,
       defaultEffort: 'high',
       defaultMode: 'auto',
+      installCommand: 'npm install -g @anthropic-ai/claude-code',
       findExecutable: findClaudeExecutable,
       readUserSettings: readClaudeUserSettings,
     },
@@ -143,6 +144,7 @@ export function createRunnerEngine(options = {}) {
       validModes: CODEX_VALID_MODES,
       defaultEffort: 'high',
       defaultMode: 'workspace-write',
+      installCommand: 'npm install -g @openai/codex',
       findExecutable: findCodexExecutable,
       readUserSettings: readCodexUserSettings,
     },
@@ -239,6 +241,47 @@ export function createRunnerEngine(options = {}) {
   }
 
   // ---------------------------------------------------------------------------
+  // Local CLI installation status (pure filesystem/PATH probing, short TTL cache)
+  // ---------------------------------------------------------------------------
+
+  const CLI_STATUS_TTL_MS = 15 * 1000;
+  let cliStatusCache = null; // { ts, data }
+
+  function detectProviderCli(providerId) {
+    const id = isProviderId(providerId) ? providerId : 'claude';
+    const meta = PROVIDER_META[id];
+    let cli = null;
+    try {
+      cli = meta.findExecutable();
+    } catch {
+      cli = null;
+    }
+    return {
+      installed: Boolean(cli?.found),
+      executablePath: cli?.executablePath || null,
+      source: cli?.source || 'not-found',
+      installCommand: meta.installCommand,
+    };
+  }
+
+  function getCliStatus(force = false) {
+    if (!force && cliStatusCache && Date.now() - cliStatusCache.ts < CLI_STATUS_TTL_MS) {
+      return cliStatusCache.data;
+    }
+    const data = {};
+    for (const id of PROVIDER_IDS) {
+      data[id] = detectProviderCli(id);
+    }
+    cliStatusCache = { ts: Date.now(), data };
+    return data;
+  }
+
+  function missingCliMessage(providerId) {
+    const meta = PROVIDER_META[providerId];
+    return `未检测到 ${meta.label} 本机 CLI，任务未启动。请先安装：${meta.installCommand}，安装后在面板点击「重新检测」再试。`;
+  }
+
+  // ---------------------------------------------------------------------------
   // User-settings discovery per provider
   // ---------------------------------------------------------------------------
 
@@ -308,7 +351,14 @@ export function createRunnerEngine(options = {}) {
     const validSavedCwd =
       savedCwd && fs.existsSync(savedCwd) && !isPluginInternalDir(savedCwd) ? savedCwd : '';
 
-    const activeProvider = isProviderId(saved.activeProvider) ? saved.activeProvider : 'claude';
+    let activeProvider = isProviderId(saved.activeProvider) ? saved.activeProvider : null;
+    if (!activeProvider) {
+      // First launch (no saved engine yet): pick Codex when Claude Code is not installed
+      // but Codex is, so the panel opens on an engine that can actually run tasks.
+      const cliStatus = getCliStatus();
+      activeProvider =
+        !cliStatus.claude.installed && cliStatus.codex.installed ? 'codex' : 'claude';
+    }
     const providers = {};
     for (const id of PROVIDER_IDS) {
       providers[id] = normalizeProviderConfig(id, saved.providers?.[id]);
@@ -1071,6 +1121,21 @@ export function createRunnerEngine(options = {}) {
     persistRunNow(run);
 
     const cli = providerImpl.findExecutable();
+    // Fallback guard: callers should have rejected earlier, but if a run reaches this
+    // point without a CLI we fail it with a clear Chinese hint instead of spawning
+    // cmd.exe / hitting a raw ENOENT.
+    if (!cli.found) {
+      run.status = 'failed';
+      run.isError = true;
+      run.error = missingCliMessage(providerId);
+      run.liveStatus = '启动失败：未检测到本机 CLI';
+      run.finishedAt = Date.now();
+      run.durationMs = run.finishedAt - run.startedAt;
+      pushEvent(run, { kind: 'stderr', text: run.error });
+      persistRunNow(run);
+      notifyFinishWaiters(runId);
+      return run;
+    }
     const resolvedCwd = path.resolve(fs.existsSync(effCwd) ? effCwd : process.cwd());
     const args = providerImpl.buildArgs({
       resolvedCwd,
@@ -1169,9 +1234,13 @@ export function createRunnerEngine(options = {}) {
     child.on('error', (err) => {
       activeChildren.delete(runId);
       if (run.status === 'running') {
+        const installHint =
+          err?.code === 'ENOENT'
+            ? `（未找到 ${meta.label} 可执行文件，请确认已安装：${meta.installCommand}）`
+            : '';
         run.status = 'failed';
         run.isError = true;
-        run.error = `进程异常: ${err.message}`;
+        run.error = `进程异常: ${err.message}${installHint}`;
         run.liveStatus = '进程异常';
         run.finishedAt = Date.now();
         run.durationMs = run.finishedAt - run.startedAt;
@@ -1615,6 +1684,7 @@ export function createRunnerEngine(options = {}) {
       activeRun,
       latestRunId,
       latestRunIds: latestRunIdsByProvider(),
+      cliStatus: getCliStatus(),
       focusRequest,
     };
   }
@@ -1642,6 +1712,7 @@ export function createRunnerEngine(options = {}) {
         availableEfforts: Array.from(meta.validEfforts),
       },
       availableModels: discoveredSettings[providerId]?.availableModels || [],
+      cliStatus: getCliStatus(true)[providerId],
     };
   }
 
@@ -1674,6 +1745,14 @@ export function createRunnerEngine(options = {}) {
       return {
         isError: true,
         content: [{ type: 'text', text: 'Missing required argument: prompt' }],
+      };
+    }
+    // Real-time installation check before creating any run, so a missing CLI never
+    // leaves behind an empty failed task or clears the panel's composer input.
+    if (!getCliStatus(true)[provider].installed) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: missingCliMessage(provider) }],
       };
     }
     if (args.cwd && convId) {
@@ -1750,11 +1829,13 @@ export function createRunnerEngine(options = {}) {
         ? `当前任务: ${payload.activeRun.title} (${payload.activeRun.status})`
         : '当前无活动任务';
       const label = providerMeta(currentConfig.activeProvider).label;
+      const activeCli = payload.cliStatus?.[currentConfig.activeProvider];
+      const cliHint = activeCli && !activeCli.installed ? ' | ⚠️ 未检测到本机 CLI' : '';
       return {
         content: [
           {
             type: 'text',
-            text: `agy-Claude/Codex 面板已就绪。引擎: ${label} | 模型: ${payload.config.model} | 强度: ${payload.config.effort}${payload.config.ultracode ? ' + Ultracode' : ''} | 权限模式: ${payload.config.permissionMode} | 目录: ${payload.config.effectiveCwd} | ${activeText}`,
+            text: `agy-Claude/Codex 面板已就绪。引擎: ${label} | 模型: ${payload.config.model} | 强度: ${payload.config.effort}${payload.config.ultracode ? ' + Ultracode' : ''} | 权限模式: ${payload.config.permissionMode} | 目录: ${payload.config.effectiveCwd} | ${activeText}${cliHint}`,
           },
         ],
         structuredContent: payload,
@@ -1874,6 +1955,34 @@ export function createRunnerEngine(options = {}) {
           availableModels: discoveredSettings[resolvedConfig.activeProvider]?.availableModels || [],
           skills: providerSkills(resolvedConfig.activeProvider, resolvedConfig.effectiveCwd),
           latestRunIds: latestRunIdsByProvider(),
+          cliStatus: getCliStatus(true),
+          revision: globalRevision,
+        },
+      };
+    }
+
+    if (tool === 'app_check_cli_status') {
+      const previous = cliStatusCache?.data || null;
+      const cliStatus = getCliStatus(true);
+      // If a CLI became available since the last check, refresh models/skills and
+      // publish a revision bump so every open panel picks up the new state.
+      const newlyInstalled =
+        previous &&
+        PROVIDER_IDS.some((id) => cliStatus[id].installed && !previous[id]?.installed);
+      if (newlyInstalled) {
+        reloadDiscoveredSettings();
+        globalRevision += 1;
+      }
+      const resolvedConfig = resolveCfg();
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          cliStatus,
+          activeProvider: resolvedConfig.activeProvider,
+          config: resolvedConfig,
+          availableModels: discoveredSettings[resolvedConfig.activeProvider]?.availableModels || [],
+          skills: providerSkills(resolvedConfig.activeProvider, resolvedConfig.effectiveCwd),
+          latestRunIds: latestRunIdsByProvider(),
           revision: globalRevision,
         },
       };
@@ -1934,6 +2043,14 @@ export function createRunnerEngine(options = {}) {
         if (sourceRun && isProviderId(sourceRun.provider)) {
           provider = sourceRun.provider;
         }
+      }
+      // Refuse to start when the engine's local CLI is missing. Returning before
+      // saveConfig/startRun keeps the user's composer input and creates no failed run.
+      if (!getCliStatus(true)[provider].installed) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: missingCliMessage(provider) }],
+        };
       }
       if (provider !== currentConfig.activeProvider) {
         saveConfig({ activeProvider: provider });
@@ -2104,6 +2221,7 @@ export function createRunnerEngine(options = {}) {
     if (tool === 'app_refresh_plugin') {
       // 1) Always refresh in-process data (models, commands/skills) for both engines.
       reloadDiscoveredSettings();
+      const cliStatus = getCliStatus(true);
       workspaceIndexCache.clear();
       const resolvedConfig = resolveCfg();
       if (resolvedConfig.activeProvider === 'claude') {
@@ -2120,7 +2238,7 @@ export function createRunnerEngine(options = {}) {
           : scheduleHostRestart();
       return {
         content: [{ type: 'text', text: restart.scheduled ? 'restarting' : 'reloaded' }],
-        structuredContent: { status, restart },
+        structuredContent: { status, restart, cliStatus },
       };
     }
 
@@ -2141,11 +2259,12 @@ export function createRunnerEngine(options = {}) {
     if (tool === 'app_reload_models') {
       const providerId = isProviderId(args.provider) ? args.provider : currentConfig.activeProvider;
       reloadDiscoveredSettings(providerId);
+      const cliStatus = getCliStatus(true);
       globalRevision += 1;
       const payload = buildUiPayload(null, conversationId, workspaceCwd);
       return {
         content: [{ type: 'text', text: 'reloaded' }],
-        structuredContent: payload,
+        structuredContent: { ...payload, cliStatus },
       };
     }
 
