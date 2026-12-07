@@ -1327,7 +1327,10 @@ function renderPluginStatus() {
     els.pluginStatusLine.textContent = '服务状态未知（可能正在重启）';
   } else {
     const up = formatDuration(Date.now() - s.startedAt);
-    const parts = [`运行中${s.version ? ' · v' + escapeHtml(s.version) : ''} · PID ${s.pid} · 已运行 ${up}`];
+    const verText = s.version ? `v${escapeHtml(s.version)}` : '';
+    const shaText = s.localShortCommit ? ` (${escapeHtml(s.localShortCommit)})` : '';
+    const verSuffix = verText || shaText ? ` · ${verText}${shaText}` : '';
+    const parts = [`运行中${verSuffix} · PID ${s.pid} · 已运行 ${up}`];
     if (s.activeRuns > 0) parts.push(`${s.activeRuns} 个任务运行中`);
     let html = parts.join(' · ');
     const uiOutdated = isUiOutdated(s);
@@ -1380,11 +1383,12 @@ async function checkPluginUpdate({ silent = false } = {}) {
     state.lastAutoUpdateCheckAt = Date.now();
     const info = state.updateInfo;
     if (!state.updateCheckingSilent && info) {
+      const remoteVerLabel = info.remoteVersion ? ` v${info.remoteVersion}` : '';
       if (info.hasUpdate) {
         showToast(
           info.dirty
-            ? '发现新版本，但当前 Git 工作区有未提交改动'
-            : '发现新版本，点击「立即更新」即可升级'
+            ? `发现新版本${remoteVerLabel}，但当前 Git 工作区有未提交改动`
+            : `发现新版本${remoteVerLabel}，点击「立即更新」即可升级`
         );
       } else if (info.status === 'ahead') {
         showToast('当前本地版本领先最新 Release');
@@ -1399,7 +1403,8 @@ async function checkPluginUpdate({ silent = false } = {}) {
       info.releaseKey !== state.notifiedReleaseKey
     ) {
       state.notifiedReleaseKey = info.releaseKey;
-      showToast('发现插件新版本，可在 ⚙ 设置中更新');
+      const remoteVerLabel = info.remoteVersion ? ` v${info.remoteVersion}` : '';
+      showToast(`发现插件新版本${remoteVerLabel}，可在 ⚙ 设置中更新`);
     }
   } catch (err) {
     if (!state.updateCheckingSilent) {

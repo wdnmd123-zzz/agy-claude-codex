@@ -33,6 +33,23 @@ const FINGERPRINT_FILES = [
   'ui/dist/app.html',
 ];
 
+// Keep in sync with `.github/workflows/release.yml` paths filter so docs-only commits
+// neither trigger CI releases nor bump the patch version number.
+const PROGRAM_RELEASE_PATHS = [
+  'assets',
+  'hooks',
+  'scripts',
+  'server',
+  'sidecars',
+  'skills',
+  'ui',
+  'hooks.json',
+  'mcp_config.json',
+  'package.json',
+  'package-lock.json',
+  'plugin.json',
+];
+
 function runGit(args) {
   try {
     return execFileSync('git', ['-C', ROOT, ...args], {
@@ -81,8 +98,56 @@ function listFiles(dir, relBase = '') {
   return out;
 }
 
+function resolveReleaseVersion(baseVersion) {
+  const override = typeof process.env.RELEASE_VERSION === 'string' ? process.env.RELEASE_VERSION.trim() : '';
+  if (override) return override;
+
+  const semverMatch = String(baseVersion || '').trim().match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!semverMatch) return String(baseVersion || '1.0.0');
+
+  const major = Number(semverMatch[1]);
+  const minor = Number(semverMatch[2]);
+  const basePatch = Number(semverMatch[3]);
+
+  const commitsRaw = runGit(['log', '--format=%H', '--', 'plugin.json']);
+  if (!commitsRaw) return baseVersion;
+
+  let introSha = '';
+  for (const sha of commitsRaw.split(/\r?\n/).filter(Boolean)) {
+    const content = runGit(['show', `${sha}:plugin.json`]);
+    if (!content) break;
+    try {
+      const parsed = JSON.parse(content);
+      if (String(parsed.version || '').trim() === baseVersion) {
+        introSha = sha;
+      } else {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+  if (!introSha) return baseVersion;
+
+  const countRaw = runGit(['rev-list', '--count', `${introSha}..HEAD`, '--', ...PROGRAM_RELEASE_PATHS]);
+  const offset = Number.parseInt(countRaw, 10);
+  if (!Number.isFinite(offset) || offset < 0) return baseVersion;
+
+  return `${major}.${minor}.${basePatch + offset}`;
+}
+
+function updateJsonVersion(filePath, nextVersion) {
+  if (!fs.existsSync(filePath)) return;
+  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  if (raw && typeof raw === 'object' && raw.version !== nextVersion) {
+    raw.version = nextVersion;
+    fs.writeFileSync(filePath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
+  }
+}
+
 const pluginJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
-const version = String(pluginJson.version || '1.0.0');
+const rawVersion = String(pluginJson.version || '1.0.0').trim() || '1.0.0';
+const version = resolveReleaseVersion(rawVersion);
 const repoUrl =
   typeof pluginJson.repository === 'string' && pluginJson.repository.trim()
     ? pluginJson.repository.trim()
@@ -111,6 +176,11 @@ for (const rel of managedFiles) {
   const dst = path.join(STAGE_DIR, ...rel.split('/'));
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   fs.copyFileSync(src, dst);
+}
+
+if (version !== rawVersion) {
+  updateJsonVersion(path.join(STAGE_DIR, 'plugin.json'), version);
+  updateJsonVersion(path.join(STAGE_DIR, 'package.json'), version);
 }
 
 const fileHashes = {};

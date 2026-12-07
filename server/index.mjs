@@ -174,10 +174,19 @@ async function dispatchTool(name, args, conversationId) {
 // advertised here (no ui:// resources, no remote shim.html entrypoints).
 // ---------------------------------------------------------------------------
 
+function readPluginVersion() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
+    return typeof raw.version === 'string' && raw.version.trim() ? raw.version.trim() : '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
 const server = new Server(
   {
     name: 'agy-claude-codex-runner',
-    version: '1.0.0',
+    version: readPluginVersion(),
   },
   {
     capabilities: {

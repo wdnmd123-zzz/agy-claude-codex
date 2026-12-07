@@ -4,6 +4,19 @@ on:
   push:
     branches:
       - main
+    paths:
+      - 'assets/**'
+      - 'hooks/**'
+      - 'scripts/**'
+      - 'server/**'
+      - 'sidecars/**'
+      - 'skills/**'
+      - 'ui/**'
+      - 'hooks.json'
+      - 'mcp_config.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'plugin.json'
   workflow_dispatch:
 
 permissions:
