@@ -1162,11 +1162,18 @@ export function createRunnerEngine(options = {}) {
 
     let child;
     try {
+      const spawnEnv = { ...process.env };
+      if (cli.env && typeof cli.env === 'object') {
+        for (const [key, value] of Object.entries(cli.env)) {
+          if (value === undefined || value === null) delete spawnEnv[key];
+          else spawnEnv[key] = String(value);
+        }
+      }
       const spawnOpts = {
         cwd: resolvedCwd,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
-        env: { ...process.env },
+        env: spawnEnv,
       };
       if (process.platform === 'win32' && cli.useShell) {
         const cmdLine = [

@@ -6,6 +6,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -119,6 +120,195 @@ function cleanShellCommand(command) {
   return cmd;
 }
 
+const CODEX_PLATFORM_TARGETS = {
+  win32: {
+    x64: { triple: 'x86_64-pc-windows-msvc', pkg: '@openai/codex-win32-x64' },
+    arm64: { triple: 'aarch64-pc-windows-msvc', pkg: '@openai/codex-win32-arm64' },
+  },
+  darwin: {
+    x64: { triple: 'x86_64-apple-darwin', pkg: '@openai/codex-darwin-x64' },
+    arm64: { triple: 'aarch64-apple-darwin', pkg: '@openai/codex-darwin-arm64' },
+  },
+  linux: {
+    x64: { triple: 'x86_64-unknown-linux-musl', pkg: '@openai/codex-linux-x64' },
+    arm64: { triple: 'aarch64-unknown-linux-musl', pkg: '@openai/codex-linux-arm64' },
+  },
+};
+
+function isDir(p) {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function isPnpmOwnedCodexInstall(nodeModulesDir, codexPackageRoot) {
+  if (!isFile(path.join(nodeModulesDir, '.modules.yaml'))) return false;
+  try {
+    return fs.realpathSync(path.join(nodeModulesDir, '@openai', 'codex')) === codexPackageRoot;
+  } catch {
+    return false;
+  }
+}
+
+function isVitePlusOwnedCodexInstall(packagesDir, codexPackageRoot) {
+  if (path.basename(packagesDir) !== 'packages') return false;
+  try {
+    const metadata = JSON.parse(
+      fs.readFileSync(path.join(packagesDir, '@openai', 'codex.json'), 'utf8')
+    );
+    if (metadata?.name !== '@openai/codex') return false;
+    const installId = metadata.installId || '';
+    const installDir = installId.startsWith('#')
+      ? path.join(packagesDir, `@openai/codex${installId}`)
+      : path.join(packagesDir, '@openai/codex', installId);
+    for (const nodeModulesDir of [
+      path.join(installDir, 'lib', 'node_modules'),
+      path.join(installDir, 'node_modules'),
+    ]) {
+      const packageRoot = path.join(nodeModulesDir, '@openai', 'codex');
+      if (isDir(packageRoot) && safeRealpath(packageRoot) === codexPackageRoot) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore missing or unreadable ownership metadata
+  }
+  return false;
+}
+
+function detectCodexPackageManager(codexPackageRoot, scriptPath) {
+  const entrypointDir = path.dirname(path.resolve(scriptPath));
+  for (const startDir of new Set([codexPackageRoot, entrypointDir])) {
+    const filesystemRoot = path.parse(startDir).root;
+    for (
+      let currentDir = startDir;
+      currentDir !== filesystemRoot;
+      currentDir = path.dirname(currentDir)
+    ) {
+      if (isVitePlusOwnedCodexInstall(currentDir, codexPackageRoot)) return 'vite-plus';
+      if (isPnpmOwnedCodexInstall(path.join(currentDir, 'node_modules'), codexPackageRoot)) {
+        return 'pnpm';
+      }
+    }
+    if (isPnpmOwnedCodexInstall(path.join(filesystemRoot, 'node_modules'), codexPackageRoot)) {
+      return 'pnpm';
+    }
+  }
+
+  const normalized = String(scriptPath || '').replace(/\\/g, '/').toLowerCase();
+  if (normalized.includes('/.bun/install/global/')) return 'bun';
+  return 'npm';
+}
+
+// Resolve `@openai/codex/bin/codex.js` directly to its native platform binary (`codex.exe` /
+// `codex`). On Windows, `codex.js` re-spawns `codex.exe` without `windowsHide: true`, which
+// makes Windows allocate a visible console/Terminal window even though our outer `node.exe`
+// was spawned hidden. Launching the native binary directly avoids the flash/popup window while
+// preserving the `CODEX_MANAGED_*` env vars `codex.js` would set.
+function unwrapCodexNodeWrapper(scriptPath) {
+  const realScript = safeRealpath(scriptPath);
+  const codexPackageRoot = path.resolve(path.dirname(realScript), '..');
+
+  let isCodexPkg = path.basename(realScript).toLowerCase() === 'codex.js';
+  if (!isCodexPkg) {
+    try {
+      const pkgJson = JSON.parse(
+        fs.readFileSync(path.join(codexPackageRoot, 'package.json'), 'utf8')
+      );
+      if (pkgJson?.name === '@openai/codex') isCodexPkg = true;
+    } catch {
+      // not a codex package wrapper
+    }
+  }
+  if (!isCodexPkg) return null;
+
+  const target = CODEX_PLATFORM_TARGETS[process.platform]?.[process.arch];
+  if (!target) return null;
+
+  const vendorRoots = [];
+  const pushVendor = (dir) => {
+    if (dir && !vendorRoots.includes(dir)) vendorRoots.push(dir);
+  };
+
+  try {
+    const pkgRequire = createRequire(realScript);
+    const platformPkgJson = pkgRequire.resolve(`${target.pkg}/package.json`);
+    pushVendor(path.join(path.dirname(platformPkgJson), 'vendor'));
+  } catch {
+    // fall back to direct node_modules/vendor path probing
+  }
+
+  const [scope, pkgName] = target.pkg.split('/');
+  pushVendor(path.join(codexPackageRoot, 'node_modules', scope, pkgName, 'vendor'));
+  pushVendor(path.join(codexPackageRoot, '..', pkgName, 'vendor'));
+  pushVendor(path.join(codexPackageRoot, 'vendor'));
+
+  const binName = process.platform === 'win32' ? 'codex.exe' : 'codex';
+  for (const vendorRoot of vendorRoots) {
+    const candidates = [
+      path.join(vendorRoot, target.triple, 'bin', binName),
+      path.join(vendorRoot, target.triple, 'codex', binName),
+    ];
+    for (const binaryPath of candidates) {
+      if (!isFile(binaryPath)) continue;
+      const pm = detectCodexPackageManager(codexPackageRoot, scriptPath);
+      const pmEnvKey =
+        pm === 'bun'
+          ? 'CODEX_MANAGED_BY_BUN'
+          : pm === 'pnpm'
+            ? 'CODEX_MANAGED_BY_PNPM'
+            : pm === 'vite-plus'
+              ? 'CODEX_MANAGED_BY_VITE_PLUS'
+              : 'CODEX_MANAGED_BY_NPM';
+      const env = {
+        CODEX_MANAGED_PACKAGE_ROOT: codexPackageRoot,
+        CODEX_MANAGED_BY_NPM: null,
+        CODEX_MANAGED_BY_BUN: null,
+        CODEX_MANAGED_BY_PNPM: null,
+        CODEX_MANAGED_BY_VITE_PLUS: null,
+        [pmEnvKey]: '1',
+      };
+      const legacyPathDir = path.join(vendorRoot, target.triple, 'path');
+      if (isDir(legacyPathDir)) {
+        const curPath = process.env.PATH || process.env.Path || '';
+        const parts = curPath.split(path.delimiter).filter(Boolean);
+        const alreadyInPath = parts.some((p) =>
+          process.platform === 'win32'
+            ? p.toLowerCase() === legacyPathDir.toLowerCase()
+            : p === legacyPathDir
+        );
+        if (!alreadyInPath) {
+          env.PATH = [legacyPathDir, curPath].filter(Boolean).join(path.delimiter);
+        }
+      }
+      return {
+        command: binaryPath,
+        argsPrefix: [],
+        useShell: false,
+        env,
+        resolvedBinaryPath: binaryPath,
+      };
+    }
+  }
+  return null;
+}
+
+function resolveJsTarget(scriptPath, shimDir) {
+  const nativeCodex = unwrapCodexNodeWrapper(scriptPath);
+  if (nativeCodex) return nativeCodex;
+  return { command: resolveNodeForShim(shimDir), argsPrefix: [scriptPath], useShell: false };
+}
+
 function resolveNodeForShim(shimDir) {
   if (process.platform === 'win32') {
     const sibling = path.join(shimDir, 'node.exe');
@@ -127,10 +317,11 @@ function resolveNodeForShim(shimDir) {
   return process.execPath;
 }
 
-// Unwrap Windows npm/pnpm/yarn `.cmd`/`.bat` shims so we can spawn `node.exe <script.js>`
-// or a native `.exe` directly with `shell: false`. This avoids cmd.exe splitting paths
-// containing spaces (e.g. `C:\Program Files\nodejs\codex.cmd`) and mangling quoted flags
-// like `-c model_reasoning_effort="medium"`.
+// Unwrap Windows npm/pnpm/yarn `.cmd`/`.bat` shims so we can spawn the native `codex.exe`
+// (or `node.exe <script.js>` as fallback) directly with `shell: false`. This avoids cmd.exe
+// splitting paths containing spaces (e.g. `C:\Program Files\nodejs\codex.cmd`), mangling
+// quoted flags like `-c model_reasoning_effort="medium"`, and popping up a console window via
+// `@openai/codex/bin/codex.js`'s unhidden inner spawn.
 function unwrapWindowsCmdShim(filePath) {
   const dir = path.dirname(filePath);
   const ignoredRuntimeExes = new Set(['node.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe']);
@@ -149,7 +340,7 @@ function unwrapWindowsCmdShim(filePath) {
         }
         continue;
       }
-      return { command: resolveNodeForShim(dir), argsPrefix: [target], useShell: false };
+      return resolveJsTarget(target, dir);
     }
     if (fallbackExe) {
       return { command: fallbackExe, argsPrefix: [], useShell: false };
@@ -160,7 +351,7 @@ function unwrapWindowsCmdShim(filePath) {
 
   const conventionalJs = path.join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
   if (isFile(conventionalJs)) {
-    return { command: resolveNodeForShim(dir), argsPrefix: [conventionalJs], useShell: false };
+    return resolveJsTarget(conventionalJs, dir);
   }
   const conventionalExe = path.join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.exe');
   if (isFile(conventionalExe)) {
@@ -177,11 +368,15 @@ function executableFor(filePath) {
     return { command: filePath, argsPrefix: [], useShell: true };
   }
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
-    return {
-      command: resolveNodeForShim(path.dirname(filePath)),
-      argsPrefix: [filePath],
-      useShell: false,
-    };
+    return resolveJsTarget(filePath, path.dirname(filePath));
+  }
+  if (!ext) {
+    const real = safeRealpath(filePath);
+    const realExt = path.extname(real).toLowerCase();
+    if (realExt === '.js' || realExt === '.mjs' || realExt === '.cjs') {
+      const nativeCodex = unwrapCodexNodeWrapper(real);
+      if (nativeCodex) return nativeCodex;
+    }
   }
   return { command: filePath, argsPrefix: [], useShell: ext === '.cmd' || ext === '.bat' };
 }
@@ -193,10 +388,11 @@ function stripPathQuotes(value) {
 }
 
 function codexExecutableFor(filePath, source) {
+  const exec = executableFor(filePath);
   return {
-    ...executableFor(filePath),
+    ...exec,
     found: true,
-    executablePath: filePath,
+    executablePath: exec.resolvedBinaryPath || filePath,
     source,
   };
 }
