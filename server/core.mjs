@@ -32,6 +32,49 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+export const DEFAULT_WAIT_TIMEOUT_SEC = 45;
+export const MIN_WAIT_TIMEOUT_SEC = 5;
+export const MAX_WAIT_TIMEOUT_SEC = 55;
+
+/**
+ * Normalize a wait-interval value (seconds) into the valid [5, 55] integer range.
+ * Non-numeric / non-finite / empty values fall back to `fallback` (default 45).
+ */
+export function normalizeWaitTimeoutSec(raw, fallback = DEFAULT_WAIT_TIMEOUT_SEC) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(MAX_WAIT_TIMEOUT_SEC, Math.max(MIN_WAIT_TIMEOUT_SEC, n));
+}
+
+/** Coerce a value into a positive integer token count, else null. */
+function toPositiveInt(value) {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Resolve the context window / auto-compact limit for a model from the provider's
+ * discovered settings. Model ids may carry a `[1m]`-style suffix, so fall back to a
+ * base-id match before the provider's default window.
+ */
+function resolveContextMeta(settings, modelId) {
+  const models = Array.isArray(settings?.availableModels) ? settings.availableModels : [];
+  const wanted = String(modelId || '').trim();
+  const baseOf = (id) => String(id || '').replace(/\[[^\]]+\]$/, '');
+  let entry = wanted ? models.find((m) => m && m.model === wanted) : null;
+  if (!entry && wanted) {
+    const base = baseOf(wanted);
+    entry = models.find((m) => m && (m.model === base || baseOf(m.model) === base)) || null;
+  }
+  return {
+    contextWindow:
+      toPositiveInt(entry?.contextWindow) || toPositiveInt(settings?.defaultContextWindow) || null,
+    autoCompactWindow:
+      toPositiveInt(entry?.autoCompactWindow) || toPositiveInt(settings?.autoCompactWindow) || null,
+  };
+}
+
 export function defaultPluginRoot() {
   return fs.existsSync(path.join(__dirname, '..', 'plugin.json'))
     ? path.resolve(__dirname, '..')
@@ -189,7 +232,13 @@ export function createRunnerEngine(options = {}) {
     }
     try {
       const file = path.join(runsDir, `${run.id}.json`);
-      const snapshot = { ...run, _streamBlocks: undefined, _configWarnings: undefined };
+      const snapshot = {
+        ...run,
+        _streamBlocks: undefined,
+        _configWarnings: undefined,
+        _usageState: undefined,
+        _contextMeta: undefined,
+      };
       fs.writeFileSync(file, JSON.stringify(snapshot, null, 2), 'utf8');
     } catch {
       // ignore disk errors
@@ -203,6 +252,17 @@ export function createRunnerEngine(options = {}) {
       persistRunNow(run);
     }, 800);
     saveTimers.set(run.id, t);
+  }
+
+  /**
+   * When a run ends, a streaming rate estimate is no longer "live". Clear the flag
+   * so the UI shows the settled value (or the last exact one) before persisting.
+   */
+  function settleContextUsage(run) {
+    if (run?.contextUsage?.rateEstimated) {
+      run.contextUsage.rateEstimated = false;
+      run.contextUsage.updatedAt = Date.now();
+    }
   }
 
   function pushEvent(run, ev) {
@@ -369,6 +429,7 @@ export function createRunnerEngine(options = {}) {
       defaultCwd: validSavedCwd || os.homedir(),
       followConversationCwd: saved.followConversationCwd !== false,
       notifyUpdates: saved.notifyUpdates !== false,
+      waitTimeoutSec: normalizeWaitTimeoutSec(saved.waitTimeoutSec),
       providers,
     };
   }
@@ -416,6 +477,12 @@ export function createRunnerEngine(options = {}) {
     }
     if (typeof patch.notifyUpdates === 'boolean') {
       next.notifyUpdates = patch.notifyUpdates;
+    }
+    if (patch.waitTimeoutSec !== undefined) {
+      next.waitTimeoutSec = normalizeWaitTimeoutSec(
+        patch.waitTimeoutSec,
+        currentConfig.waitTimeoutSec
+      );
     }
     if (isProviderId(patch.activeProvider)) {
       next.activeProvider = patch.activeProvider;
@@ -544,6 +611,7 @@ export function createRunnerEngine(options = {}) {
       defaultCwd: currentConfig.defaultCwd,
       followConversationCwd: currentConfig.followConversationCwd,
       notifyUpdates: currentConfig.notifyUpdates !== false,
+      waitTimeoutSec: currentConfig.waitTimeoutSec,
       effectiveCwd,
       conversationCwd: conversationCwd || '',
       cwdSource,
@@ -935,6 +1003,10 @@ export function createRunnerEngine(options = {}) {
               data.status = 'stopped';
               data.liveStatus = '上次服务重启时已终止';
               data.finishedAt = data.finishedAt || Date.now();
+              if (data.contextUsage?.rateEstimated) {
+                data.contextUsage.rateEstimated = false;
+                data.contextUsage.updatedAt = Date.now();
+              }
             }
             // Legacy runs predate the multi-provider merge and were all Claude Code.
             if (!isProviderId(data.provider)) data.provider = 'claude';
@@ -1108,11 +1180,14 @@ export function createRunnerEngine(options = {}) {
       error: null,
       resultText: '',
       usage: null,
+      contextUsage: null,
       modifiedFiles: [],
       events: [],
       revision: globalRevision + 1,
       _streamBlocks: new Map(),
       _configWarnings: new Set(),
+      _usageState: null,
+      _contextMeta: resolveContextMeta(discoveredSettings[providerId], effModel),
     };
 
     runs.set(runId, run);
@@ -1240,6 +1315,7 @@ export function createRunnerEngine(options = {}) {
 
     child.on('error', (err) => {
       activeChildren.delete(runId);
+      settleContextUsage(run);
       if (run.status === 'running') {
         const installHint =
           err?.code === 'ENOENT'
@@ -1302,6 +1378,8 @@ export function createRunnerEngine(options = {}) {
           text: run.status === 'completed' ? '任务执行完成' : run.error,
         });
       }
+      // Flush any final usage event before settling the streaming-rate flag.
+      settleContextUsage(run);
       bumpRevision(run);
       persistRunNow(run);
       notifyFinishWaiters(runId);
@@ -1321,6 +1399,7 @@ export function createRunnerEngine(options = {}) {
     run.liveStatus = '已手动停止';
     run.finishedAt = Date.now();
     run.durationMs = run.finishedAt - run.startedAt;
+    settleContextUsage(run);
     pushEvent(run, { kind: 'system', text: '任务已被用户或编排器手动停止。' });
 
     if (child) {
@@ -1445,6 +1524,7 @@ export function createRunnerEngine(options = {}) {
       durationMs:
         run.status === 'running' ? Date.now() - run.startedAt : run.durationMs,
       numTurns: run.numTurns,
+      contextUsage: run.contextUsage || null,
       modifiedFiles: run.modifiedFiles,
       eventCount: run.events.length,
       revision: run.revision,
@@ -1482,12 +1562,12 @@ export function createRunnerEngine(options = {}) {
       .map(summarizeRun);
   }
 
-  async function waitForRun(runId, timeoutSec = 45) {
+  async function waitForRun(runId, timeoutSec = currentConfig.waitTimeoutSec) {
     const run = runs.get(runId);
     if (!run) return null;
     if (run.status !== 'running') return run;
 
-    const clampedMs = Math.max(2, Math.min(55, Number(timeoutSec) || 45)) * 1000;
+    const clampedMs = normalizeWaitTimeoutSec(timeoutSec) * 1000;
     await new Promise((resolve) => {
       let set = finishWaiters.get(runId);
       if (!set) {
@@ -1711,6 +1791,7 @@ export function createRunnerEngine(options = {}) {
         permissionMode: cfg.permissionMode,
         defaultCwd: currentConfig.defaultCwd,
         followConversationCwd: currentConfig.followConversationCwd,
+        waitTimeoutSec: currentConfig.waitTimeoutSec,
         effectiveCwd: resolvedConfig.effectiveCwd,
         conversationCwd: resolvedConfig.conversationCwd,
         cwdSource: resolvedConfig.cwdSource,
@@ -1876,7 +1957,10 @@ export function createRunnerEngine(options = {}) {
           content: [{ type: 'text', text: `未找到任务: ${runId}` }],
         };
       }
-      const run = await waitForRun(runId, args.timeoutSec ?? 45);
+      // The wait interval is always governed by the panel setting (waitTimeoutSec).
+      // Any caller-provided timeoutSec is deliberately ignored so the model can't
+      // override the user's panel preference out of habit (e.g. always passing 45).
+      const run = await waitForRun(runId, currentConfig.waitTimeoutSec);
       const summaryObj = waitSummary(run);
       return {
         content: [{ type: 'text', text: JSON.stringify(summaryObj, null, 2) }],

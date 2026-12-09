@@ -153,6 +153,7 @@ const state = {
     effectiveCwd: '',
     followConversationCwd: true,
     notifyUpdates: true,
+    waitTimeoutSec: 45,
     cwdSource: 'manual',
     conversationCwd: '',
   },
@@ -171,6 +172,7 @@ const state = {
   filesExpanded: false,
   filesExpandedRunId: null,
   pickingCwd: false,
+  waitTimeoutSavePending: false,
   cliStatus: null,
   checkingCli: false,
   pluginStatus: null,
@@ -186,7 +188,7 @@ const state = {
   notifiedReleaseKey: '',
   // Monotonic seq of the last focusRequest consumed from app_get_state.
   lastFocusSeq: 0,
-  openPopover: null, // 'model' | 'mode' | 'extra' | 'context' | 'slash' | null
+  openPopover: null, // 'model' | 'mode' | 'extra' | 'context' | 'slash' | 'usage' | null
   slashQuery: '',
   slashRange: null, // { start, end }
   slashTriggeredByTyping: false,
@@ -294,6 +296,25 @@ const els = {
   slashHeaderTitle: document.getElementById('slashHeaderTitle'),
   btnReloadSkills: document.getElementById('btnReloadSkills'),
   slashList: document.getElementById('slashList'),
+  btnContextUsage: document.getElementById('btnContextUsage'),
+  contextRingProgress: document.getElementById('contextRingProgress'),
+  contextRateText: document.getElementById('contextRateText'),
+  contextUsagePopover: document.getElementById('contextUsagePopover'),
+  cuModelName: document.getElementById('cuModelName'),
+  cuPercent: document.getElementById('cuPercent'),
+  cuUsedTotal: document.getElementById('cuUsedTotal'),
+  cuProgressFill: document.getElementById('cuProgressFill'),
+  cuCompactMark: document.getElementById('cuCompactMark'),
+  cuCompactHint: document.getElementById('cuCompactHint'),
+  cuRateValue: document.getElementById('cuRateValue'),
+  cuRateBadge: document.getElementById('cuRateBadge'),
+  cuInputTokens: document.getElementById('cuInputTokens'),
+  cuCacheReadTokens: document.getElementById('cuCacheReadTokens'),
+  cuCacheCreateRow: document.getElementById('cuCacheCreateRow'),
+  cuCacheCreateTokens: document.getElementById('cuCacheCreateTokens'),
+  cuOutputTokens: document.getElementById('cuOutputTokens'),
+  cuActions: document.getElementById('cuActions'),
+  cuCompactBtn: document.getElementById('cuCompactBtn'),
   btnExtra: document.getElementById('btnExtra'),
   btnSlash: document.getElementById('btnSlash'),
   composerBox: document.getElementById('composerBox'),
@@ -302,6 +323,7 @@ const els = {
   chkResume: document.getElementById('chkResume'),
   resumeLabel: document.getElementById('resumeLabel'),
   cwdInput: document.getElementById('cwdInput'),
+  waitTimeoutInput: document.getElementById('waitTimeoutInput'),
   promptHighlight: document.getElementById('promptHighlight'),
   promptInput: document.getElementById('promptInput'),
   btnModelPicker: document.getElementById('btnModelPicker'),
@@ -374,6 +396,15 @@ function formatDuration(ms) {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${m}m ${s}s`;
+}
+
+// Compact token counts: <1000 as-is, then 1.2k / 68.2k / 1.0M.
+function formatTokenCount(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1000000) return `${(n / 1000).toFixed(1)}k`;
+  return `${(n / 1000000).toFixed(1)}M`;
 }
 
 function formatTime(ts) {
@@ -756,6 +787,28 @@ function getActiveThread() {
   };
 }
 
+function hasContextUsage(cu) {
+  return Boolean(cu) && ((Number(cu.usedTokens) || 0) > 0 || cu.tokensPerSec != null);
+}
+
+// The active run's own usage is preferred, but a brand-new follow-up turn reports
+// nothing until its first usage event. In that gap, keep showing the previous run's
+// usage from the same thread so the ring doesn't blink out and back in.
+function getActiveContextUsage() {
+  if (state.isNewDraft) return null;
+  const active = state.activeRun?.contextUsage;
+  if (hasContextUsage(active)) return active;
+  const runs = getActiveThread()?.runs;
+  if (!Array.isArray(runs)) return null;
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const r = runs[i];
+    if (!r) continue;
+    const cu = runCache.get(r.id)?.contextUsage || r.contextUsage;
+    if (hasContextUsage(cu)) return cu;
+  }
+  return null;
+}
+
 function hydrateThreadRuns(thread) {
   if (!thread || !thread.runs) return;
   for (const r of thread.runs) {
@@ -770,6 +823,7 @@ function hydrateThreadRuns(thread) {
           runCache.set(r.id, res.activeRun);
           renderRunStrip();
           renderTimeline();
+          renderContextUsage();
         }
       })
       .catch(() => {
@@ -1410,6 +1464,12 @@ function renderCwdSettings() {
   els.btnPickCwd.disabled = state.pickingCwd;
 }
 
+function renderWaitTimeout() {
+  if (document.activeElement !== els.waitTimeoutInput) {
+    els.waitTimeoutInput.value = String(state.config.waitTimeoutSec ?? 45);
+  }
+}
+
 function renderArchivedCountBadge() {
   const count = groupRunsIntoThreads(state.archivedRuns, { sortByArchivedAt: true }).length;
   if (els.archivedCountBadge) {
@@ -1419,6 +1479,11 @@ function renderArchivedCountBadge() {
   if (els.archiveViewTitle) {
     els.archiveViewTitle.textContent = count > 0 ? `已归档对话 (${count})` : '已归档对话';
   }
+}
+
+function resetSettingsMainScroll() {
+  const mainScroll = els.settingsDrawer?.querySelector('#settingsMainView .extra-section');
+  if (mainScroll) mainScroll.scrollTop = 0;
 }
 
 function renderSettingsDrawer() {
@@ -1432,6 +1497,7 @@ function renderSettingsDrawer() {
   renderArchivedCountBadge();
   if (state.settingsOpen) {
     renderCwdSettings();
+    renderWaitTimeout();
     renderEngineChrome();
     renderUpdateSection();
     if (state.settingsView === 'archive') {
@@ -1801,6 +1867,158 @@ function updateHistoryRunningBadge() {
   els.btnHistory.setAttribute('aria-label', els.btnHistory.title);
 }
 
+const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * 8;
+
+function contextUsageLevel(ratio) {
+  if (ratio >= 0.85) return 'danger';
+  if (ratio >= 0.7) return 'warn';
+  return 'normal';
+}
+
+// Render the composer's context ring + live rate and keep the popover in sync.
+function renderContextUsage() {
+  const btn = els.btnContextUsage;
+  if (!btn) return;
+  const cu = getActiveContextUsage();
+  const used = Math.max(0, Number(cu?.usedTokens) || 0);
+  const contextWindow = Math.max(0, Number(cu?.contextWindow) || 0);
+  const rawRate = cu?.tokensPerSec;
+  const rate = rawRate === null || rawRate === undefined || !Number.isFinite(Number(rawRate))
+    ? null
+    : Number(rawRate);
+  const hasData = Boolean(cu) && (used > 0 || rate !== null);
+
+  btn.classList.toggle('is-empty', !hasData);
+  btn.classList.remove('level-normal', 'level-warn', 'level-danger');
+
+  if (!hasData) {
+    if (state.openPopover === 'usage') closePopovers();
+    els.contextRingProgress.style.strokeDashoffset = String(CONTEXT_RING_CIRCUMFERENCE);
+    els.contextRateText.textContent = '';
+    els.contextRateText.classList.add('is-empty');
+    els.contextRateText.classList.remove('is-streaming');
+    btn.title = '上下文用量';
+    btn.setAttribute('aria-label', btn.title);
+    renderContextUsagePopover(null, null);
+    return;
+  }
+
+  const ratio = contextWindow > 0 ? Math.min(1, used / contextWindow) : 0;
+  const percent = contextWindow > 0 ? Math.round((used / contextWindow) * 100) : 0;
+  const level = contextUsageLevel(ratio);
+  btn.classList.add(`level-${level}`);
+
+  els.contextRingProgress.style.strokeDashoffset = String(
+    CONTEXT_RING_CIRCUMFERENCE * (1 - ratio)
+  );
+
+  const streaming = Boolean(cu.rateEstimated);
+  if (rate !== null) {
+    els.contextRateText.textContent = `${Math.round(rate)} t/s`;
+    els.contextRateText.classList.remove('is-empty');
+    els.contextRateText.classList.toggle('is-streaming', streaming);
+  } else {
+    els.contextRateText.textContent = '';
+    els.contextRateText.classList.add('is-empty');
+    els.contextRateText.classList.remove('is-streaming');
+  }
+
+  const titleParts = [`上下文 ${percent}%`];
+  if (contextWindow > 0) {
+    titleParts.push(`${formatTokenCount(used)} / ${formatTokenCount(contextWindow)}`);
+  }
+  if (rate !== null) titleParts.push(`${rate.toFixed(1)} tok/s`);
+  btn.title = titleParts.join(' · ');
+  btn.setAttribute('aria-label', btn.title);
+
+  renderContextUsagePopover(cu, { used, contextWindow, ratio, percent, rate, level });
+}
+
+function renderContextUsagePopover(cu, info) {
+  if (!els.contextUsagePopover) return;
+  const providerId =
+    state.activeRun?.provider || getActiveThread()?.provider || state.activeProvider || 'claude';
+
+  if (!cu || !info) {
+    els.cuModelName.textContent = '';
+    els.cuPercent.textContent = '0%';
+    els.cuPercent.classList.remove('level-warn', 'level-danger');
+    els.cuUsedTotal.textContent = '— / —';
+    els.cuProgressFill.style.width = '0%';
+    els.cuProgressFill.classList.remove('level-warn', 'level-danger');
+    els.cuCompactMark.style.display = 'none';
+    els.cuCompactHint.style.display = 'none';
+    els.cuRateValue.textContent = '—';
+    els.cuRateBadge.classList.remove('is-visible');
+    els.cuInputTokens.textContent = '—';
+    els.cuCacheReadTokens.textContent = '—';
+    els.cuCacheCreateRow.style.display = providerId === 'claude' ? '' : 'none';
+    els.cuCacheCreateTokens.textContent = '—';
+    els.cuOutputTokens.textContent = '—';
+    if (els.cuActions) els.cuActions.style.display = providerId === 'claude' ? '' : 'none';
+    return;
+  }
+
+  const { used, contextWindow, ratio, percent, rate, level } = info;
+  const modelName = cu.model || state.config.model || providerDef().shortLabel;
+  els.cuModelName.textContent = modelName;
+  els.cuModelName.title = modelName;
+
+  els.cuPercent.textContent = `${percent}%`;
+  els.cuPercent.classList.toggle('level-warn', level === 'warn');
+  els.cuPercent.classList.toggle('level-danger', level === 'danger');
+
+  els.cuUsedTotal.textContent = `${formatTokenCount(used)} / ${formatTokenCount(contextWindow)}`;
+
+  els.cuProgressFill.style.width = `${Math.round(ratio * 100)}%`;
+  els.cuProgressFill.classList.toggle('level-warn', level === 'warn');
+  els.cuProgressFill.classList.toggle('level-danger', level === 'danger');
+
+  const compact = Math.max(0, Number(cu.autoCompactWindow) || 0);
+  const showCompact = compact > 0 && contextWindow > 0 && compact < contextWindow;
+  if (showCompact) {
+    const compactRatio = Math.min(1, Math.max(0, compact / contextWindow));
+    els.cuCompactMark.style.display = 'block';
+    els.cuCompactMark.style.left = `${compactRatio * 100}%`;
+    els.cuCompactHint.style.display = 'block';
+    els.cuCompactHint.textContent = `自动压缩阈值 ${formatTokenCount(compact)} (${Math.round(
+      compactRatio * 100
+    )}%)`;
+    els.cuCompactHint.classList.toggle('is-near', used >= compact * 0.9);
+  } else {
+    els.cuCompactMark.style.display = 'none';
+    els.cuCompactHint.style.display = 'none';
+    els.cuCompactHint.classList.remove('is-near');
+  }
+
+  els.cuRateValue.textContent = rate !== null ? `${rate.toFixed(1)} tok/s` : '—';
+  els.cuRateBadge.classList.toggle('is-visible', Boolean(cu.rateEstimated) && rate !== null);
+
+  els.cuInputTokens.textContent = formatTokenCount(cu.inputTokens);
+  els.cuCacheReadTokens.textContent = formatTokenCount(cu.cacheReadTokens);
+  const cacheCreation = Math.max(0, Number(cu.cacheCreationTokens) || 0);
+  const showCacheCreation = providerId === 'claude' || cacheCreation > 0;
+  els.cuCacheCreateRow.style.display = showCacheCreation ? '' : 'none';
+  els.cuCacheCreateTokens.textContent = formatTokenCount(cacheCreation);
+
+  const output = Math.max(0, Number(cu.outputTokens) || 0);
+  const totalOutput = Math.max(0, Number(cu.totalOutputTokens) || 0);
+  if (totalOutput > output) {
+    els.cuOutputTokens.innerHTML = `${formatTokenCount(output)}<span class="cu-detail-note">（累计 ${formatTokenCount(totalOutput)}）</span>`;
+  } else {
+    els.cuOutputTokens.textContent = formatTokenCount(output);
+  }
+
+  if (els.cuActions) els.cuActions.style.display = providerId === 'claude' ? '' : 'none';
+}
+
+function fillCompactPrompt() {
+  closePopovers();
+  applyPromptHistoryText('/compact ');
+  syncPromptHighlight();
+  els.promptInput.focus();
+}
+
 function renderControls() {
   const cfg = state.config;
   const def = providerDef();
@@ -1890,6 +2108,8 @@ function renderControls() {
     document.getElementById('btnSend').addEventListener('click', submitPrompt);
     syncSendBtnState();
   }
+
+  renderContextUsage();
 }
 
 // Live "running" duration in the history sheet: refreshed once per second in place,
@@ -2887,8 +3107,10 @@ function closePopovers() {
   els.extraPopover.classList.remove('open');
   els.contextPopover.classList.remove('open');
   els.slashPopover.classList.remove('open');
+  els.contextUsagePopover?.classList.remove('open');
   els.btnExtra.classList.remove('active');
   els.btnSlash.classList.remove('active');
+  els.btnContextUsage?.classList.remove('active');
   effortSlider.setVisible(false);
 }
 
@@ -2910,8 +3132,10 @@ function togglePopover(which) {
   els.extraPopover.classList.toggle('open', which === 'extra');
   els.contextPopover.classList.toggle('open', which === 'context');
   els.slashPopover.classList.toggle('open', which === 'slash');
+  els.contextUsagePopover?.classList.toggle('open', which === 'usage');
   els.btnExtra.classList.toggle('active', which === 'extra' || which === 'context');
   els.btnSlash.classList.toggle('active', which === 'slash');
+  els.btnContextUsage?.classList.toggle('active', which === 'usage');
   effortSlider.setVisible(which === 'model');
 }
 
@@ -3694,6 +3918,7 @@ els.btnSettings.addEventListener('click', (e) => {
   }
   renderSettingsDrawer();
   if (state.settingsOpen) {
+    resetSettingsMainScroll();
     els.cwdInput.value = getEffectiveCwd();
     loadPluginStatus().then(() => {
       if (
@@ -3717,6 +3942,7 @@ els.btnBackSettings?.addEventListener('click', (e) => {
   e.stopPropagation();
   state.settingsView = 'main';
   renderSettingsDrawer();
+  resetSettingsMainScroll();
 });
 
 els.btnUnarchiveActive?.addEventListener('click', async (e) => {
@@ -3753,6 +3979,48 @@ async function saveCwdSetting({ closeAfter = false } = {}) {
   if (closeAfter) {
     state.settingsOpen = false;
     renderSettingsDrawer();
+  }
+}
+
+async function saveWaitTimeoutSetting({ blurAfter = false } = {}) {
+  const saved = state.config.waitTimeoutSec ?? 45;
+  const raw = els.waitTimeoutInput.value.trim();
+  if (raw === '') {
+    // Empty input: restore the saved value and do nothing (never treat '' as 0).
+    els.waitTimeoutInput.value = String(saved);
+    if (blurAfter) els.waitTimeoutInput.blur();
+    return;
+  }
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n)) {
+    // Non-numeric input: restore the saved value and do nothing.
+    els.waitTimeoutInput.value = String(saved);
+    if (blurAfter) els.waitTimeoutInput.blur();
+    return;
+  }
+  const clamped = Math.min(55, Math.max(5, n));
+  const changed = clamped !== saved;
+  // Backfill the normalized value in the input either way.
+  els.waitTimeoutInput.value = String(clamped);
+  if (!changed || state.waitTimeoutSavePending) {
+    if (blurAfter) els.waitTimeoutInput.blur();
+    return;
+  }
+  state.waitTimeoutSavePending = true;
+  if (blurAfter) els.waitTimeoutInput.blur();
+  try {
+    await updateConfig({ waitTimeoutSec: clamped });
+    renderWaitTimeout();
+    showToast(
+      n !== clamped
+        ? `已设置任务读取间隔为 ${clamped} 秒（输入超出范围，已自动调整）`
+        : `已设置任务读取间隔为 ${clamped} 秒`
+    );
+  } catch (err) {
+    els.waitTimeoutInput.value = String(saved);
+    showToast('更新设置失败: ' + (err?.message || err));
+  } finally {
+    state.waitTimeoutSavePending = false;
   }
 }
 
@@ -3798,6 +4066,31 @@ els.cwdInput.addEventListener('blur', () => {
   saveCwdSetting({ closeAfter: false }).catch(() => {});
 });
 
+els.waitTimeoutInput.addEventListener('click', (e) => {
+  // Keep the settings drawer open while interacting with the input.
+  e.stopPropagation();
+});
+
+els.waitTimeoutInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    // Save and blur in one step; the blur handler sees the already-saved value
+    // and skips re-submitting, so Enter + blur never double-fire.
+    saveWaitTimeoutSetting({ blurAfter: true }).catch(() => {});
+  } else if (e.key === 'Escape') {
+    state.settingsOpen = false;
+    renderSettingsDrawer();
+  }
+});
+
+els.waitTimeoutInput.addEventListener('blur', () => {
+  saveWaitTimeoutSetting({ blurAfter: false }).catch(() => {});
+});
+
+els.waitTimeoutInput.addEventListener('change', () => {
+  saveWaitTimeoutSetting({ blurAfter: false }).catch(() => {});
+});
+
 els.btnNew.addEventListener('click', () => {
   closePopovers();
   resetPromptHistoryNav();
@@ -3828,6 +4121,20 @@ els.btnModePicker.addEventListener('click', (e) => {
   renderHistoryDrawer();
   renderSettingsDrawer();
   togglePopover('mode');
+});
+
+els.btnContextUsage?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.historyOpen = false;
+  state.settingsOpen = false;
+  renderHistoryDrawer();
+  renderSettingsDrawer();
+  togglePopover('usage');
+});
+
+els.cuCompactBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  fillCompactPrompt();
 });
 
 els.btnReloadModels.addEventListener('click', async (e) => {
@@ -4129,6 +4436,17 @@ els.promptInput.addEventListener('keydown', (e) => {
 
 const uiAbort = new AbortController();
 
+document.addEventListener(
+  'keydown',
+  (e) => {
+    if (e.key === 'Escape' && state.openPopover === 'usage') {
+      e.preventDefault();
+      closePopovers();
+    }
+  },
+  { signal: uiAbort.signal }
+);
+
 function closeAllOverlays() {
   if (state.openPopover) {
     closePopovers();
@@ -4165,6 +4483,7 @@ document.addEventListener(
       !e.target.closest('.popover') &&
       !e.target.closest('.picker-trigger') &&
       !e.target.closest('.mode-trigger') &&
+      !e.target.closest('.context-usage-trigger') &&
       !e.target.closest('.toolbar-icon-btn')
     ) {
       closePopovers();

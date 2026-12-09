@@ -35,6 +35,64 @@ export const CODEX_DEFAULT_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
 const CODEX_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
 const SENSITIVE_KEY_RE = /(api[_-]?key|token|secret|password|credential|bearer)/i;
+const CODEX_DEFAULT_CONTEXT_WINDOW = 272000;
+
+function toPositiveInt(value) {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function toTokenCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Cheap streaming-only output-token estimate (CJK ~1.5 chars/token, ASCII ~4).
+ * The exact `turn.completed` usage replaces it once the turn settles.
+ */
+function estimateTokens(text) {
+  if (typeof text !== 'string' || !text) return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (const ch of text) {
+    if (ch.codePointAt(0) <= 0x7f) ascii += 1;
+    else nonAscii += 1;
+  }
+  return nonAscii / 1.5 + ascii / 4;
+}
+
+function ensureContextUsage(run) {
+  if (!run.contextUsage) {
+    const meta = run._contextMeta || {};
+    run.contextUsage = {
+      usedTokens: 0,
+      contextWindow: toPositiveInt(meta.contextWindow) || CODEX_DEFAULT_CONTEXT_WINDOW,
+      autoCompactWindow: toPositiveInt(meta.autoCompactWindow),
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      outputTokens: 0,
+      totalOutputTokens: 0,
+      tokensPerSec: null,
+      rateEstimated: false,
+      model: run.model || '',
+      updatedAt: Date.now(),
+    };
+  }
+  return run.contextUsage;
+}
+
+function resetUsageState(run) {
+  run._usageState = {
+    turnStartedAt: Date.now(),
+    firstDeltaAt: 0,
+    estOutputTokens: 0,
+    itemLens: new Map(),
+    lastRateUpdateAt: 0,
+  };
+  return run._usageState;
+}
 
 function isFile(p) {
   try {
@@ -621,16 +679,18 @@ function normalizeCatalogEntry(entry) {
     description: typeof entry.description === 'string' ? entry.description : '',
     suggestedEffort: suggested,
     supportedReasoningLevels: supported,
+    contextWindow: Number(entry.context_window || entry.max_context_window) || null,
+    autoCompactWindow: Number(entry.auto_compact_token_limit) || null,
   };
 }
 
 function fallbackCodexModels() {
   return [
-    { model: 'gpt-5.4', label: 'GPT-5.4', description: 'Codex 默认旗舰模型' },
-    { model: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', description: '面向编码优化的模型' },
-    { model: 'gpt-5.2-codex', label: 'GPT-5.2 Codex', description: '稳定的编码模型' },
-    { model: 'o3', label: 'o3', description: 'OpenAI o3 推理模型' },
-  ].map((m) => ({ ...m, suggestedEffort: null, supportedReasoningLevels: [] }));
+    { model: 'gpt-5.4', label: 'GPT-5.4', description: 'Codex 默认旗舰模型', contextWindow: 272000 },
+    { model: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', description: '面向编码优化的模型', contextWindow: 272000 },
+    { model: 'gpt-5.2-codex', label: 'GPT-5.2 Codex', description: '稳定的编码模型', contextWindow: 272000 },
+    { model: 'o3', label: 'o3', description: 'OpenAI o3 推理模型', contextWindow: 200000 },
+  ].map((m) => ({ ...m, suggestedEffort: null, supportedReasoningLevels: [], autoCompactWindow: null }));
 }
 
 export function readCodexUserSettings() {
@@ -658,6 +718,8 @@ export function readCodexUserSettings() {
         description: 'config.toml 中的默认模型',
         suggestedEffort: CODEX_VALID_EFFORTS.has(toml.effort) ? toml.effort : null,
         supportedReasoningLevels: [],
+        contextWindow: null,
+        autoCompactWindow: null,
       });
     }
   }
@@ -851,6 +913,40 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     return 'update';
   }
 
+  // Estimate live output rate from cumulative reasoning / agent_message text.
+  // Throttled to ~4 updates/sec; turn.completed replaces it with exact usage.
+  function updateStreamingEstimate(run, id, text) {
+    const us = run._usageState || resetUsageState(run);
+    const full = typeof text === 'string' ? text : '';
+    const prevLen = us.itemLens.get(id) || 0;
+    if (full.length > prevLen) {
+      us.estOutputTokens += estimateTokens(full.slice(prevLen));
+      us.itemLens.set(id, full.length);
+      if (!us.firstDeltaAt) us.firstDeltaAt = Date.now();
+    }
+    const now = Date.now();
+    const startAt = us.firstDeltaAt || us.turnStartedAt;
+    if (
+      us.estOutputTokens >= 2 &&
+      now - startAt >= 250 &&
+      (!us.lastRateUpdateAt || now - us.lastRateUpdateAt >= 250)
+    ) {
+      const elapsed = (now - startAt) / 1000;
+      if (elapsed > 0) {
+        const tps = Math.round((us.estOutputTokens / elapsed) * 10) / 10;
+        if (Number.isFinite(tps)) {
+          const cu = ensureContextUsage(run);
+          cu.tokensPerSec = tps;
+          cu.rateEstimated = true;
+          cu.outputTokens = Math.round(us.estOutputTokens);
+          cu.updatedAt = now;
+          us.lastRateUpdateAt = now;
+          bumpRevision(run);
+        }
+      }
+    }
+  }
+
   function handleStreamLine(run, line) {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -878,12 +974,45 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     if (obj.type === 'turn.started') {
       run.numTurns = (run.numTurns || 0) + 1;
       run.liveStatus = `第 ${run.numTurns} 轮推理中...`;
+      resetUsageState(run);
       bumpRevision(run);
       return;
     }
 
     if (obj.type === 'turn.completed') {
-      if (obj.usage && typeof obj.usage === 'object') run.usage = obj.usage;
+      if (obj.usage && typeof obj.usage === 'object') {
+        run.usage = obj.usage;
+        const us = run._usageState || resetUsageState(run);
+        const now = Date.now();
+        const cu = ensureContextUsage(run);
+        // OpenAI Responses / Codex: input_tokens ALREADY includes cached_input_tokens.
+        const usedTokens = toTokenCount(obj.usage.input_tokens);
+        const cachedRaw =
+          obj.usage.cached_input_tokens ??
+          obj.usage.input_tokens_details?.cached_tokens ??
+          obj.usage.prompt_tokens_details?.cached_tokens;
+        const cacheReadTokens = Math.min(usedTokens, toTokenCount(cachedRaw));
+        const outputTokens = toTokenCount(obj.usage.output_tokens);
+        const meta = run._contextMeta || {};
+
+        cu.usedTokens = usedTokens;
+        cu.inputTokens = Math.max(0, usedTokens - cacheReadTokens);
+        cu.cacheReadTokens = cacheReadTokens;
+        cu.cacheCreationTokens = 0;
+        cu.outputTokens = outputTokens;
+        cu.contextWindow =
+          toPositiveInt(meta.contextWindow) || cu.contextWindow || CODEX_DEFAULT_CONTEXT_WINDOW;
+        cu.autoCompactWindow = toPositiveInt(meta.autoCompactWindow);
+        if (run.model) cu.model = run.model;
+
+        const start = us.firstDeltaAt || us.turnStartedAt || now;
+        const elapsed = Math.max(0.15, (now - start) / 1000);
+        const tps = Math.round((outputTokens / elapsed) * 10) / 10;
+        if (Number.isFinite(tps)) cu.tokensPerSec = tps;
+        cu.rateEstimated = false;
+        cu.totalOutputTokens = (cu.totalOutputTokens || 0) + outputTokens;
+        cu.updatedAt = now;
+      }
       run.liveStatus = '本轮结果已返回，继续处理...';
       bumpRevision(run);
       schedulePersistRun(run);
@@ -923,6 +1052,7 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
       const kind = item.type;
 
       if (kind === 'reasoning') {
+        updateStreamingEstimate(run, id, item.text);
         const ev =
           entry.use ||
           (entry.use = pushEvent(run, { kind: 'thinking', blockKey: id, text: '', done: false }));
@@ -935,6 +1065,7 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
       }
 
       if (kind === 'agent_message') {
+        updateStreamingEstimate(run, id, item.text);
         const ev =
           entry.use ||
           (entry.use = pushEvent(run, { kind: 'text', blockKey: id, text: '', done: false }));

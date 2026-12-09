@@ -27,7 +27,9 @@ metadata:
 
 ## 3. 派发给 Claude Code（优先走 `agy-claude-codex_runner` 插件）
 
-当 `agy-claude-codex_runner` MCP Server 可用时，**必须通过插件工具调用**，不要绕过插件直接运行裸 CLI（否则侧边栏看不到实时过程，也不会同步面板设置）：
+当 `agy-claude-codex_runner` MCP Server 可用时，**必须通过插件工具调用**，不要绕过插件直接运行裸 CLI（否则侧边栏看不到实时过程，也不会同步面板设置）。
+
+> **防误判提示**：`agy-claude-codex_runner` 通常为 **Lazy 懒加载** MCP，不会直接出现在 Eager 工具声明中；**严禁仅凭 Eager 工具列表判断其不可用**，必须先检查 `<mcp_servers>` 的 Lazy 清单或直接试调 `call_mcp_tool`，仅在实际调用失败确认不可用时才允许回退裸 CLI。
 
 1. **查看当前 Claude Code 面板设置（按需）**：
    - 调用 `call_mcp_tool(ServerName="agy-claude-codex_runner", ToolName="claude_get_config", Arguments={})` 查看用户在 `agy-Claude/Codex` 侧边栏 **Claude Code 引擎**下选中的 `model`、`effort`、`permissionMode` 和 `defaultCwd`。
@@ -43,12 +45,12 @@ metadata:
    - 拿到 `runId` 后，顺手调用一次 `open_panel(provider="claude", runId=runId)`：右侧 `agy-Claude/Codex` 面板已打开时，会立即切到 Claude 引擎并聚焦该任务（面板为本机 Sidecar 直连，可秒级同步）；未打开时先提示用户从右侧 `+ → 插件` 打开。
    - 快捷入口：[agy-Claude/Codex](sidecar://agy-claude-codex/agy_claude_codex/)
 4. **等待完成（防超时分段等待）**：
-   - 循环调用 `claude_wait_task(runId=runId, timeoutSec=45)`。
-   - 若返回 `status === "running"`，用 1 句中文简报当前进度（如轮次、最新执行的工具）后继续调用 `claude_wait_task`，直到状态变为 `completed`、`failed` 或 `stopped`。
+   - 循环调用 `claude_wait_task(runId=runId)`（**不要传 `timeoutSec`**，等待间隔由面板设置「Antigravity 读取间隔」控制，5～55 秒、默认 45 秒；任务提前完成会立即返回）。
+   - 若返回 `status === "running"`，用 1 句中文简报当前进度（如轮次、最新执行的工具）后继续调用 `claude_wait_task(runId=runId)`，直到状态变为 `completed`、`failed` 或 `stopped`。
    - 如用户要求中止，调用 `claude_stop_task(runId=runId)`。
 
-### 兜底方案（仅当 `agy-claude-codex_runner` 不可用时）
-若当前会话未加载 `agy-claude-codex_runner`，回退至本机 CLI：
+### 兜底方案（仅当 `agy-claude-codex_runner` 实际不可用时）
+**仅在**核对 `<mcp_servers>` Lazy 清单并实际试调 `call_mcp_tool(ServerName="agy-claude-codex_runner", ...)` 确认失败后，才允许回退至本机 CLI（切勿仅因未出现在 Eager 工具列表就直接回退）：
 - 在 Windows PowerShell 中务必先设置 UTF-8 编码避免中文乱码：
   ```powershell
   [Console]::InputEncoding = [System.Text.Encoding]::UTF8

@@ -136,9 +136,10 @@ async function trySidecar(name, args, conversationId) {
   if (!runtime) return null;
 
   const isWait = name === 'claude_wait_task' || name === 'codex_wait_task';
-  const timeoutMs = isWait
-    ? Math.max(2, Math.min(55, Number(args.timeoutSec) || 45)) * 1000 + 20000
-    : 60000;
+  // The sidecar enforces the panel's waitTimeoutSec (max 55s) internally and ignores
+  // args.timeoutSec, so give the HTTP call a fixed safety margin: 55s + 20s = 75000ms.
+  // Reading args.timeoutSec here would let a small caller value abort the request early.
+  const timeoutMs = isWait ? 55 * 1000 + 20000 : 60000;
 
   try {
     const result = await postToSidecar(
@@ -273,14 +274,15 @@ const TOOLS = [
     name: 'claude_wait_task',
     title: 'Wait for Claude Code Task',
     description:
-      'Wait up to timeoutSec seconds (default 45, max 55) for a running Claude Code task to complete, returning its latest status, sessionId, modifiedFiles, recent steps, and final result. If status is still "running", call this tool again.',
+      'Wait for a running Claude Code task to complete, returning its latest status, sessionId, modifiedFiles, recent steps, and final result. The wait interval is controlled by the panel setting "Antigravity 读取间隔" (5-55 seconds, default 45); the task returns immediately if it finishes early. If status is still "running", call this tool again.',
     inputSchema: {
       type: 'object',
       properties: {
         runId: { type: 'string', description: 'The runId returned by claude_start_task.' },
         timeoutSec: {
           type: 'number',
-          description: 'Max seconds to wait before returning a progress checkpoint (2-55, default 45).',
+          description:
+            'Deprecated optional max seconds to wait. Omit it — the server always uses the panel waitTimeoutSec setting and ignores this value.',
         },
       },
       required: ['runId'],
@@ -302,7 +304,7 @@ const TOOLS = [
     name: 'claude_get_config',
     title: 'Get Claude Code Panel Config',
     description:
-      'Get the active Claude Code model, effort level, permission mode, defaultCwd, and available models currently configured in the panel.',
+      'Get the active Claude Code model, effort level, permission mode, defaultCwd, waitTimeoutSec (task wait interval, 5-55s), and available models currently configured in the panel.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -359,14 +361,15 @@ const TOOLS = [
     name: 'codex_wait_task',
     title: 'Wait for Codex Task',
     description:
-      'Wait up to timeoutSec seconds (default 45, max 55) for a running Codex task to complete, returning its latest status, sessionId, modifiedFiles, recent steps, and final result. If status is still "running", call this tool again.',
+      'Wait for a running Codex task to complete, returning its latest status, sessionId, modifiedFiles, recent steps, and final result. The wait interval is controlled by the panel setting "Antigravity 读取间隔" (5-55 seconds, default 45); the task returns immediately if it finishes early. If status is still "running", call this tool again.',
     inputSchema: {
       type: 'object',
       properties: {
         runId: { type: 'string', description: 'The runId returned by codex_start_task.' },
         timeoutSec: {
           type: 'number',
-          description: 'Max seconds to wait before returning a progress checkpoint (2-55, default 45).',
+          description:
+            'Deprecated optional max seconds to wait. Omit it — the server always uses the panel waitTimeoutSec setting and ignores this value.',
         },
       },
       required: ['runId'],
@@ -388,7 +391,7 @@ const TOOLS = [
     name: 'codex_get_config',
     title: 'Get Codex Panel Config',
     description:
-      'Get the active Codex model, reasoning effort, sandbox permission mode, defaultCwd, and available models currently configured in the panel.',
+      'Get the active Codex model, reasoning effort, sandbox permission mode, defaultCwd, waitTimeoutSec (task wait interval, 5-55s), and available models currently configured in the panel.',
     inputSchema: {
       type: 'object',
       properties: {},

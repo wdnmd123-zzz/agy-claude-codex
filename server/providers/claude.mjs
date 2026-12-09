@@ -21,6 +21,124 @@ export const CLAUDE_VALID_MODES = new Set([
 export const CLAUDE_DEFAULT_EFFORT = 'high';
 export const CLAUDE_DEFAULT_MODE = 'auto';
 
+const CLAUDE_DEFAULT_CONTEXT_WINDOW = 200000;
+
+/** Coerce a settings value into a positive integer token count (else null). */
+function toPositiveInt(value) {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Resolve the context window for a Claude model id.
+ * Explicit suffixes such as `[1m]`, `[2m]` or `[500k]` win, then the
+ * CLAUDE_CODE_MAX_CONTEXT_TOKENS setting, then the 200k default.
+ */
+export function inferClaudeContextWindow(modelId, envMaxContextTokens) {
+  const id = String(modelId || '');
+  const match = id.match(/\[(\d+(?:\.\d+)?)([mk])\]$/i);
+  if (match) {
+    const amount = Number(match[1]);
+    if (Number.isFinite(amount) && amount > 0) {
+      const multiplier = match[2].toLowerCase() === 'm' ? 1000000 : 1000;
+      return Math.round(amount * multiplier);
+    }
+  }
+  const envMax = toPositiveInt(envMaxContextTokens);
+  if (envMax) return envMax;
+  return CLAUDE_DEFAULT_CONTEXT_WINDOW;
+}
+
+/**
+ * Cheap, provider-agnostic output-token estimate used only while streaming.
+ * CJK/non-ASCII text runs ~1.5 chars per token, ASCII ~4 chars per token.
+ * The final `message_delta` / `assistant` usage always replaces the estimate.
+ */
+function estimateTokens(text) {
+  if (typeof text !== 'string' || !text) return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (const ch of text) {
+    if (ch.codePointAt(0) <= 0x7f) ascii += 1;
+    else nonAscii += 1;
+  }
+  return nonAscii / 1.5 + ascii / 4;
+}
+
+function toTokenCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** Create (or reuse) the persisted contextUsage object for a run. */
+function ensureContextUsage(run, modelName) {
+  if (!run.contextUsage) {
+    const meta = run._contextMeta || {};
+    const model = modelName || run.model || '';
+    run.contextUsage = {
+      usedTokens: 0,
+      contextWindow:
+        toPositiveInt(meta.contextWindow) || inferClaudeContextWindow(model, null),
+      autoCompactWindow: toPositiveInt(meta.autoCompactWindow),
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      outputTokens: 0,
+      totalOutputTokens: 0,
+      tokensPerSec: null,
+      rateEstimated: false,
+      model,
+      updatedAt: Date.now(),
+    };
+  }
+  return run.contextUsage;
+}
+
+/** Reset the per-turn streaming bookkeeping. */
+function resetUsageState(run) {
+  run._usageState = {
+    turnStartedAt: Date.now(),
+    firstDeltaAt: 0,
+    estOutputTokens: 0,
+    lastRateUpdateAt: 0,
+    turnFinalized: false,
+  };
+  return run._usageState;
+}
+
+/** Merge a Claude `usage` object into run.contextUsage. */
+function applyClaudeUsage(run, usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const cu = ensureContextUsage(run, usage.model || run.model);
+  const input = toTokenCount(usage.input_tokens);
+  const cacheRead = toTokenCount(usage.cache_read_input_tokens);
+  const cacheCreation = toTokenCount(usage.cache_creation_input_tokens);
+  cu.inputTokens = input;
+  cu.cacheReadTokens = cacheRead;
+  cu.cacheCreationTokens = cacheCreation;
+  cu.usedTokens = input + cacheCreation + cacheRead;
+  cu.outputTokens = toTokenCount(usage.output_tokens);
+  if (run.model && !cu.model) cu.model = run.model;
+  cu.updatedAt = Date.now();
+  return cu;
+}
+
+function finalizeTurnRate(run, outputTokens, now) {
+  const us = run._usageState;
+  const cu = ensureContextUsage(run);
+  const start = (us && (us.firstDeltaAt || us.turnStartedAt)) || now;
+  const elapsed = Math.max(0.15, (now - start) / 1000);
+  const tps = Math.round((outputTokens / elapsed) * 10) / 10;
+  if (Number.isFinite(tps)) cu.tokensPerSec = tps;
+  cu.rateEstimated = false;
+  cu.updatedAt = now;
+  if (us && !us.turnFinalized) {
+    cu.totalOutputTokens = (cu.totalOutputTokens || 0) + outputTokens;
+    us.turnFinalized = true;
+  }
+  return cu;
+}
+
 const CLAUDE_PROBE_TTL_MS = 10 * 60 * 1000;
 const FALLBACK_BUILTIN_COMMANDS = [
   'clear', 'compact', 'context', 'cost', 'usage', 'init', 'review', 'security-review',
@@ -246,11 +364,32 @@ export function readClaudeUserSettings() {
     { model: 'haiku', label: 'Haiku', description: 'Fast lightweight model alias' },
   ];
 
+  let envMaxContextTokens = null;
+  let autoCompactWindow = null;
+  // Attach the resolved context window / auto-compact limit to every model entry
+  // so core.mjs can pick a model's metadata without re-reading settings per log line.
+  const decorateModel = (entry) => ({
+    ...entry,
+    contextWindow: inferClaudeContextWindow(entry.model, envMaxContextTokens),
+    autoCompactWindow,
+  });
+  const fallbackWithMeta = () => fallbackModels.map(decorateModel);
+
   try {
     if (!fs.existsSync(settingsPath)) {
-      return { availableModels: fallbackModels, defaultModel: 'sonnet', defaultEffort: CLAUDE_DEFAULT_EFFORT, settingsFound: false };
+      return {
+        availableModels: fallbackWithMeta(),
+        defaultModel: 'sonnet',
+        defaultEffort: CLAUDE_DEFAULT_EFFORT,
+        defaultContextWindow: CLAUDE_DEFAULT_CONTEXT_WINDOW,
+        autoCompactWindow: null,
+        envMaxContextTokens: null,
+        settingsFound: false,
+      };
     }
     const raw = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    envMaxContextTokens = toPositiveInt(raw.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS);
+    autoCompactWindow = toPositiveInt(raw.autoCompactWindow);
     const modelSettings = raw.modelSettings || {};
     const options = Array.isArray(raw.modelPicker?.options) ? raw.modelPicker.options : [];
     const seen = new Set();
@@ -261,12 +400,12 @@ export function readClaudeUserSettings() {
       seen.add(modelId);
       const baseKey = modelId.replace(/\[[^\]]+\]$/, '');
       const eff = modelSettings[modelId]?.effortLevel || modelSettings[baseKey]?.effortLevel || null;
-      availableModels.push({
+      availableModels.push(decorateModel({
         model: modelId,
         label: label || modelId,
         description: description || '',
         suggestedEffort: eff,
-      });
+      }));
     };
 
     const envDefault =
@@ -287,7 +426,15 @@ export function readClaudeUserSettings() {
     }
 
     if (availableModels.length === 0) {
-      return { availableModels: fallbackModels, defaultModel: raw.model || 'sonnet', defaultEffort: raw.effortLevel || CLAUDE_DEFAULT_EFFORT, settingsFound: true };
+      return {
+        availableModels: fallbackWithMeta(),
+        defaultModel: raw.model || 'sonnet',
+        defaultEffort: raw.effortLevel || CLAUDE_DEFAULT_EFFORT,
+        defaultContextWindow: inferClaudeContextWindow(raw.model || 'sonnet', envMaxContextTokens),
+        autoCompactWindow,
+        envMaxContextTokens,
+        settingsFound: true,
+      };
     }
 
     const defaultModel = envDefault || availableModels[0].model;
@@ -298,9 +445,25 @@ export function readClaudeUserSettings() {
       raw.effortLevel ||
       CLAUDE_DEFAULT_EFFORT;
 
-    return { availableModels, defaultModel, defaultEffort, settingsFound: true };
+    return {
+      availableModels,
+      defaultModel,
+      defaultEffort,
+      defaultContextWindow: inferClaudeContextWindow(defaultModel, envMaxContextTokens),
+      autoCompactWindow,
+      envMaxContextTokens,
+      settingsFound: true,
+    };
   } catch {
-    return { availableModels: fallbackModels, defaultModel: 'sonnet', defaultEffort: CLAUDE_DEFAULT_EFFORT, settingsFound: false };
+    return {
+      availableModels: fallbackWithMeta(),
+      defaultModel: 'sonnet',
+      defaultEffort: CLAUDE_DEFAULT_EFFORT,
+      defaultContextWindow: CLAUDE_DEFAULT_CONTEXT_WINDOW,
+      autoCompactWindow: null,
+      envMaxContextTokens: null,
+      settingsFound: false,
+    };
   }
 }
 
@@ -675,6 +838,23 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
         run._streamBlocks = new Map();
         run.numTurns = (run.numTurns || 0) + 1;
         run.liveStatus = `第 ${run.numTurns} 轮推理中...`;
+        resetUsageState(run);
+        if (ev.message?.usage) {
+          const cu = applyClaudeUsage(run, ev.message.usage);
+          if (cu) {
+            // Keep a CLI-reported contextWindow; otherwise use the per-run metadata.
+            const meta = run._contextMeta || {};
+            if (!cu.contextWindow) {
+              cu.contextWindow =
+                toPositiveInt(meta.contextWindow) ||
+                inferClaudeContextWindow(cu.model || run.model, null);
+            }
+            if (!cu.autoCompactWindow) {
+              cu.autoCompactWindow = toPositiveInt(meta.autoCompactWindow);
+            }
+            schedulePersistRun(run);
+          }
+        }
         bumpRevision(run);
         return;
       }
@@ -720,6 +900,36 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
       }
 
       if (ev.type === 'content_block_delta' && ev.delta) {
+        // Live output-rate estimate: accumulate visible delta text and refresh the
+        // rate at most every 250ms. The exact usage arrives on message_delta.
+        const us = run._usageState || resetUsageState(run);
+        const deltaText = ev.delta.thinking || ev.delta.text || ev.delta.partial_json || '';
+        if (typeof deltaText === 'string' && deltaText) {
+          us.estOutputTokens += estimateTokens(deltaText);
+          if (!us.firstDeltaAt) us.firstDeltaAt = Date.now();
+        }
+        const now = Date.now();
+        const startAt = us.firstDeltaAt || us.turnStartedAt;
+        if (
+          us.estOutputTokens >= 2 &&
+          now - startAt >= 250 &&
+          (!us.lastRateUpdateAt || now - us.lastRateUpdateAt >= 250)
+        ) {
+          const elapsed = (now - startAt) / 1000;
+          if (elapsed > 0) {
+            const tps = Math.round((us.estOutputTokens / elapsed) * 10) / 10;
+            if (Number.isFinite(tps)) {
+              const cu = ensureContextUsage(run);
+              cu.tokensPerSec = tps;
+              cu.rateEstimated = true;
+              cu.outputTokens = Math.round(us.estOutputTokens);
+              cu.updatedAt = now;
+              us.lastRateUpdateAt = now;
+              bumpRevision(run);
+            }
+          }
+        }
+
         const idx = ev.index ?? 0;
         const key = `${msgId}:${idx}`;
         const item = run._streamBlocks?.get(key);
@@ -739,6 +949,19 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
             item.summary = truncateText(item.inputJson.replace(/\s+/g, ' '), 120);
           }
           bumpRevision(run);
+        }
+        return;
+      }
+
+      if (ev.type === 'message_delta') {
+        const now = Date.now();
+        if (ev.usage && typeof ev.usage.output_tokens === 'number') {
+          const outputTokens = toTokenCount(ev.usage.output_tokens);
+          const cu = finalizeTurnRate(run, outputTokens, now);
+          cu.outputTokens = outputTokens;
+          if (!cu.model && run.model) cu.model = run.model;
+          bumpRevision(run);
+          schedulePersistRun(run);
         }
         return;
       }
@@ -774,6 +997,18 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
     // 3. Complete assistant message (reconciles blocks safely by toolUseId / kind, never overwriting a different block kind)
     if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
       const msgId = obj.message.id || 'msg';
+      // Reconcile token usage from the completed assistant message. If message_delta
+      // did not already finalize this turn, calibrate the rate with the exact count.
+      if (obj.message.usage && typeof obj.message.usage === 'object') {
+        const cu = applyClaudeUsage(run, obj.message.usage);
+        const us = run._usageState;
+        const exactOutput = toTokenCount(obj.message.usage.output_tokens);
+        if (cu && exactOutput > 0 && !us?.turnFinalized) {
+          finalizeTurnRate(run, exactOutput, Date.now());
+        }
+        bumpRevision(run);
+        schedulePersistRun(run);
+      }
       const findStreamingByKind = (kind) => {
         if (!run._streamBlocks) return null;
         for (const [, item] of run._streamBlocks) {
@@ -884,6 +1119,67 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
         run.isError = true;
         run.error = typeof obj.result === 'string' ? obj.result : 'Claude Code reported an error';
       }
+
+      if (obj.usage && typeof obj.usage === 'object') {
+        run.usage = obj.usage;
+        // Only backfill when no turn reported input tokens (e.g. non-streaming runs).
+        if (!run.contextUsage?.usedTokens) {
+          applyClaudeUsage(run, obj.usage);
+        }
+      }
+
+      // Claude Code reports the authoritative per-model context window here.
+      if (obj.modelUsage && typeof obj.modelUsage === 'object') {
+        const preferred = run.model || run.contextUsage?.model || '';
+        const baseOf = (id) => String(id || '').replace(/\[[^\]]+\]$/, '');
+        const entries = Object.entries(obj.modelUsage).filter(
+          ([, value]) => value && typeof value === 'object'
+        );
+        let entry = preferred && obj.modelUsage[preferred] ? obj.modelUsage[preferred] : null;
+        if (!entry && preferred) {
+          const base = baseOf(preferred);
+          const match = entries.find(([key]) => key === base || baseOf(key) === base);
+          if (match) entry = match[1];
+        }
+        if (!entry) {
+          // Aliases (e.g. "sonnet") rarely match full model ids; use the entry that
+          // actually consumed the most tokens, which is the run's primary model.
+          let bestScore = -1;
+          for (const [, value] of entries) {
+            const score =
+              toTokenCount(value.inputTokens) +
+              toTokenCount(value.cacheReadInputTokens) +
+              toTokenCount(value.cacheCreationInputTokens) +
+              toTokenCount(value.outputTokens);
+            if (score > bestScore) {
+              bestScore = score;
+              entry = value;
+            }
+          }
+        }
+        const reportedWindow = toPositiveInt(entry?.contextWindow);
+        if (reportedWindow) {
+          const cu = ensureContextUsage(run);
+          cu.contextWindow = reportedWindow;
+          cu.updatedAt = Date.now();
+        }
+      }
+
+      const cu = run.contextUsage;
+      const resultOutput = toTokenCount(obj.usage?.output_tokens);
+      if (cu && resultOutput > 0 && (cu.tokensPerSec == null || cu.rateEstimated)) {
+        const durationMs =
+          Number(obj.duration_api_ms) > 0 ? Number(obj.duration_api_ms) : Number(obj.duration_ms);
+        if (Number.isFinite(durationMs) && durationMs > 0) {
+          const tps = Math.round((resultOutput / (durationMs / 1000)) * 10) / 10;
+          if (Number.isFinite(tps)) {
+            cu.tokensPerSec = tps;
+            cu.rateEstimated = false;
+            cu.updatedAt = Date.now();
+          }
+        }
+      }
+
       bumpRevision(run);
       schedulePersistRun(run);
     }

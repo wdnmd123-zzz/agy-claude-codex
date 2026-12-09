@@ -873,7 +873,7 @@
       right: 10px;
       left: 10px;
       max-width: 400px;
-      max-height: calc(100vh - 64px);
+      max-height: calc(100vh - 58px);
       margin-left: auto;
       background: var(--ios-sheet-bg);
       backdrop-filter: saturate(190%) blur(28px);
@@ -881,7 +881,7 @@
       border: 0.5px solid var(--ios-hairline);
       border-radius: 16px;
       box-shadow: var(--ios-shadow-lg), var(--ios-specular);
-      z-index: 45;
+      z-index: 65;
       display: none;
       flex-direction: column;
       overflow: hidden;
@@ -895,8 +895,9 @@
     .settings-view {
       display: flex;
       flex-direction: column;
+      flex: 1 1 auto;
       min-height: 0;
-      max-height: inherit;
+      max-height: 100%;
       overflow: hidden;
     }
 
@@ -1024,6 +1025,8 @@
     .archive-list {
       --history-item-h: 56px;
       --history-item-gap: 4px;
+      flex: 1 1 auto;
+      min-height: 0;
       padding: 8px;
       overflow-y: auto;
       overscroll-behavior: contain;
@@ -1275,7 +1278,7 @@
       top: 48px;
       left: 10px;
       right: 10px;
-      max-height: min(calc(var(--history-item-h) * 5 + var(--history-item-gap) * 4 + 17px), 72vh);
+      max-height: min(calc(var(--history-item-h) * 5 + var(--history-item-gap) * 4 + 17px), calc(100vh - 58px));
       overflow-y: auto;
       overscroll-behavior: contain;
       background: var(--ios-sheet-bg);
@@ -1284,7 +1287,7 @@
       border: 0.5px solid var(--ios-hairline);
       border-radius: 16px;
       box-shadow: var(--ios-shadow-lg), var(--ios-specular);
-      z-index: 40;
+      z-index: 55;
       padding: 8px;
       display: none;
     }
@@ -2776,6 +2779,78 @@
       background: var(--ios-card-bg);
     }
 
+    .wait-timeout-section {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .wait-timeout-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .wait-timeout-label {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+
+    .wait-timeout-control {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .wait-timeout-input {
+      width: 54px;
+      text-align: center;
+      background: var(--ios-fill-tertiary);
+      border: 0.5px solid var(--ios-hairline);
+      border-radius: 9px;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 5px 4px;
+      outline: none;
+      font-variant-numeric: tabular-nums;
+      transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+    }
+
+    .wait-timeout-input::-webkit-outer-spin-button,
+    .wait-timeout-input::-webkit-inner-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+
+    .wait-timeout-input[type="number"] {
+      -moz-appearance: textfield;
+      appearance: textfield;
+    }
+
+    .wait-timeout-input:focus {
+      border-color: var(--accent-border);
+      box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
+      background: var(--ios-card-bg);
+    }
+
+    .wait-timeout-unit {
+      font-size: 11px;
+      color: var(--text-tertiary);
+      white-space: nowrap;
+    }
+
+    .wait-timeout-hint {
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--text-tertiary);
+      margin-top: 4px;
+    }
+
     .composer-editor-wrap {
       position: relative;
       /* Auto block width + margins (never width:100% with margin-right, that overflows).
@@ -2877,15 +2952,15 @@
       display: flex;
       align-items: center;
       gap: 5px;
-      padding: 6px 9px 7px;
+      padding: 6px 9px 7px 6px;
       border-top: 0.5px solid var(--ios-hairline-soft);
       flex-wrap: nowrap;
       min-width: 0;
     }
 
     .toolbar-icon-btn {
-      width: 28px;
-      height: 28px;
+      width: 25px;
+      height: 26px;
       border-radius: 999px;
       border: none;
       background: transparent;
@@ -2897,6 +2972,10 @@
       flex-shrink: 0;
       padding: 0;
       transition: background 0.15s ease, color 0.15s ease, transform 0.12s var(--ios-spring);
+    }
+
+    .toolbar-icon-btn + .toolbar-icon-btn {
+      margin-left: -3px;
     }
 
     .toolbar-icon-btn:hover,
@@ -2995,6 +3074,358 @@
       transform: scale(0.96);
     }
 
+    /* Context usage trigger: minimal progress ring + live output rate */
+    .context-usage-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+      white-space: nowrap;
+      background: transparent;
+      border: none;
+      border-radius: 999px;
+      padding: 3px 6px 3px 4px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      font-family: inherit;
+      transition: background 0.15s ease, color 0.15s ease, transform 0.12s var(--ios-spring);
+      animation: cuFadeIn 0.2s ease;
+    }
+
+    .context-usage-trigger.is-empty {
+      display: none;
+    }
+
+    .context-usage-trigger:hover,
+    .context-usage-trigger.active {
+      background: var(--ios-fill-secondary);
+      color: var(--text-primary);
+    }
+
+    .context-usage-trigger:active {
+      transform: scale(0.96);
+    }
+
+    .context-ring {
+      display: block;
+      width: 16px;
+      height: 16px;
+      transform: rotate(-90deg);
+      overflow: visible;
+    }
+
+    .context-ring-track {
+      fill: none;
+      stroke: rgba(120, 120, 128, 0.3);
+      stroke-width: 2.4;
+    }
+
+    .context-ring-progress {
+      fill: none;
+      stroke: var(--accent);
+      stroke-width: 2.4;
+      stroke-linecap: round;
+      stroke-dasharray: 50.265;
+      stroke-dashoffset: 50.265;
+      transition: stroke-dashoffset 0.45s cubic-bezier(0.22, 0.61, 0.36, 1), stroke 0.2s ease;
+    }
+
+    .context-usage-trigger.level-normal .context-ring-progress {
+      stroke: var(--accent);
+    }
+
+    .context-usage-trigger.level-warn .context-ring-progress {
+      stroke: var(--warning);
+    }
+
+    .context-usage-trigger.level-danger .context-ring-progress {
+      stroke: var(--danger);
+    }
+
+    .context-rate-text {
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.01em;
+      transition: color 0.2s ease, opacity 0.2s ease;
+    }
+
+    .context-rate-text.is-empty {
+      display: none;
+    }
+
+    .context-rate-text.is-streaming {
+      color: var(--accent);
+      animation: cuPulse 1.6s ease-in-out infinite;
+    }
+
+    .context-usage-trigger.level-warn .context-rate-text.is-streaming {
+      color: var(--warning);
+    }
+
+    .context-usage-trigger.level-danger .context-rate-text.is-streaming {
+      color: var(--danger);
+    }
+
+    @keyframes cuFadeIn {
+      from {
+        opacity: 0;
+        transform: translateY(2px);
+      }
+      to {
+        opacity: 1;
+        transform: none;
+      }
+    }
+
+    @keyframes cuPulse {
+      0%,
+      100% {
+        opacity: 1;
+      }
+      50% {
+        opacity: 0.55;
+      }
+    }
+
+    /* Context usage popover */
+    .popover.context-usage-popover {
+      left: auto;
+      right: 8px;
+      width: 288px;
+      max-width: calc(100% - 16px);
+    }
+
+    .cu-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+      padding: 11px 14px 9px;
+      border-bottom: 0.5px solid var(--ios-hairline-soft);
+    }
+
+    .cu-title {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .cu-model-name {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: right;
+      font-size: 11px;
+      color: var(--text-tertiary);
+    }
+
+    .cu-body {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px 14px 10px;
+    }
+
+    .cu-metrics {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .cu-percent {
+      font-size: 26px;
+      font-weight: 600;
+      line-height: 1;
+      letter-spacing: -0.03em;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-primary);
+    }
+
+    .cu-percent.level-warn {
+      color: var(--warning);
+    }
+
+    .cu-percent.level-danger {
+      color: var(--danger);
+    }
+
+    .cu-used-total {
+      font-size: 11.5px;
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .cu-progress {
+      position: relative;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--ios-fill-tertiary);
+    }
+
+    .cu-progress-fill {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: 0;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 0.45s cubic-bezier(0.22, 0.61, 0.36, 1), background 0.2s ease;
+    }
+
+    .cu-progress-fill.level-warn {
+      background: var(--warning);
+    }
+
+    .cu-progress-fill.level-danger {
+      background: var(--danger);
+    }
+
+    .cu-compact-mark {
+      position: absolute;
+      top: -3px;
+      bottom: -3px;
+      width: 1.5px;
+      margin-left: -0.75px;
+      border-radius: 1px;
+      background: var(--text-tertiary);
+      opacity: 0.75;
+      display: none;
+      pointer-events: none;
+    }
+
+    .cu-compact-hint {
+      display: none;
+      margin-top: -4px;
+      font-size: 10.5px;
+      line-height: 1.4;
+      color: var(--text-tertiary);
+    }
+
+    .cu-compact-hint.is-near {
+      color: var(--warning);
+    }
+
+    .cu-rate-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 2px;
+      padding-top: 9px;
+      border-top: 0.5px solid var(--ios-hairline-soft);
+    }
+
+    .cu-rate-label {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .cu-rate-value-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .cu-rate-value {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cu-rate-badge {
+      display: none;
+      padding: 1.5px 5px;
+      border-radius: 5px;
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .cu-rate-badge.is-visible {
+      display: inline-block;
+    }
+
+    .cu-details {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 6px 12px;
+      font-size: 11.5px;
+    }
+
+    .cu-detail {
+      display: contents;
+    }
+
+    .cu-detail-label {
+      color: var(--text-secondary);
+    }
+
+    .cu-detail-value {
+      text-align: right;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cu-detail-note {
+      font-family: inherit;
+      color: var(--text-tertiary);
+    }
+
+    .cu-actions {
+      display: flex;
+      gap: 8px;
+      flex-shrink: 0;
+      padding: 10px 14px 12px;
+      border-top: 0.5px solid var(--ios-hairline-soft);
+    }
+
+    .cu-action-btn {
+      flex: 1 1 0;
+      min-width: 0;
+      padding: 7px 8px;
+      border: 0.5px solid var(--ios-hairline);
+      border-radius: 10px;
+      background: var(--ios-fill-tertiary);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.12s var(--ios-spring);
+    }
+
+    .cu-action-btn:hover {
+      background: var(--ios-fill-secondary);
+    }
+
+    .cu-action-btn:active {
+      transform: scale(0.97);
+    }
+
+    .cu-action-btn.primary {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+
     /* Circular iMessage-style Send & Stop Buttons */
     .send-btn {
       width: 30px;
@@ -3051,9 +3482,15 @@
       padding: 12px 14px 14px;
       display: flex;
       flex-direction: column;
+      flex: 1 1 auto;
       gap: 11px;
       overflow-y: auto;
+      overscroll-behavior: contain;
       min-height: 0;
+    }
+
+    .extra-section > * {
+      flex-shrink: 0;
     }
 
     /* Scrolls inside the 16px-radius settings sheet; clear its bottom arc. */
@@ -3096,6 +3533,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-shrink: 0;
       padding: 10px 14px 8px;
       border-bottom: 0.5px solid var(--ios-hairline-soft);
       font-size: 12px;
@@ -3675,6 +4113,16 @@
             <input id="chkResume" type="checkbox" checked />
             <span id="resumeLabel">续聊当前会话</span>
           </label>
+          <div class="wait-timeout-section">
+            <div class="wait-timeout-row">
+              <label class="wait-timeout-label" for="waitTimeoutInput">Antigravity 读取间隔</label>
+              <div class="wait-timeout-control">
+                <input id="waitTimeoutInput" class="wait-timeout-input" type="number" min="5" max="55" step="1" value="45" />
+                <span class="wait-timeout-unit">秒</span>
+              </div>
+            </div>
+            <div class="wait-timeout-hint">5～55 秒，默认 45 秒；任务提前完成会立即返回（Claude / Codex 共用）</div>
+          </div>
           <div class="archive-entry-section">
             <button id="btnOpenArchived" class="archive-entry-btn" type="button" title="查看已归档的历史对话">
               <span class="archive-entry-left">
@@ -3841,6 +4289,53 @@
         <div id="slashList" class="popover-list"></div>
       </div>
 
+      <!-- Context Usage Popover (ring + live rate) -->
+      <div id="contextUsagePopover" class="popover context-usage-popover">
+        <div class="cu-header">
+          <span class="cu-title">上下文用量</span>
+          <span id="cuModelName" class="cu-model-name"></span>
+        </div>
+        <div class="cu-body">
+          <div class="cu-metrics">
+            <span id="cuPercent" class="cu-percent">0%</span>
+            <span id="cuUsedTotal" class="cu-used-total">— / —</span>
+          </div>
+          <div class="cu-progress">
+            <div id="cuProgressFill" class="cu-progress-fill"></div>
+            <div id="cuCompactMark" class="cu-compact-mark"></div>
+          </div>
+          <div id="cuCompactHint" class="cu-compact-hint"></div>
+          <div class="cu-rate-row">
+            <span class="cu-rate-label">当前速率</span>
+            <span class="cu-rate-value-wrap">
+              <span id="cuRateValue" class="cu-rate-value">—</span>
+              <span id="cuRateBadge" class="cu-rate-badge">实时估算</span>
+            </span>
+          </div>
+          <div class="cu-details">
+            <div class="cu-detail">
+              <span class="cu-detail-label">输入（未缓存）</span>
+              <span id="cuInputTokens" class="cu-detail-value">—</span>
+            </div>
+            <div class="cu-detail">
+              <span class="cu-detail-label">缓存命中</span>
+              <span id="cuCacheReadTokens" class="cu-detail-value">—</span>
+            </div>
+            <div id="cuCacheCreateRow" class="cu-detail">
+              <span class="cu-detail-label">缓存写入</span>
+              <span id="cuCacheCreateTokens" class="cu-detail-value">—</span>
+            </div>
+            <div class="cu-detail">
+              <span class="cu-detail-label">输出</span>
+              <span id="cuOutputTokens" class="cu-detail-value">—</span>
+            </div>
+          </div>
+        </div>
+        <div id="cuActions" class="cu-actions">
+          <button id="cuCompactBtn" class="cu-action-btn primary" type="button">压缩上下文 (/compact)</button>
+        </div>
+      </div>
+
       <input id="fileUploadInput" type="file" multiple style="display:none;" />
 
       <div id="composerBox" class="composer-box">
@@ -3865,6 +4360,13 @@
           <button id="btnModePicker" class="mode-trigger" title="切换权限模式">
             <span id="selectedModeIcon" style="display:inline-flex;align-items:center;"></span>
             <span id="selectedModeText">Auto</span>
+          </button>
+          <button id="btnContextUsage" class="context-usage-trigger is-empty" type="button" title="上下文用量" aria-label="上下文用量">
+            <svg class="context-ring" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <circle class="context-ring-track" cx="10" cy="10" r="8"></circle>
+              <circle id="contextRingProgress" class="context-ring-progress" cx="10" cy="10" r="8"></circle>
+            </svg>
+            <span id="contextRateText" class="context-rate-text is-empty"></span>
           </button>
           <div id="actionBtnWrap" style="display:inline-flex;flex-shrink:0;">
             <button id="btnSend" class="send-btn" title="发送" aria-label="发送">
