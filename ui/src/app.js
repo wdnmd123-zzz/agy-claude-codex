@@ -579,13 +579,15 @@ function currentHostWorkspaceCwd() {
 // Convert a host workspace URI (file:///C:/repo or file:///home/me/repo) to a
 // local path. Non-file URIs (e.g. remote workspaces) are ignored.
 function workspaceUriToPath(uri) {
-  if (!uri || typeof uri !== 'string' || !uri.startsWith('file://')) return '';
+  if (!uri || typeof uri !== 'string' || !/^file:\/\//i.test(uri)) return '';
   try {
     const u = new URL(uri);
     let p = decodeURIComponent(u.pathname || '');
     if (/^\/[a-zA-Z]:\//.test(p)) p = p.slice(1);
     if (u.host) p = `//${u.host}${p}`;
-    return p.replace(/\/+$/, '') || (u.host ? `//${u.host}` : '/');
+    const trimmed = p.replace(/\/+$/, '');
+    if (/^[a-zA-Z]:$/.test(trimmed)) return `${trimmed}/`;
+    return trimmed || (u.host ? `//${u.host}` : '/');
   } catch {
     return '';
   }
@@ -593,8 +595,41 @@ function workspaceUriToPath(uri) {
 
 function syncHostWorkspace(uris) {
   const list = Array.isArray(uris) ? uris : [];
-  const fileUri = list.find((u) => typeof u === 'string' && u.startsWith('file://'));
-  hostWorkspaceCwd = fileUri ? workspaceUriToPath(fileUri) : '';
+  const fileUri = list.find((u) => typeof u === 'string' && /^file:\/\//i.test(u));
+  const next = fileUri ? workspaceUriToPath(fileUri) : '';
+  const changed = next !== hostWorkspaceCwd;
+  hostWorkspaceCwd = next;
+  return changed;
+}
+
+async function refreshHostWorkspace({ timeoutMs = 250 } = {}) {
+  if (typeof window.sidecar?.getWorkspaceUris !== 'function') return false;
+  let timer = null;
+  try {
+    const uris = await Promise.race([
+      Promise.resolve(window.sidecar.getWorkspaceUris()),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+    if (!Array.isArray(uris)) return false;
+    return syncHostWorkspace(uris);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function syncHostWorkspaceAndPoll({ timeoutMs = 250 } = {}) {
+  if (disposed) return;
+  refreshHostWorkspace({ timeoutMs }).then((changed) => {
+    if (disposed) return;
+    if (changed && hasInitialPayload) {
+      requestImmediatePoll();
+    }
+    renderCwdSettings();
+  });
 }
 
 async function openWorkspaceFile(filePath) {
@@ -1128,7 +1163,14 @@ function syncHostTheme() {
   }
 }
 
+let hostSyncInstalled = false;
+
 function installHostSync() {
+  if (hostSyncInstalled) {
+    syncHostTheme();
+    return;
+  }
+  hostSyncInstalled = true;
   // Direct browser open (no host iframe): restore the solid native surface.
   // Inside Antigravity the CSS keeps html/body/app-shell transparent instead.
   if (window.parent === window) {
@@ -1159,7 +1201,10 @@ function installHostSync() {
   }
 
   const applyWorkspace = (uris) => {
-    syncHostWorkspace(uris);
+    const changed = syncHostWorkspace(uris);
+    if (changed && hasInitialPayload && !disposed) {
+      requestImmediatePoll();
+    }
     renderCwdSettings();
   };
   if (typeof window.sidecar?.getWorkspaceUris === 'function') {
@@ -1168,6 +1213,10 @@ function installHostSync() {
   if (typeof window.sidecar?.onWorkspaceChange === 'function') {
     window.sidecar.onWorkspaceChange(applyWorkspace);
   }
+  window.addEventListener('focus', () => syncHostWorkspaceAndPoll());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') syncHostWorkspaceAndPoll();
+  });
 }
 
 // Antigravity called open_panel / *_start_task on the MCP runner: switch the
@@ -1464,6 +1513,9 @@ function renderCwdSettings() {
     els.cwdStatusHint.classList.remove('following');
   } else if (cfg.cwdSource === 'conversation') {
     els.cwdStatusHint.textContent = '已跟随当前 Antigravity 对话目录（点右侧图标可改选指定文件夹）';
+    els.cwdStatusHint.classList.add('following');
+  } else if (cfg.cwdSource === 'sidecar-workspace') {
+    els.cwdStatusHint.textContent = '已跟随当前 Antigravity 工作区目录（点右侧图标可改选指定文件夹）';
     els.cwdStatusHint.classList.add('following');
   } else if (cfg.cwdSource === 'latest-conversation') {
     els.cwdStatusHint.textContent = '已跟随最近活跃对话目录（全局面板视图）';
@@ -3280,6 +3332,9 @@ async function loadContextFiles(query = '', refresh = false) {
   state.contextLoading = true;
   renderContextList();
   try {
+    if (state.config.followConversationCwd !== false) {
+      await refreshHostWorkspace({ timeoutMs: 200 });
+    }
     const res = await callServer('app_list_workspace_files', {
       cwd: getExplicitCwdArg(),
       query,
@@ -3881,6 +3936,9 @@ async function submitPrompt() {
   const epoch = state.viewEpoch;
 
   try {
+    if (state.config.followConversationCwd !== false) {
+      await refreshHostWorkspace({ timeoutMs: 250 });
+    }
     const payload = await callServer('app_start_run', {
       provider: state.activeProvider,
       prompt: text,
@@ -3908,6 +3966,16 @@ async function submitPrompt() {
 }
 
 let disposed = false;
+let pendingUrgentPoll = false;
+
+function requestImmediatePoll() {
+  if (disposed) return;
+  if (state.pollInFlight) {
+    pendingUrgentPoll = true;
+    return;
+  }
+  schedulePoll(0);
+}
 
 async function pollOnce() {
   if (disposed || state.pollInFlight) return;
@@ -3917,7 +3985,8 @@ async function pollOnce() {
     const payload = await callServer('app_get_state', {
       selectedRunId: state.isNewDraft ? undefined : state.selectedRunId || undefined,
       knownRevision: state.revision,
-      knownCwd: getEffectiveCwd() || undefined,
+      knownCwd: getEffectiveCwd(),
+      knownCwdSource: state.config.cwdSource || '',
       knownProvider: state.activeProvider,
     });
     if (disposed) return;
@@ -3927,8 +3996,13 @@ async function pollOnce() {
   } finally {
     state.pollInFlight = false;
     if (!disposed) {
-      const anyRunning = state.runs.some((r) => r.status === 'running') || state.activeRun?.status === 'running';
-      schedulePoll(anyRunning ? 650 : 2200);
+      if (pendingUrgentPoll) {
+        pendingUrgentPoll = false;
+        schedulePoll(0);
+      } else {
+        const anyRunning = state.runs.some((r) => r.status === 'running') || state.activeRun?.status === 'running';
+        schedulePoll(anyRunning ? 650 : 2200);
+      }
     }
   }
 }
@@ -4002,6 +4076,7 @@ els.btnSettings.addEventListener('click', (e) => {
   if (state.settingsOpen) {
     resetSettingsMainScroll();
     els.cwdInput.value = getEffectiveCwd();
+    syncHostWorkspaceAndPoll();
     loadPluginStatus().then(() => {
       if (
         state.settingsOpen &&
@@ -4184,6 +4259,7 @@ els.btnNew.addEventListener('click', () => {
   state.activeRun = null;
   state.selectedRunId = null;
   renderAll();
+  syncHostWorkspaceAndPoll();
   els.promptInput.focus();
 });
 
@@ -4696,6 +4772,7 @@ async function boot() {
 
   try {
     installHostSync();
+    await refreshHostWorkspace({ timeoutMs: 300 });
     effortSlider?.refreshColors?.();
     renderUltracodeState();
 

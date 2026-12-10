@@ -569,32 +569,33 @@ export function createRunnerEngine(options = {}) {
     }
   }
 
-  // workspaceCwd is the host workspace pushed by the Sidecar preload
-  // (window.sidecar.getWorkspaceUris). It is only a fallback when the hook has not
-  // recorded this conversation yet, and it is validated just like hook data.
+  // workspaceCwd is the live host workspace pushed by the Sidecar preload
+  // (window.sidecar.getWorkspaceUris / onWorkspaceChange). When no conversationId
+  // is bound (global Aux Pane view), prefer the live host workspace over the stale
+  // `latest` hook entry so switching folders in Antigravity takes effect immediately
+  // even before sending a message in the main Antigravity chat.
   function resolveConfigForConversation(convId, workspaceCwd = '') {
     syncConversationCwds();
     const follow = currentConfig.followConversationCwd !== false;
+    const sidecarCwd = normalizeValidDir(workspaceCwd);
     let conversationCwd = '';
     let cwdSource = 'manual';
 
     if (convId) {
       conversationCwd = normalizeValidDir(convCwdCache.byConversation?.[convId]?.cwd);
-      if (follow && conversationCwd) {
-        cwdSource = 'conversation';
+      if (conversationCwd) {
+        if (follow) cwdSource = 'conversation';
+      } else if (sidecarCwd) {
+        conversationCwd = sidecarCwd;
+        if (follow) cwdSource = 'sidecar-workspace';
       }
+    } else if (sidecarCwd) {
+      conversationCwd = sidecarCwd;
+      if (follow) cwdSource = 'sidecar-workspace';
     } else {
       conversationCwd = normalizeValidDir(convCwdCache.latest?.cwd);
       if (follow && conversationCwd) {
         cwdSource = 'latest-conversation';
-      }
-    }
-
-    if (follow && !conversationCwd) {
-      const sidecarCwd = normalizeValidDir(workspaceCwd);
-      if (sidecarCwd) {
-        conversationCwd = sidecarCwd;
-        cwdSource = 'sidecar-workspace';
       }
     }
 
@@ -2000,13 +2001,17 @@ export function createRunnerEngine(options = {}) {
       const resolvedConfig = resolveCfg();
       const targetId = args.selectedRunId || latestRunId;
       const anyRunning = Array.from(runs.values()).some((r) => r.status === 'running');
-      const cwdSame = !args.knownCwd || args.knownCwd === resolvedConfig.effectiveCwd;
+      const cwdSame =
+        args.knownCwd === undefined || args.knownCwd === resolvedConfig.effectiveCwd;
+      const cwdSourceSame =
+        args.knownCwdSource === undefined || args.knownCwdSource === resolvedConfig.cwdSource;
       const providerSame = !args.knownProvider || args.knownProvider === currentConfig.activeProvider;
       if (
         typeof args.knownRevision === 'number' &&
         args.knownRevision === globalRevision &&
         !anyRunning &&
         cwdSame &&
+        cwdSourceSame &&
         providerSame &&
         (!args.selectedRunId || args.selectedRunId === targetId) &&
         !focusRequest
