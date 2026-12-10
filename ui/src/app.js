@@ -566,6 +566,8 @@ els.btnScrollBottom?.addEventListener('click', () => {
 
 let liveClockTimer = null;
 let hostWorkspaceCwd = '';
+let hostWorkspaceSyncSeq = 0;
+let hostWorkspaceAppliedSeq = 0;
 
 function currentConvId() {
   const params = new URLSearchParams(window.location.search || '');
@@ -602,18 +604,44 @@ function syncHostWorkspace(uris) {
   return changed;
 }
 
+function applyHostWorkspaceUris(uris, seq, { notify = false } = {}) {
+  if (disposed || !Array.isArray(uris) || seq < hostWorkspaceAppliedSeq) return false;
+  hostWorkspaceAppliedSeq = seq;
+  const changed = syncHostWorkspace(uris);
+  if (notify) {
+    if (changed && hasInitialPayload) {
+      requestImmediatePoll();
+    }
+    renderCwdSettings();
+  }
+  return changed;
+}
+
 async function refreshHostWorkspace({ timeoutMs = 250 } = {}) {
   if (typeof window.sidecar?.getWorkspaceUris !== 'function') return false;
+  const seq = ++hostWorkspaceSyncSeq;
   let timer = null;
+  let timedOut = false;
   try {
-    const uris = await Promise.race([
-      Promise.resolve(window.sidecar.getWorkspaceUris()),
+    const workspacePromise = Promise.resolve(window.sidecar.getWorkspaceUris())
+      .then((uris) => {
+        const changed = applyHostWorkspaceUris(uris, seq);
+        if (timedOut && changed && !disposed) {
+          if (hasInitialPayload) requestImmediatePoll();
+          renderCwdSettings();
+        }
+        return changed;
+      })
+      .catch(() => false);
+    return await Promise.race([
+      workspacePromise,
       new Promise((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve(false);
+        }, timeoutMs);
       }),
     ]);
-    if (!Array.isArray(uris)) return false;
-    return syncHostWorkspace(uris);
   } catch {
     return false;
   } finally {
@@ -1201,14 +1229,15 @@ function installHostSync() {
   }
 
   const applyWorkspace = (uris) => {
-    const changed = syncHostWorkspace(uris);
-    if (changed && hasInitialPayload && !disposed) {
-      requestImmediatePoll();
-    }
-    renderCwdSettings();
+    const seq = ++hostWorkspaceSyncSeq;
+    applyHostWorkspaceUris(uris, seq, { notify: true });
   };
   if (typeof window.sidecar?.getWorkspaceUris === 'function') {
-    window.sidecar.getWorkspaceUris().then(applyWorkspace).catch(() => {});
+    const seq = ++hostWorkspaceSyncSeq;
+    window.sidecar
+      .getWorkspaceUris()
+      .then((uris) => applyHostWorkspaceUris(uris, seq, { notify: true }))
+      .catch(() => {});
   }
   if (typeof window.sidecar?.onWorkspaceChange === 'function') {
     window.sidecar.onWorkspaceChange(applyWorkspace);
@@ -3937,7 +3966,7 @@ async function submitPrompt() {
 
   try {
     if (state.config.followConversationCwd !== false) {
-      await refreshHostWorkspace({ timeoutMs: 250 });
+      await refreshHostWorkspace({ timeoutMs: 800 });
     }
     const payload = await callServer('app_start_run', {
       provider: state.activeProvider,
