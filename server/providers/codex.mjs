@@ -84,14 +84,206 @@ function ensureContextUsage(run) {
 }
 
 function resetUsageState(run) {
+  const prev = run._usageState;
   run._usageState = {
     turnStartedAt: Date.now(),
     firstDeltaAt: 0,
+    firstChunkEstTokens: 0,
+    postFirstEstTokens: 0,
     estOutputTokens: 0,
+    activeGenMs: 0,
+    activeGenItems: new Map(),
     itemLens: new Map(),
     lastRateUpdateAt: 0,
+    smoothRate: null,
+    estScale: Number.isFinite(prev?.estScale) ? prev.estScale : 1,
+    rolloutPath: prev?.rolloutPath || null,
+    rolloutOffset: prev?.rolloutOffset || 0,
+    rolloutBuf: prev?.rolloutBuf || '',
+    rolloutCheckedAt: prev?.rolloutCheckedAt || 0,
+    rolloutSearchAt: prev?.rolloutSearchAt || 0,
+    hasRolloutUsage: Boolean(prev?.hasRolloutUsage),
   };
   return run._usageState;
+}
+
+/**
+ * Locate Codex's live rollout JSONL file (`~/.codex/sessions/YYYY/MM/DD/rollout-*-<threadId>.jsonl`)
+ * which emits per-API-call `token_count` events with exact `last_token_usage` and `model_context_window`.
+ */
+function findCodexRolloutFile(sessionId) {
+  const sid = String(sessionId || '').trim();
+  if (!sid || /[\\/]/.test(sid)) return null;
+  const sessionsRoot = path.join(getCodexHome(), 'sessions');
+  if (!isDir(sessionsRoot)) return null;
+
+  const suffix = `-${sid}.jsonl`;
+  const scanDayDir = (dirPath) => {
+    try {
+      const entries = fs.readdirSync(dirPath);
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].endsWith(suffix)) return path.join(dirPath, entries[i]);
+      }
+    } catch {
+      // ignore unreadable dir
+    }
+    return null;
+  };
+
+  // Fast path: check today's local and UTC date directories first.
+  const now = new Date();
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const fastDirs = new Set([
+    path.join(sessionsRoot, String(now.getFullYear()), pad2(now.getMonth() + 1), pad2(now.getDate())),
+    path.join(sessionsRoot, String(now.getUTCFullYear()), pad2(now.getUTCMonth() + 1), pad2(now.getUTCDate())),
+  ]);
+  for (const dir of fastDirs) {
+    if (!isDir(dir)) continue;
+    const hit = scanDayDir(dir);
+    if (hit) return hit;
+  }
+
+  // Fallback for resumed sessions from earlier dates: scan newest date dirs first (bounded).
+  try {
+    let checked = 0;
+    const years = fs.readdirSync(sessionsRoot).filter((x) => /^\d{4}$/.test(x)).sort().reverse();
+    for (const y of years) {
+      const yDir = path.join(sessionsRoot, y);
+      const months = fs.readdirSync(yDir).filter((x) => /^\d{2}$/.test(x)).sort().reverse();
+      for (const m of months) {
+        const mDir = path.join(yDir, m);
+        const days = fs.readdirSync(mDir).filter((x) => /^\d{2}$/.test(x)).sort().reverse();
+        for (const d of days) {
+          const dDir = path.join(mDir, d);
+          if (fastDirs.has(dDir)) continue;
+          const hit = scanDayDir(dDir);
+          if (hit) return hit;
+          if (++checked >= 45) return null;
+        }
+      }
+    }
+  } catch {
+    // ignore scan errors
+  }
+  return null;
+}
+
+/**
+ * Incrementally read newly appended lines of Codex's rollout JSONL and apply
+ * `token_count.info.last_token_usage` (actual single-request context occupancy)
+ * plus `model_context_window` so context usage updates live on every tool call.
+ */
+function syncCodexRolloutUsage(run, { force = false } = {}) {
+  const sid = run?.sessionId;
+  if (!sid) return false;
+  const us = run._usageState || resetUsageState(run);
+  const now = Date.now();
+  if (!force && us.rolloutCheckedAt && now - us.rolloutCheckedAt < 350) {
+    return false;
+  }
+  us.rolloutCheckedAt = now;
+
+  if (!us.rolloutPath) {
+    if (!force && us.rolloutSearchAt && now - us.rolloutSearchAt < 1500) {
+      return false;
+    }
+    us.rolloutSearchAt = now;
+    us.rolloutPath = findCodexRolloutFile(sid);
+    if (!us.rolloutPath) return false;
+  }
+
+  let size = 0;
+  try {
+    size = fs.statSync(us.rolloutPath).size;
+  } catch {
+    return false;
+  }
+  if (size <= us.rolloutOffset) return false;
+
+  let text = '';
+  let fd = null;
+  try {
+    fd = fs.openSync(us.rolloutPath, 'r');
+    const chunks = [];
+    let pos = us.rolloutOffset;
+    while (pos < size) {
+      const toRead = Math.min(size - pos, 262144);
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, pos);
+      if (bytesRead <= 0) break;
+      chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+      pos += bytesRead;
+    }
+    us.rolloutOffset = pos;
+    text = Buffer.concat(chunks).toString('utf8');
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+
+  if (!text) return false;
+  const combined = (us.rolloutBuf || '') + text;
+  const lines = combined.split(/\r?\n/);
+  us.rolloutBuf = lines.pop() || '';
+
+  let latestInfo = null;
+  for (const rawLine of lines) {
+    if (!rawLine || !rawLine.includes('"token_count"')) continue;
+    try {
+      const ev = JSON.parse(rawLine);
+      if (
+        ev?.type === 'event_msg' &&
+        ev?.payload?.type === 'token_count' &&
+        ev?.payload?.info?.last_token_usage
+      ) {
+        latestInfo = ev.payload.info;
+      }
+    } catch {
+      // skip malformed line
+    }
+  }
+  if (!latestInfo) return false;
+
+  const last = latestInfo.last_token_usage;
+  const total = latestInfo.total_token_usage;
+  const usedTokens = toTokenCount(last.input_tokens);
+  if (usedTokens <= 0) return false;
+
+  const cu = ensureContextUsage(run);
+  const cacheReadTokens = Math.min(usedTokens, toTokenCount(last.cached_input_tokens));
+  const cacheCreationTokens = toTokenCount(last.cache_write_input_tokens);
+  const lastOutput = toTokenCount(last.output_tokens);
+  const totalOutput = toTokenCount(total?.output_tokens);
+  const reportedWindow = toPositiveInt(latestInfo.model_context_window);
+  const meta = run._contextMeta || {};
+
+  cu.usedTokens = usedTokens;
+  cu.inputTokens = Math.max(0, usedTokens - cacheReadTokens);
+  cu.cacheReadTokens = cacheReadTokens;
+  cu.cacheCreationTokens = cacheCreationTokens;
+  if (lastOutput > 0) cu.outputTokens = lastOutput;
+  if (totalOutput > 0) {
+    cu.totalOutputTokens = Math.max(cu.totalOutputTokens || 0, totalOutput);
+  }
+  cu.contextWindow =
+    reportedWindow ||
+    toPositiveInt(meta.contextWindow) ||
+    cu.contextWindow ||
+    CODEX_DEFAULT_CONTEXT_WINDOW;
+  if (!cu.autoCompactWindow) {
+    cu.autoCompactWindow = toPositiveInt(meta.autoCompactWindow);
+  }
+  if (run.model) cu.model = run.model;
+  cu.updatedAt = Date.now();
+  us.hasRolloutUsage = true;
+  return true;
 }
 
 function isFile(p) {
@@ -913,36 +1105,63 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     return 'update';
   }
 
-  // Estimate live output rate from cumulative reasoning / agent_message text.
-  // Throttled to ~4 updates/sec; turn.completed replaces it with exact usage.
-  function updateStreamingEstimate(run, id, text) {
+  // Track active model generation time per reasoning / agent_message item only
+  // (never counting shell/tool execution pauses) and skip first-chunk burst skew.
+  function updateStreamingEstimate(run, id, text, completed = false) {
     const us = run._usageState || resetUsageState(run);
+    const now = Date.now();
     const full = typeof text === 'string' ? text : '';
     const prevLen = us.itemLens.get(id) || 0;
-    if (full.length > prevLen) {
-      us.estOutputTokens += estimateTokens(full.slice(prevLen));
-      us.itemLens.set(id, full.length);
-      if (!us.firstDeltaAt) us.firstDeltaAt = Date.now();
+    let span = us.activeGenItems.get(id);
+    if (!span) {
+      span = { startedAt: now, firstAt: 0, lastAt: now };
+      us.activeGenItems.set(id, span);
     }
-    const now = Date.now();
-    const startAt = us.firstDeltaAt || us.turnStartedAt;
+
+    if (full.length > prevLen) {
+      const est = estimateTokens(full.slice(prevLen));
+      us.itemLens.set(id, full.length);
+      if (!span.firstAt) {
+        span.firstAt = now;
+        if (!us.firstDeltaAt) us.firstDeltaAt = now;
+        // If Codex emitted `item.started` (empty) earlier and delivered the full item
+        // on `item.completed`, the interval `now - span.startedAt` IS its generation time.
+        const itemElapsed = now - span.startedAt;
+        if (completed && itemElapsed >= 350 && itemElapsed < 60000) {
+          us.activeGenMs += itemElapsed;
+          us.postFirstEstTokens += est;
+        } else {
+          us.firstChunkEstTokens += est;
+        }
+      } else {
+        const gap = now - span.lastAt;
+        if (gap > 0 && gap < 5000) {
+          us.activeGenMs += gap;
+        }
+        us.postFirstEstTokens += est;
+      }
+      span.lastAt = now;
+      us.estOutputTokens = us.firstChunkEstTokens + us.postFirstEstTokens;
+    }
+
     if (
-      us.estOutputTokens >= 2 &&
-      now - startAt >= 250 &&
+      us.postFirstEstTokens >= 8 &&
+      us.activeGenMs >= 350 &&
       (!us.lastRateUpdateAt || now - us.lastRateUpdateAt >= 250)
     ) {
-      const elapsed = (now - startAt) / 1000;
-      if (elapsed > 0) {
-        const tps = Math.round((us.estOutputTokens / elapsed) * 10) / 10;
-        if (Number.isFinite(tps)) {
-          const cu = ensureContextUsage(run);
-          cu.tokensPerSec = tps;
-          cu.rateEstimated = true;
-          cu.outputTokens = Math.round(us.estOutputTokens);
-          cu.updatedAt = now;
-          us.lastRateUpdateAt = now;
-          bumpRevision(run);
-        }
+      const scale = us.estScale || 1;
+      const rawTps = (us.postFirstEstTokens * scale) / (us.activeGenMs / 1000);
+      if (Number.isFinite(rawTps) && rawTps > 0) {
+        const nextTps =
+          us.smoothRate !== null ? us.smoothRate * 0.6 + rawTps * 0.4 : rawTps;
+        us.smoothRate = nextTps;
+        const cu = ensureContextUsage(run);
+        cu.tokensPerSec = Math.round(nextTps * 10) / 10;
+        cu.rateEstimated = true;
+        cu.outputTokens = Math.max(1, Math.round(us.estOutputTokens * scale));
+        cu.updatedAt = now;
+        us.lastRateUpdateAt = now;
+        bumpRevision(run);
       }
     }
   }
@@ -980,37 +1199,71 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     }
 
     if (obj.type === 'turn.completed') {
+      // Pull any final per-request `token_count` entries from Codex's rollout log first.
+      // Rollout `last_token_usage` reflects the real single-request context window occupancy,
+      // whereas `turn.completed.usage` is the cumulative sum across all tool calls in the turn.
+      syncCodexRolloutUsage(run, { force: true });
       if (obj.usage && typeof obj.usage === 'object') {
         run.usage = obj.usage;
         const us = run._usageState || resetUsageState(run);
         const now = Date.now();
         const cu = ensureContextUsage(run);
-        // OpenAI Responses / Codex: input_tokens ALREADY includes cached_input_tokens.
-        const usedTokens = toTokenCount(obj.usage.input_tokens);
-        const cachedRaw =
-          obj.usage.cached_input_tokens ??
-          obj.usage.input_tokens_details?.cached_tokens ??
-          obj.usage.prompt_tokens_details?.cached_tokens;
-        const cacheReadTokens = Math.min(usedTokens, toTokenCount(cachedRaw));
         const outputTokens = toTokenCount(obj.usage.output_tokens);
         const meta = run._contextMeta || {};
 
-        cu.usedTokens = usedTokens;
-        cu.inputTokens = Math.max(0, usedTokens - cacheReadTokens);
-        cu.cacheReadTokens = cacheReadTokens;
-        cu.cacheCreationTokens = 0;
-        cu.outputTokens = outputTokens;
-        cu.contextWindow =
-          toPositiveInt(meta.contextWindow) || cu.contextWindow || CODEX_DEFAULT_CONTEXT_WINDOW;
-        cu.autoCompactWindow = toPositiveInt(meta.autoCompactWindow);
+        if (!us.hasRolloutUsage) {
+          // Fallback when rollout JSONL is unavailable (e.g. unit tests or older CLI):
+          // OpenAI Responses / Codex `input_tokens` already includes `cached_input_tokens`.
+          const usedTokens = toTokenCount(obj.usage.input_tokens);
+          const cachedRaw =
+            obj.usage.cached_input_tokens ??
+            obj.usage.input_tokens_details?.cached_tokens ??
+            obj.usage.prompt_tokens_details?.cached_tokens;
+          const cacheReadTokens = Math.min(usedTokens, toTokenCount(cachedRaw));
+          cu.usedTokens = usedTokens;
+          cu.inputTokens = Math.max(0, usedTokens - cacheReadTokens);
+          cu.cacheReadTokens = cacheReadTokens;
+          cu.cacheCreationTokens = 0;
+          cu.outputTokens = outputTokens;
+          cu.contextWindow =
+            toPositiveInt(meta.contextWindow) || cu.contextWindow || CODEX_DEFAULT_CONTEXT_WINDOW;
+          cu.autoCompactWindow = toPositiveInt(meta.autoCompactWindow);
+        } else if (!cu.outputTokens && outputTokens > 0) {
+          cu.outputTokens = outputTokens;
+        }
         if (run.model) cu.model = run.model;
 
-        const start = us.firstDeltaAt || us.turnStartedAt || now;
-        const elapsed = Math.max(0.15, (now - start) / 1000);
-        const tps = Math.round((outputTokens / elapsed) * 10) / 10;
-        if (Number.isFinite(tps)) cu.tokensPerSec = tps;
+        if (outputTokens >= 30 && us.estOutputTokens >= 20) {
+          const sampleScale = Math.min(2.0, Math.max(0.5, outputTokens / us.estOutputTokens));
+          us.estScale = (us.estScale || 1) * 0.7 + sampleScale * 0.3;
+        }
+
+        let computedTps = null;
+        if (outputTokens > 0) {
+          const activeSec = (us.activeGenMs || 0) / 1000;
+          if (activeSec >= 0.35 && outputTokens >= 15 && us.postFirstEstTokens > 0) {
+            const totalEst = us.estOutputTokens || 0;
+            const firstFrac =
+              totalEst > 0 ? Math.min(0.85, Math.max(0, us.firstChunkEstTokens / totalEst)) : 0;
+            const streamedTokens = outputTokens * (1 - firstFrac);
+            if (streamedTokens >= 5) {
+              computedTps = Math.round((streamedTokens / activeSec) * 10) / 10;
+            }
+          } else if (cu.tokensPerSec == null) {
+            // Only fall back to whole-turn wall clock when no active streaming span and no prior rate.
+            const start = us.firstDeltaAt || us.turnStartedAt || now;
+            const elapsed = Math.max(0.25, (now - start) / 1000);
+            computedTps = Math.round((outputTokens / elapsed) * 10) / 10;
+          }
+        }
+        if (computedTps !== null && Number.isFinite(computedTps) && computedTps > 0) {
+          cu.tokensPerSec = computedTps;
+        }
         cu.rateEstimated = false;
-        cu.totalOutputTokens = (cu.totalOutputTokens || 0) + outputTokens;
+        cu.totalOutputTokens = Math.max(
+          cu.totalOutputTokens || 0,
+          outputTokens
+        );
         cu.updatedAt = now;
       }
       run.liveStatus = '本轮结果已返回，继续处理...';
@@ -1043,6 +1296,11 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
 
     // 2. Item lifecycle (started / updated / completed) — update in place by item.id
     if (obj.type === 'item.started' || obj.type === 'item.updated' || obj.type === 'item.completed') {
+      // Refresh live per-request context usage from Codex's rollout JSONL (throttled ~350ms).
+      if (syncCodexRolloutUsage(run)) {
+        bumpRevision(run);
+        schedulePersistRun(run);
+      }
       const item = obj.item;
       if (!item || typeof item !== 'object') return;
       const id = String(item.id || '');
@@ -1052,7 +1310,7 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
       const kind = item.type;
 
       if (kind === 'reasoning') {
-        updateStreamingEstimate(run, id, item.text);
+        updateStreamingEstimate(run, id, item.text, completed);
         const ev =
           entry.use ||
           (entry.use = pushEvent(run, { kind: 'thinking', blockKey: id, text: '', done: false }));
@@ -1065,7 +1323,7 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
       }
 
       if (kind === 'agent_message') {
-        updateStreamingEstimate(run, id, item.text);
+        updateStreamingEstimate(run, id, item.text, completed);
         const ev =
           entry.use ||
           (entry.use = pushEvent(run, { kind: 'text', blockKey: id, text: '', done: false }));

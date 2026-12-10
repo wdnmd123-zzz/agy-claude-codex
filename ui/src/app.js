@@ -297,21 +297,32 @@ const els = {
   btnReloadSkills: document.getElementById('btnReloadSkills'),
   slashList: document.getElementById('slashList'),
   btnContextUsage: document.getElementById('btnContextUsage'),
-  contextRingProgress: document.getElementById('contextRingProgress'),
+  contextPercentText: document.getElementById('contextPercentText'),
+  contextRateWrap: document.getElementById('contextRateWrap'),
   contextRateText: document.getElementById('contextRateText'),
   contextUsagePopover: document.getElementById('contextUsagePopover'),
+  cuCacheLabel: document.getElementById('cuCacheLabel'),
+  cuCachePct: document.getElementById('cuCachePct'),
+  cuCacheCheck: document.getElementById('cuCacheCheck'),
   cuModelName: document.getElementById('cuModelName'),
   cuPercent: document.getElementById('cuPercent'),
   cuUsedTotal: document.getElementById('cuUsedTotal'),
-  cuProgressFill: document.getElementById('cuProgressFill'),
+  cuSegCacheRead: document.getElementById('cuSegCacheRead'),
+  cuSegInput: document.getElementById('cuSegInput'),
+  cuSegCacheCreate: document.getElementById('cuSegCacheCreate'),
+  cuSegOutput: document.getElementById('cuSegOutput'),
   cuCompactMark: document.getElementById('cuCompactMark'),
   cuCompactHint: document.getElementById('cuCompactHint'),
   cuRateValue: document.getElementById('cuRateValue'),
   cuRateBadge: document.getElementById('cuRateBadge'),
+  cuInputPct: document.getElementById('cuInputPct'),
   cuInputTokens: document.getElementById('cuInputTokens'),
+  cuCacheReadPct: document.getElementById('cuCacheReadPct'),
   cuCacheReadTokens: document.getElementById('cuCacheReadTokens'),
   cuCacheCreateRow: document.getElementById('cuCacheCreateRow'),
+  cuCacheCreatePct: document.getElementById('cuCacheCreatePct'),
   cuCacheCreateTokens: document.getElementById('cuCacheCreateTokens'),
+  cuOutputNote: document.getElementById('cuOutputNote'),
   cuOutputTokens: document.getElementById('cuOutputTokens'),
   cuActions: document.getElementById('cuActions'),
   cuCompactBtn: document.getElementById('cuCompactBtn'),
@@ -1867,15 +1878,31 @@ function updateHistoryRunningBadge() {
   els.btnHistory.setAttribute('aria-label', els.btnHistory.title);
 }
 
-const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * 8;
-
 function contextUsageLevel(ratio) {
   if (ratio >= 0.85) return 'danger';
   if (ratio >= 0.7) return 'warn';
   return 'normal';
 }
 
-// Render the composer's context ring + live rate and keep the popover in sync.
+function formatSharePct(tokens, windowTokens) {
+  if (!windowTokens || tokens <= 0) return '0%';
+  const raw = (tokens / windowTokens) * 100;
+  if (raw > 0 && raw < 1) return '<1%';
+  return `${Math.round(raw)}%`;
+}
+
+function setContextSegment(el, pct, tokens) {
+  if (!el) return;
+  if (tokens > 0 && pct > 0) {
+    el.style.display = 'block';
+    el.style.width = `${pct.toFixed(2)}%`;
+  } else {
+    el.style.display = 'none';
+    el.style.width = '0%';
+  }
+}
+
+// Render the composer's context capsule (agy-capsule style: db icon + % + tok/s) and sync popover.
 function renderContextUsage() {
   const btn = els.btnContextUsage;
   if (!btn) return;
@@ -1893,10 +1920,11 @@ function renderContextUsage() {
 
   if (!hasData) {
     if (state.openPopover === 'usage') closePopovers();
-    els.contextRingProgress.style.strokeDashoffset = String(CONTEXT_RING_CIRCUMFERENCE);
+    els.contextPercentText.textContent = '--%';
     els.contextRateText.textContent = '';
-    els.contextRateText.classList.add('is-empty');
-    els.contextRateText.classList.remove('is-streaming');
+    els.contextRateWrap.classList.add('is-empty');
+    els.contextRateWrap.classList.remove('is-streaming');
+    delete els.contextRateWrap.dataset.tier;
     btn.title = '上下文用量';
     btn.setAttribute('aria-label', btn.title);
     renderContextUsagePopover(null, null);
@@ -1908,23 +1936,29 @@ function renderContextUsage() {
   const level = contextUsageLevel(ratio);
   btn.classList.add(`level-${level}`);
 
-  els.contextRingProgress.style.strokeDashoffset = String(
-    CONTEXT_RING_CIRCUMFERENCE * (1 - ratio)
-  );
+  els.contextPercentText.textContent =
+    used > 0 && contextWindow > 0
+      ? `${percent}%`
+      : used > 0
+        ? formatTokenCount(used)
+        : '--%';
 
-  const streaming = Boolean(cu.rateEstimated);
+  const activeRun = !state.isNewDraft ? state.activeRun : null;
+  const streaming = Boolean(cu.rateEstimated) || activeRun?.status === 'running';
   if (rate !== null) {
-    els.contextRateText.textContent = `${Math.round(rate)} t/s`;
-    els.contextRateText.classList.remove('is-empty');
-    els.contextRateText.classList.toggle('is-streaming', streaming);
+    els.contextRateText.textContent = rate.toFixed(1);
+    els.contextRateWrap.classList.remove('is-empty');
+    els.contextRateWrap.classList.toggle('is-streaming', streaming);
+    els.contextRateWrap.dataset.tier = rate >= 25 ? 'green' : rate >= 10 ? 'yellow' : 'red';
   } else {
     els.contextRateText.textContent = '';
-    els.contextRateText.classList.add('is-empty');
-    els.contextRateText.classList.remove('is-streaming');
+    els.contextRateWrap.classList.add('is-empty');
+    els.contextRateWrap.classList.remove('is-streaming');
+    delete els.contextRateWrap.dataset.tier;
   }
 
-  const titleParts = [`上下文 ${percent}%`];
-  if (contextWindow > 0) {
+  const titleParts = [used > 0 && contextWindow > 0 ? `上下文 ${percent}%` : '上下文用量'];
+  if (contextWindow > 0 && used > 0) {
     titleParts.push(`${formatTokenCount(used)} / ${formatTokenCount(contextWindow)}`);
   }
   if (rate !== null) titleParts.push(`${rate.toFixed(1)} tok/s`);
@@ -1940,26 +1974,53 @@ function renderContextUsagePopover(cu, info) {
     state.activeRun?.provider || getActiveThread()?.provider || state.activeProvider || 'claude';
 
   if (!cu || !info) {
+    els.cuCacheLabel.textContent = '上下文用量';
+    els.cuCachePct.textContent = '';
+    els.cuCacheCheck.classList.remove('is-visible');
     els.cuModelName.textContent = '';
     els.cuPercent.textContent = '0%';
     els.cuPercent.classList.remove('level-warn', 'level-danger');
     els.cuUsedTotal.textContent = '— / —';
-    els.cuProgressFill.style.width = '0%';
-    els.cuProgressFill.classList.remove('level-warn', 'level-danger');
+    setContextSegment(els.cuSegCacheRead, 0, 0);
+    setContextSegment(els.cuSegInput, 0, 0);
+    setContextSegment(els.cuSegCacheCreate, 0, 0);
+    setContextSegment(els.cuSegOutput, 0, 0);
     els.cuCompactMark.style.display = 'none';
     els.cuCompactHint.style.display = 'none';
     els.cuRateValue.textContent = '—';
     els.cuRateBadge.classList.remove('is-visible');
+    els.cuInputPct.textContent = '0%';
     els.cuInputTokens.textContent = '—';
+    els.cuCacheReadPct.textContent = '0%';
     els.cuCacheReadTokens.textContent = '—';
     els.cuCacheCreateRow.style.display = providerId === 'claude' ? '' : 'none';
+    els.cuCacheCreatePct.textContent = '0%';
     els.cuCacheCreateTokens.textContent = '—';
+    els.cuOutputNote.textContent = '';
     els.cuOutputTokens.textContent = '—';
     if (els.cuActions) els.cuActions.style.display = providerId === 'claude' ? '' : 'none';
     return;
   }
 
-  const { used, contextWindow, ratio, percent, rate, level } = info;
+  const { used, contextWindow, percent, rate, level } = info;
+  const inputTokens = Math.max(0, Number(cu.inputTokens) || 0);
+  const cacheReadTokens = Math.max(0, Number(cu.cacheReadTokens) || 0);
+  const cacheCreationTokens = Math.max(0, Number(cu.cacheCreationTokens) || 0);
+  const outputTokens = Math.max(0, Number(cu.outputTokens) || 0);
+  const totalOutputTokens = Math.max(0, Number(cu.totalOutputTokens) || 0);
+
+  const promptTotal = inputTokens + cacheReadTokens + cacheCreationTokens;
+  if (promptTotal > 0) {
+    const cacheHitPct = Math.round((cacheReadTokens / promptTotal) * 100);
+    els.cuCacheLabel.textContent = '缓存';
+    els.cuCachePct.textContent = `${cacheHitPct}%`;
+    els.cuCacheCheck.classList.toggle('is-visible', cacheHitPct >= 50);
+  } else {
+    els.cuCacheLabel.textContent = '上下文用量';
+    els.cuCachePct.textContent = '';
+    els.cuCacheCheck.classList.remove('is-visible');
+  }
+
   const modelName = cu.model || state.config.model || providerDef().shortLabel;
   els.cuModelName.textContent = modelName;
   els.cuModelName.title = modelName;
@@ -1968,11 +2029,28 @@ function renderContextUsagePopover(cu, info) {
   els.cuPercent.classList.toggle('level-warn', level === 'warn');
   els.cuPercent.classList.toggle('level-danger', level === 'danger');
 
-  els.cuUsedTotal.textContent = `${formatTokenCount(used)} / ${formatTokenCount(contextWindow)}`;
+  els.cuUsedTotal.textContent =
+    contextWindow > 0 ? `${formatTokenCount(used)} / ${formatTokenCount(contextWindow)}` : formatTokenCount(used);
 
-  els.cuProgressFill.style.width = `${Math.round(ratio * 100)}%`;
-  els.cuProgressFill.classList.toggle('level-warn', level === 'warn');
-  els.cuProgressFill.classList.toggle('level-danger', level === 'danger');
+  // Segmented context bar (proportional to contextWindow; falls back to `used` if breakdown is empty)
+  const fallbackInput = promptTotal === 0 && used > 0 ? used : inputTokens;
+  if (contextWindow > 0) {
+    const rawCacheRead = (cacheReadTokens / contextWindow) * 100;
+    const rawInput = (fallbackInput / contextWindow) * 100;
+    const rawCacheCreate = (cacheCreationTokens / contextWindow) * 100;
+    const rawOutput = (outputTokens / contextWindow) * 100;
+    const totalPct = rawCacheRead + rawInput + rawCacheCreate + rawOutput;
+    const scale = totalPct > 100 ? 100 / totalPct : 1;
+    setContextSegment(els.cuSegCacheRead, rawCacheRead * scale, cacheReadTokens);
+    setContextSegment(els.cuSegInput, rawInput * scale, fallbackInput);
+    setContextSegment(els.cuSegCacheCreate, rawCacheCreate * scale, cacheCreationTokens);
+    setContextSegment(els.cuSegOutput, rawOutput * scale, outputTokens);
+  } else {
+    setContextSegment(els.cuSegCacheRead, 0, 0);
+    setContextSegment(els.cuSegInput, 0, 0);
+    setContextSegment(els.cuSegCacheCreate, 0, 0);
+    setContextSegment(els.cuSegOutput, 0, 0);
+  }
 
   const compact = Math.max(0, Number(cu.autoCompactWindow) || 0);
   const showCompact = compact > 0 && contextWindow > 0 && compact < contextWindow;
@@ -1991,23 +2069,27 @@ function renderContextUsagePopover(cu, info) {
     els.cuCompactHint.classList.remove('is-near');
   }
 
+  els.cuCacheReadPct.textContent = formatSharePct(cacheReadTokens, contextWindow);
+  els.cuCacheReadTokens.textContent = formatTokenCount(cacheReadTokens);
+  els.cuInputPct.textContent = formatSharePct(fallbackInput, contextWindow);
+  els.cuInputTokens.textContent = formatTokenCount(fallbackInput);
+
+  const showCacheCreation = providerId === 'claude' || cacheCreationTokens > 0;
+  els.cuCacheCreateRow.style.display = showCacheCreation ? '' : 'none';
+  els.cuCacheCreatePct.textContent = formatSharePct(cacheCreationTokens, contextWindow);
+  els.cuCacheCreateTokens.textContent = formatTokenCount(cacheCreationTokens);
+
+  els.cuOutputTokens.textContent = formatTokenCount(outputTokens);
+  if (totalOutputTokens > outputTokens) {
+    els.cuOutputNote.textContent = `累计 ${formatTokenCount(totalOutputTokens)}`;
+  } else if (contextWindow > 0 && outputTokens > 0) {
+    els.cuOutputNote.textContent = formatSharePct(outputTokens, contextWindow);
+  } else {
+    els.cuOutputNote.textContent = '';
+  }
+
   els.cuRateValue.textContent = rate !== null ? `${rate.toFixed(1)} tok/s` : '—';
   els.cuRateBadge.classList.toggle('is-visible', Boolean(cu.rateEstimated) && rate !== null);
-
-  els.cuInputTokens.textContent = formatTokenCount(cu.inputTokens);
-  els.cuCacheReadTokens.textContent = formatTokenCount(cu.cacheReadTokens);
-  const cacheCreation = Math.max(0, Number(cu.cacheCreationTokens) || 0);
-  const showCacheCreation = providerId === 'claude' || cacheCreation > 0;
-  els.cuCacheCreateRow.style.display = showCacheCreation ? '' : 'none';
-  els.cuCacheCreateTokens.textContent = formatTokenCount(cacheCreation);
-
-  const output = Math.max(0, Number(cu.outputTokens) || 0);
-  const totalOutput = Math.max(0, Number(cu.totalOutputTokens) || 0);
-  if (totalOutput > output) {
-    els.cuOutputTokens.innerHTML = `${formatTokenCount(output)}<span class="cu-detail-note">（累计 ${formatTokenCount(totalOutput)}）</span>`;
-  } else {
-    els.cuOutputTokens.textContent = formatTokenCount(output);
-  }
 
   if (els.cuActions) els.cuActions.style.display = providerId === 'claude' ? '' : 'none';
 }

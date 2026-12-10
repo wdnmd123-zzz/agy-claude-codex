@@ -94,30 +94,61 @@ function ensureContextUsage(run, modelName) {
   return run.contextUsage;
 }
 
-/** Reset the per-turn streaming bookkeeping. */
+/** Reset the per-turn streaming bookkeeping while preserving session-level calibration. */
 function resetUsageState(run) {
+  const prev = run._usageState;
+  const now = Date.now();
   run._usageState = {
-    turnStartedAt: Date.now(),
+    requestStartedAt: prev?.pendingRequestStartedAt || now,
+    pendingRequestStartedAt: 0,
+    turnStartedAt: now,
     firstDeltaAt: 0,
+    lastDeltaAt: 0,
+    firstChunkEstTokens: 0,
+    postFirstEstTokens: 0,
     estOutputTokens: 0,
     lastRateUpdateAt: 0,
+    smoothRate: null,
     turnFinalized: false,
+    // Running calibration factor (real output_tokens / estimated tokens), clamped to [0.5, 2.0].
+    estScale: Number.isFinite(prev?.estScale) ? prev.estScale : 1,
   };
   return run._usageState;
 }
 
-/** Merge a Claude `usage` object into run.contextUsage. */
+/**
+ * Merge a Claude `usage` object into run.contextUsage.
+ * Zero-valued placeholder payloads (emitted on `message_start` and intermediate
+ * `assistant` events by OpenAI-compatible gateways such as magpie) never wipe a
+ * previously recorded real context occupancy.
+ */
 function applyClaudeUsage(run, usage) {
   if (!usage || typeof usage !== 'object') return null;
-  const cu = ensureContextUsage(run, usage.model || run.model);
   const input = toTokenCount(usage.input_tokens);
   const cacheRead = toTokenCount(usage.cache_read_input_tokens);
   const cacheCreation = toTokenCount(usage.cache_creation_input_tokens);
-  cu.inputTokens = input;
-  cu.cacheReadTokens = cacheRead;
-  cu.cacheCreationTokens = cacheCreation;
-  cu.usedTokens = input + cacheCreation + cacheRead;
-  cu.outputTokens = toTokenCount(usage.output_tokens);
+  const totalInput = input + cacheCreation + cacheRead;
+  const output = toTokenCount(usage.output_tokens);
+  if (totalInput === 0 && output === 0) return null;
+
+  const cu = ensureContextUsage(run, usage.model || run.model);
+  if (totalInput > 0) {
+    cu.inputTokens = input;
+    cu.cacheReadTokens = cacheRead;
+    cu.cacheCreationTokens = cacheCreation;
+    cu.usedTokens = totalInput;
+  }
+  if (output > 0) {
+    cu.outputTokens = output;
+  }
+  const meta = run._contextMeta || {};
+  if (!cu.contextWindow) {
+    cu.contextWindow =
+      toPositiveInt(meta.contextWindow) || inferClaudeContextWindow(cu.model || run.model, null);
+  }
+  if (!cu.autoCompactWindow) {
+    cu.autoCompactWindow = toPositiveInt(meta.autoCompactWindow);
+  }
   if (run.model && !cu.model) cu.model = run.model;
   cu.updatedAt = Date.now();
   return cu;
@@ -126,10 +157,43 @@ function applyClaudeUsage(run, usage) {
 function finalizeTurnRate(run, outputTokens, now) {
   const us = run._usageState;
   const cu = ensureContextUsage(run);
-  const start = (us && (us.firstDeltaAt || us.turnStartedAt)) || now;
-  const elapsed = Math.max(0.15, (now - start) / 1000);
-  const tps = Math.round((outputTokens / elapsed) * 10) / 10;
-  if (Number.isFinite(tps)) cu.tokensPerSec = tps;
+
+  // Calibrate the estimator scale from turns with substantial streamed output.
+  if (us && outputTokens >= 30 && us.estOutputTokens >= 20) {
+    const sampleScale = Math.min(2.0, Math.max(0.5, outputTokens / us.estOutputTokens));
+    us.estScale = (us.estScale || 1) * 0.7 + sampleScale * 0.3;
+  }
+
+  let computedTps = null;
+  if (us && outputTokens > 0) {
+    // Use `now` if close to the last delta; otherwise stop at `lastDeltaAt` to exclude tail stalls.
+    const streamEnd =
+      us.lastDeltaAt && now - us.lastDeltaAt < 1000 ? now : us.lastDeltaAt || now;
+    const streamSec = us.firstDeltaAt ? (streamEnd - us.firstDeltaAt) / 1000 : 0;
+
+    if (streamSec >= 0.35 && outputTokens >= 15 && us.postFirstEstTokens > 0) {
+      // Subtract the pre-buffered first chunk's share of tokens (already generated before
+      // `firstDeltaAt` was stamped) so batched/short turns do not inflate 2-3x.
+      const totalEst = us.estOutputTokens || 0;
+      const firstFrac =
+        totalEst > 0 ? Math.min(0.85, Math.max(0, us.firstChunkEstTokens / totalEst)) : 0;
+      const streamedTokens = outputTokens * (1 - firstFrac);
+      if (streamedTokens >= 5) {
+        computedTps = Math.round((streamedTokens / streamSec) * 10) / 10;
+      }
+    } else if (cu.tokensPerSec == null) {
+      // First tiny/single-chunk turn with no prior valid rate: use honest end-to-end throughput
+      // instead of dividing by a tiny 50ms single-packet arrival window.
+      const reqStart = us.requestStartedAt || us.turnStartedAt || now;
+      const reqSec = Math.max(0.25, (now - reqStart) / 1000);
+      computedTps = Math.round((outputTokens / reqSec) * 10) / 10;
+    }
+    // Tiny/single-chunk turns when a valid rate already exists intentionally keep the previous rate.
+  }
+
+  if (computedTps !== null && Number.isFinite(computedTps) && computedTps > 0) {
+    cu.tokensPerSec = computedTps;
+  }
   cu.rateEstimated = false;
   cu.updatedAt = now;
   if (us && !us.turnFinalized) {
@@ -819,6 +883,8 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
         });
       } else if (obj.subtype === 'status') {
         if (obj.status === 'requesting') {
+          if (!run._usageState) resetUsageState(run);
+          run._usageState.pendingRequestStartedAt = Date.now();
           run.liveStatus = '正在请求模型...';
           bumpRevision(run);
         } else if (obj.status) {
@@ -900,33 +966,42 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
       }
 
       if (ev.type === 'content_block_delta' && ev.delta) {
-        // Live output-rate estimate: accumulate visible delta text and refresh the
-        // rate at most every 250ms. The exact usage arrives on message_delta.
+        // Live output-rate estimate: measure strictly tokens arriving AFTER the first
+        // pre-buffered chunk over `(now - firstDeltaAt)` with gentle EMA smoothing,
+        // avoiding 2-3x burst spikes on 300ms batched thinking chunks.
         const us = run._usageState || resetUsageState(run);
         const deltaText = ev.delta.thinking || ev.delta.text || ev.delta.partial_json || '';
-        if (typeof deltaText === 'string' && deltaText) {
-          us.estOutputTokens += estimateTokens(deltaText);
-          if (!us.firstDeltaAt) us.firstDeltaAt = Date.now();
-        }
         const now = Date.now();
-        const startAt = us.firstDeltaAt || us.turnStartedAt;
+        if (typeof deltaText === 'string' && deltaText) {
+          const est = estimateTokens(deltaText);
+          if (!us.firstDeltaAt) {
+            us.firstDeltaAt = now;
+            us.firstChunkEstTokens = est;
+          } else {
+            us.postFirstEstTokens += est;
+          }
+          us.lastDeltaAt = now;
+          us.estOutputTokens = us.firstChunkEstTokens + us.postFirstEstTokens;
+        }
+        const elapsedMs = us.firstDeltaAt ? now - us.firstDeltaAt : 0;
         if (
-          us.estOutputTokens >= 2 &&
-          now - startAt >= 250 &&
+          us.postFirstEstTokens >= 8 &&
+          elapsedMs >= 350 &&
           (!us.lastRateUpdateAt || now - us.lastRateUpdateAt >= 250)
         ) {
-          const elapsed = (now - startAt) / 1000;
-          if (elapsed > 0) {
-            const tps = Math.round((us.estOutputTokens / elapsed) * 10) / 10;
-            if (Number.isFinite(tps)) {
-              const cu = ensureContextUsage(run);
-              cu.tokensPerSec = tps;
-              cu.rateEstimated = true;
-              cu.outputTokens = Math.round(us.estOutputTokens);
-              cu.updatedAt = now;
-              us.lastRateUpdateAt = now;
-              bumpRevision(run);
-            }
+          const scale = us.estScale || 1;
+          const rawTps = (us.postFirstEstTokens * scale) / (elapsedMs / 1000);
+          if (Number.isFinite(rawTps) && rawTps > 0) {
+            const nextTps =
+              us.smoothRate !== null ? us.smoothRate * 0.6 + rawTps * 0.4 : rawTps;
+            us.smoothRate = nextTps;
+            const cu = ensureContextUsage(run);
+            cu.tokensPerSec = Math.round(nextTps * 10) / 10;
+            cu.rateEstimated = true;
+            cu.outputTokens = Math.max(1, Math.round(us.estOutputTokens * scale));
+            cu.updatedAt = now;
+            us.lastRateUpdateAt = now;
+            bumpRevision(run);
           }
         }
 
@@ -955,11 +1030,16 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
 
       if (ev.type === 'message_delta') {
         const now = Date.now();
-        if (ev.usage && typeof ev.usage.output_tokens === 'number') {
-          const outputTokens = toTokenCount(ev.usage.output_tokens);
-          const cu = finalizeTurnRate(run, outputTokens, now);
-          cu.outputTokens = outputTokens;
-          if (!cu.model && run.model) cu.model = run.model;
+        if (ev.usage && typeof ev.usage === 'object') {
+          // OpenAI-compatible gateways (e.g. magpie) report per-turn input/cache
+          // token counts on `message_delta` rather than `message_start`.
+          applyClaudeUsage(run, ev.usage);
+          if (typeof ev.usage.output_tokens === 'number') {
+            const outputTokens = toTokenCount(ev.usage.output_tokens);
+            const cu = finalizeTurnRate(run, outputTokens, now);
+            cu.outputTokens = outputTokens;
+            if (!cu.model && run.model) cu.model = run.model;
+          }
           bumpRevision(run);
           schedulePersistRun(run);
         }
@@ -1122,8 +1202,14 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
 
       if (obj.usage && typeof obj.usage === 'object') {
         run.usage = obj.usage;
-        // Only backfill when no turn reported input tokens (e.g. non-streaming runs).
-        if (!run.contextUsage?.usedTokens) {
+        // `result.usage` is the cumulative sum across ALL turns in the run, not single-turn
+        // context occupancy. Only use it as a fallback for single-turn runs that never
+        // reported per-turn input tokens via `message_start` / `message_delta` / `assistant`.
+        const turnCount = Math.max(
+          typeof obj.num_turns === 'number' ? obj.num_turns : 0,
+          Number(run.numTurns) || 0
+        );
+        if (!run.contextUsage?.usedTokens && turnCount <= 1) {
           applyClaudeUsage(run, obj.usage);
         }
       }

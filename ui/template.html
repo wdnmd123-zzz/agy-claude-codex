@@ -2950,17 +2950,31 @@
 
     .composer-controls {
       display: flex;
-      align-items: center;
+      flex-direction: column;
       gap: 5px;
-      padding: 6px 9px 7px 6px;
+      padding: 6px 8px 8px 7px;
       border-top: 0.5px solid var(--ios-hairline-soft);
+      min-width: 0;
+      container-type: inline-size;
+    }
+
+    .composer-controls-row {
+      display: flex;
+      align-items: center;
+      gap: 2px;
       flex-wrap: nowrap;
+      min-width: 0;
+    }
+
+    .composer-controls-model-row {
+      display: flex;
+      align-items: center;
       min-width: 0;
     }
 
     .toolbar-icon-btn {
       width: 25px;
-      height: 26px;
+      height: 25px;
       border-radius: 999px;
       border: none;
       background: transparent;
@@ -2972,10 +2986,6 @@
       flex-shrink: 0;
       padding: 0;
       transition: background 0.15s ease, color 0.15s ease, transform 0.12s var(--ios-spring);
-    }
-
-    .toolbar-icon-btn + .toolbar-icon-btn {
-      margin-left: -3px;
     }
 
     .toolbar-icon-btn:hover,
@@ -2993,14 +3003,16 @@
       border: 0.5px solid var(--ios-hairline-soft);
       color: var(--text-primary);
       border-radius: 999px;
-      padding: 4.5px 11px;
+      padding: 3.5px 10px;
       font-family: inherit;
       font-size: 12px;
       font-weight: 500;
+      line-height: 1.35;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       gap: 5px;
+      max-width: 100%;
       min-width: 0;
       flex: 0 1 auto;
       white-space: nowrap;
@@ -3044,7 +3056,7 @@
 
     .controls-spacer {
       flex: 1 1 0;
-      min-width: 2px;
+      min-width: 0;
     }
 
     .mode-trigger {
@@ -3052,14 +3064,14 @@
       border: none;
       color: var(--text-secondary);
       border-radius: 999px;
-      padding: 4.5px 9px;
+      padding: 4px 6px;
       font-family: inherit;
       font-size: 12px;
       font-weight: 500;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
       white-space: nowrap;
       flex-shrink: 0;
       transition: background 0.15s ease, color 0.15s ease, transform 0.12s var(--ios-spring);
@@ -3074,20 +3086,24 @@
       transform: scale(0.96);
     }
 
-    /* Context usage trigger: minimal progress ring + live output rate */
+    /* Context usage capsule: agy-capsule style (db icon + % + live tok/s) */
     .context-usage-trigger {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
+      gap: 4px;
       flex-shrink: 0;
       white-space: nowrap;
       background: transparent;
       border: none;
       border-radius: 999px;
-      padding: 3px 6px 3px 4px;
+      padding: 4px 6px;
       color: var(--text-secondary);
       cursor: pointer;
       font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
       transition: background 0.15s ease, color 0.15s ease, transform 0.12s var(--ios-spring);
       animation: cuFadeIn 0.2s ease;
     }
@@ -3098,7 +3114,7 @@
 
     .context-usage-trigger:hover,
     .context-usage-trigger.active {
-      background: var(--ios-fill-secondary);
+      background: var(--ios-fill-tertiary);
       color: var(--text-primary);
     }
 
@@ -3106,67 +3122,140 @@
       transform: scale(0.96);
     }
 
-    .context-ring {
+    .context-db-icon {
       display: block;
-      width: 16px;
-      height: 16px;
-      transform: rotate(-90deg);
-      overflow: visible;
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+      transition: color 0.18s ease;
     }
 
-    .context-ring-track {
-      fill: none;
-      stroke: rgba(120, 120, 128, 0.3);
-      stroke-width: 2.4;
-    }
-
-    .context-ring-progress {
-      fill: none;
-      stroke: var(--accent);
-      stroke-width: 2.4;
-      stroke-linecap: round;
-      stroke-dasharray: 50.265;
-      stroke-dashoffset: 50.265;
-      transition: stroke-dashoffset 0.45s cubic-bezier(0.22, 0.61, 0.36, 1), stroke 0.2s ease;
-    }
-
-    .context-usage-trigger.level-normal .context-ring-progress {
-      stroke: var(--accent);
-    }
-
-    .context-usage-trigger.level-warn .context-ring-progress {
-      stroke: var(--warning);
-    }
-
-    .context-usage-trigger.level-danger .context-ring-progress {
-      stroke: var(--danger);
-    }
-
-    .context-rate-text {
-      font-size: 11px;
-      font-weight: 500;
-      line-height: 1;
-      color: var(--text-secondary);
-      font-variant-numeric: tabular-nums;
+    .context-percent-text {
       letter-spacing: -0.01em;
-      transition: color 0.2s ease, opacity 0.2s ease;
+      transition: color 0.18s ease;
     }
 
-    .context-rate-text.is-empty {
+    .context-usage-trigger.level-warn .context-db-icon,
+    .context-usage-trigger.level-warn .context-percent-text {
+      color: light-dark(#d97706, #d4940a);
+    }
+
+    .context-usage-trigger.level-danger .context-db-icon,
+    .context-usage-trigger.level-danger .context-percent-text {
+      color: light-dark(#dc2626, #e06c75);
+    }
+
+    .context-rate-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding-left: 1px;
+      font-variant-numeric: tabular-nums;
+      transition: color 0.25s ease;
+    }
+
+    .context-rate-wrap.is-empty {
       display: none;
     }
 
-    .context-rate-text.is-streaming {
-      color: var(--accent);
-      animation: cuPulse 1.6s ease-in-out infinite;
+    .context-rate-dot {
+      display: none;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: currentColor;
     }
 
-    .context-usage-trigger.level-warn .context-rate-text.is-streaming {
-      color: var(--warning);
+    .context-rate-wrap.is-streaming .context-rate-dot {
+      display: inline-block;
+      animation: cuSpeedBreathe 1.2s ease-in-out infinite;
     }
 
-    .context-usage-trigger.level-danger .context-rate-text.is-streaming {
-      color: var(--danger);
+    .context-rate-wrap.is-streaming[data-tier="green"] {
+      color: light-dark(#16a34a, #4ea84e);
+    }
+
+    .context-rate-wrap.is-streaming[data-tier="yellow"] {
+      color: light-dark(#d97706, #d4940a);
+    }
+
+    .context-rate-wrap.is-streaming[data-tier="red"] {
+      color: light-dark(#dc2626, #e06c75);
+    }
+
+    .context-rate-text {
+      line-height: 1;
+      letter-spacing: -0.01em;
+    }
+
+    .context-rate-unit-short {
+      display: none;
+    }
+
+    /* Progressive compaction inside narrow sidebars so the send button never clips */
+    @container (max-width: 282px) {
+      .composer-controls-row {
+        gap: 1px;
+      }
+
+      .toolbar-icon-btn {
+        width: 23px;
+        height: 24px;
+      }
+
+      .context-usage-trigger {
+        padding: 3.5px 5px;
+        gap: 3.5px;
+        font-size: 11px;
+      }
+
+      .context-db-icon {
+        width: 12px;
+        height: 12px;
+      }
+
+      .context-rate-wrap {
+        gap: 3px;
+      }
+
+      .mode-trigger {
+        padding: 3.5px 5px;
+        gap: 2.5px;
+        font-size: 11px;
+      }
+
+      .send-btn,
+      .stop-btn {
+        width: 28px;
+        height: 28px;
+      }
+    }
+
+    @container (max-width: 256px) {
+      .context-rate-unit-long {
+        display: none;
+      }
+
+      .context-rate-unit-short {
+        display: inline;
+      }
+    }
+
+    @container (max-width: 230px) {
+      #selectedModeText {
+        display: none;
+      }
+
+      .mode-trigger {
+        padding: 3.5px 4px;
+      }
+    }
+
+    @container (max-width: 192px) {
+      .context-rate-wrap {
+        display: none;
+      }
     }
 
     @keyframes cuFadeIn {
@@ -3180,21 +3269,23 @@
       }
     }
 
-    @keyframes cuPulse {
+    @keyframes cuSpeedBreathe {
       0%,
       100% {
         opacity: 1;
+        transform: scale(1);
       }
       50% {
-        opacity: 0.55;
+        opacity: 0.35;
+        transform: scale(0.78);
       }
     }
 
-    /* Context usage popover */
+    /* Context usage popover (agy-capsule inspired breakdown) */
     .popover.context-usage-popover {
       left: auto;
       right: 8px;
-      width: 288px;
+      width: 264px;
       max-width: calc(100% - 16px);
     }
 
@@ -3204,16 +3295,36 @@
       justify-content: space-between;
       gap: 10px;
       flex-shrink: 0;
-      padding: 11px 14px 9px;
+      padding: 10px 13px 8px;
       border-bottom: 0.5px solid var(--ios-hairline-soft);
     }
 
-    .cu-title {
+    .cu-cache-head {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-primary);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cu-cache-pct:empty {
+      display: none;
+    }
+
+    .cu-cache-check {
+      display: none;
       font-size: 12px;
       font-weight: 600;
-      letter-spacing: -0.01em;
-      color: var(--text-secondary);
-      white-space: nowrap;
+      color: var(--text-primary);
+      line-height: 1;
+    }
+
+    .cu-cache-check.is-visible {
+      display: inline-block;
     }
 
     .cu-model-name {
@@ -3229,65 +3340,76 @@
     .cu-body {
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      padding: 12px 14px 10px;
+      gap: 9px;
+      padding: 10px 13px 10px;
     }
 
-    .cu-metrics {
+    .cu-summary-row {
       display: flex;
       align-items: baseline;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px;
+    }
+
+    .cu-used-pct {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      font-size: 13px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
     }
 
     .cu-percent {
-      font-size: 26px;
+      font-size: 13.5px;
       font-weight: 600;
-      line-height: 1;
-      letter-spacing: -0.03em;
-      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
       color: var(--text-primary);
     }
 
     .cu-percent.level-warn {
-      color: var(--warning);
+      color: light-dark(#d97706, #d4940a);
     }
 
     .cu-percent.level-danger {
-      color: var(--danger);
+      color: light-dark(#dc2626, #e06c75);
+    }
+
+    .cu-used-label {
+      font-size: 12.5px;
+      font-weight: 400;
+      color: var(--text-secondary);
     }
 
     .cu-used-total {
-      font-size: 11.5px;
-      color: var(--text-tertiary);
+      font-size: 12.5px;
+      color: var(--text-secondary);
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
 
     .cu-progress {
       position: relative;
-      height: 6px;
+      height: 4.5px;
       border-radius: 999px;
-      background: var(--ios-fill-tertiary);
+      background: rgba(142, 142, 147, 0.24);
     }
 
-    .cu-progress-fill {
-      position: absolute;
-      top: 0;
-      bottom: 0;
-      left: 0;
-      width: 0;
+    .cu-track {
+      display: flex;
+      gap: 1.5px;
+      width: 100%;
+      height: 100%;
+      border-radius: inherit;
+      overflow: hidden;
+    }
+
+    .cu-seg {
+      display: none;
+      height: 100%;
+      min-width: 3px;
       border-radius: 999px;
-      background: var(--accent);
-      transition: width 0.45s cubic-bezier(0.22, 0.61, 0.36, 1), background 0.2s ease;
-    }
-
-    .cu-progress-fill.level-warn {
-      background: var(--warning);
-    }
-
-    .cu-progress-fill.level-danger {
-      background: var(--danger);
+      transition: width 0.35s cubic-bezier(0.22, 0.61, 0.36, 1);
     }
 
     .cu-compact-mark {
@@ -3298,7 +3420,7 @@
       margin-left: -0.75px;
       border-radius: 1px;
       background: var(--text-tertiary);
-      opacity: 0.75;
+      opacity: 0.8;
       display: none;
       pointer-events: none;
     }
@@ -3307,12 +3429,55 @@
       display: none;
       margin-top: -4px;
       font-size: 10.5px;
-      line-height: 1.4;
+      line-height: 1.35;
       color: var(--text-tertiary);
     }
 
     .cu-compact-hint.is-near {
-      color: var(--warning);
+      color: light-dark(#d97706, #d4940a);
+    }
+
+    .cu-breakdown {
+      display: grid;
+      grid-template-columns: 9px minmax(0, 1fr) auto auto;
+      column-gap: 8px;
+      row-gap: 6px;
+      align-items: center;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cu-item {
+      display: contents;
+    }
+
+    .cu-swatch {
+      width: 9px;
+      height: 9px;
+      border-radius: 2.5px;
+      flex-shrink: 0;
+    }
+
+    .cu-item-label {
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .cu-item-pct {
+      text-align: right;
+      color: var(--text-tertiary);
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+
+    .cu-item-val {
+      text-align: right;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
     }
 
     .cu-rate-row {
@@ -3325,22 +3490,25 @@
       border-top: 0.5px solid var(--ios-hairline-soft);
     }
 
-    .cu-rate-label {
-      font-size: 11.5px;
-      color: var(--text-secondary);
-    }
-
-    .cu-rate-value-wrap {
+    .cu-rate-left {
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      min-width: 0;
+    }
+
+    .cu-rate-label {
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
     }
 
     .cu-rate-value {
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       color: var(--text-primary);
       font-variant-numeric: tabular-nums;
+      white-space: nowrap;
     }
 
     .cu-rate-badge {
@@ -3352,38 +3520,11 @@
       letter-spacing: -0.01em;
       color: var(--accent);
       background: var(--accent-soft);
+      white-space: nowrap;
     }
 
     .cu-rate-badge.is-visible {
       display: inline-block;
-    }
-
-    .cu-details {
-      display: grid;
-      grid-template-columns: 1fr auto;
-      gap: 6px 12px;
-      font-size: 11.5px;
-    }
-
-    .cu-detail {
-      display: contents;
-    }
-
-    .cu-detail-label {
-      color: var(--text-secondary);
-    }
-
-    .cu-detail-value {
-      text-align: right;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: var(--text-primary);
-      font-variant-numeric: tabular-nums;
-    }
-
-    .cu-detail-note {
-      font-family: inherit;
-      color: var(--text-tertiary);
     }
 
     .cu-actions {
@@ -4289,46 +4430,66 @@
         <div id="slashList" class="popover-list"></div>
       </div>
 
-      <!-- Context Usage Popover (ring + live rate) -->
+      <!-- Context Usage Popover (agy-capsule style breakdown + live rate) -->
       <div id="contextUsagePopover" class="popover context-usage-popover">
         <div class="cu-header">
-          <span class="cu-title">上下文用量</span>
+          <div class="cu-cache-head">
+            <span id="cuCacheLabel">上下文用量</span>
+            <span id="cuCachePct" class="cu-cache-pct"></span>
+            <span id="cuCacheCheck" class="cu-cache-check" aria-hidden="true">✓</span>
+          </div>
           <span id="cuModelName" class="cu-model-name"></span>
         </div>
         <div class="cu-body">
-          <div class="cu-metrics">
-            <span id="cuPercent" class="cu-percent">0%</span>
+          <div class="cu-summary-row">
+            <div class="cu-used-pct">
+              <span id="cuPercent" class="cu-percent">0%</span>
+              <span class="cu-used-label">已用</span>
+            </div>
             <span id="cuUsedTotal" class="cu-used-total">— / —</span>
           </div>
           <div class="cu-progress">
-            <div id="cuProgressFill" class="cu-progress-fill"></div>
+            <div class="cu-track">
+              <div id="cuSegCacheRead" class="cu-seg" style="width:0%;background:#388bfd;"></div>
+              <div id="cuSegInput" class="cu-seg" style="width:0%;background:#d4940a;"></div>
+              <div id="cuSegCacheCreate" class="cu-seg" style="width:0%;background:#00b386;"></div>
+              <div id="cuSegOutput" class="cu-seg" style="width:0%;background:#e86a24;"></div>
+            </div>
             <div id="cuCompactMark" class="cu-compact-mark"></div>
           </div>
           <div id="cuCompactHint" class="cu-compact-hint"></div>
+          <div class="cu-breakdown">
+            <div class="cu-item">
+              <span class="cu-swatch" style="background:#388bfd;"></span>
+              <span class="cu-item-label">缓存命中</span>
+              <span id="cuCacheReadPct" class="cu-item-pct">0%</span>
+              <span id="cuCacheReadTokens" class="cu-item-val">—</span>
+            </div>
+            <div class="cu-item">
+              <span class="cu-swatch" style="background:#d4940a;"></span>
+              <span class="cu-item-label">输入（未缓存）</span>
+              <span id="cuInputPct" class="cu-item-pct">0%</span>
+              <span id="cuInputTokens" class="cu-item-val">—</span>
+            </div>
+            <div id="cuCacheCreateRow" class="cu-item">
+              <span class="cu-swatch" style="background:#00b386;"></span>
+              <span class="cu-item-label">缓存写入</span>
+              <span id="cuCacheCreatePct" class="cu-item-pct">0%</span>
+              <span id="cuCacheCreateTokens" class="cu-item-val">—</span>
+            </div>
+            <div class="cu-item">
+              <span class="cu-swatch" style="background:#e86a24;"></span>
+              <span class="cu-item-label">输出</span>
+              <span id="cuOutputNote" class="cu-item-pct"></span>
+              <span id="cuOutputTokens" class="cu-item-val">—</span>
+            </div>
+          </div>
           <div class="cu-rate-row">
-            <span class="cu-rate-label">当前速率</span>
-            <span class="cu-rate-value-wrap">
-              <span id="cuRateValue" class="cu-rate-value">—</span>
+            <span class="cu-rate-left">
+              <span class="cu-rate-label">当前速率</span>
               <span id="cuRateBadge" class="cu-rate-badge">实时估算</span>
             </span>
-          </div>
-          <div class="cu-details">
-            <div class="cu-detail">
-              <span class="cu-detail-label">输入（未缓存）</span>
-              <span id="cuInputTokens" class="cu-detail-value">—</span>
-            </div>
-            <div class="cu-detail">
-              <span class="cu-detail-label">缓存命中</span>
-              <span id="cuCacheReadTokens" class="cu-detail-value">—</span>
-            </div>
-            <div id="cuCacheCreateRow" class="cu-detail">
-              <span class="cu-detail-label">缓存写入</span>
-              <span id="cuCacheCreateTokens" class="cu-detail-value">—</span>
-            </div>
-            <div class="cu-detail">
-              <span class="cu-detail-label">输出</span>
-              <span id="cuOutputTokens" class="cu-detail-value">—</span>
-            </div>
+            <span id="cuRateValue" class="cu-rate-value">—</span>
           </div>
         </div>
         <div id="cuActions" class="cu-actions">
@@ -4345,32 +4506,41 @@
           <textarea id="promptInput" class="composer-textarea" rows="2" placeholder="向 Claude Code 发送指令，输入 / 调用 Skill，Enter 发送 / Shift+Enter 换行"></textarea>
         </div>
         <div class="composer-controls">
-          <button id="btnExtra" class="toolbar-icon-btn" title="上传文件或添加上下文" aria-label="上传文件或添加上下文">
-            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
-          </button>
-          <button id="btnSlash" class="toolbar-icon-btn" title="可用 Skill 与斜杠命令" aria-label="可用 Skill">
-            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.2"/><line x1="9.6" y1="4.8" x2="6.4" y2="11.2"/></svg>
-          </button>
-          <button id="btnModelPicker" class="picker-trigger" title="切换模型与思考强度">
-            <span id="selectedModelText">加载中...</span>
-            <span id="selectedEffortText" class="effort-tag"></span>
-            <span id="selectedUltracodeTag" class="ultracode-pill" title="Ultracode 已开启">ultra</span>
-          </button>
-          <div class="controls-spacer"></div>
-          <button id="btnModePicker" class="mode-trigger" title="切换权限模式">
-            <span id="selectedModeIcon" style="display:inline-flex;align-items:center;"></span>
-            <span id="selectedModeText">Auto</span>
-          </button>
-          <button id="btnContextUsage" class="context-usage-trigger is-empty" type="button" title="上下文用量" aria-label="上下文用量">
-            <svg class="context-ring" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-              <circle class="context-ring-track" cx="10" cy="10" r="8"></circle>
-              <circle id="contextRingProgress" class="context-ring-progress" cx="10" cy="10" r="8"></circle>
-            </svg>
-            <span id="contextRateText" class="context-rate-text is-empty"></span>
-          </button>
-          <div id="actionBtnWrap" style="display:inline-flex;flex-shrink:0;">
-            <button id="btnSend" class="send-btn" title="发送" aria-label="发送">
-              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4.2 7.2 8 3.4 11.8 7.2"/></svg>
+          <div class="composer-controls-row">
+            <button id="btnExtra" class="toolbar-icon-btn" title="上传文件或添加上下文" aria-label="上传文件或添加上下文">
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
+            </button>
+            <button id="btnSlash" class="toolbar-icon-btn" title="可用 Skill 与斜杠命令" aria-label="可用 Skill">
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.2"/><line x1="9.6" y1="4.8" x2="6.4" y2="11.2"/></svg>
+            </button>
+            <div class="controls-spacer"></div>
+            <button id="btnContextUsage" class="context-usage-trigger is-empty" type="button" title="上下文用量" aria-label="上下文用量">
+              <svg class="context-db-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+                <path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"></path>
+                <path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"></path>
+              </svg>
+              <span id="contextPercentText" class="context-percent-text">--%</span>
+              <span id="contextRateWrap" class="context-rate-wrap is-empty">
+                <span class="context-rate-dot" aria-hidden="true"></span>
+                <span class="context-rate-text"><span id="contextRateText"></span><span class="context-rate-unit-long">&nbsp;tok/s</span><span class="context-rate-unit-short">&nbsp;t/s</span></span>
+              </span>
+            </button>
+            <button id="btnModePicker" class="mode-trigger" title="切换权限模式">
+              <span id="selectedModeIcon" style="display:inline-flex;align-items:center;"></span>
+              <span id="selectedModeText">Auto</span>
+            </button>
+            <div id="actionBtnWrap" style="display:inline-flex;flex-shrink:0;">
+              <button id="btnSend" class="send-btn" title="发送" aria-label="发送">
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4.2 7.2 8 3.4 11.8 7.2"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="composer-controls-model-row">
+            <button id="btnModelPicker" class="picker-trigger" title="切换模型与思考强度">
+              <span id="selectedModelText">加载中...</span>
+              <span id="selectedEffortText" class="effort-tag"></span>
+              <span id="selectedUltracodeTag" class="ultracode-pill" title="Ultracode 已开启">ultra</span>
             </button>
           </div>
         </div>
