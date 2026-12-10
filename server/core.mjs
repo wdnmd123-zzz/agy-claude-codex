@@ -230,6 +230,7 @@ export function createRunnerEngine(options = {}) {
       clearTimeout(existing);
       saveTimers.delete(run.id);
     }
+    if (runs.get(run.id) !== run) return;
     try {
       const file = path.join(runsDir, `${run.id}.json`);
       const snapshot = {
@@ -985,7 +986,7 @@ export function createRunnerEngine(options = {}) {
   function recomputeLatestRunId() {
     let best = null;
     for (const run of runs.values()) {
-      if (run.archived) continue;
+      if (run.archived || run.trashed) continue;
       if (!best || (run.createdAt || 0) > (best.createdAt || 0)) best = run;
     }
     latestRunId = best?.id || null;
@@ -1015,6 +1016,14 @@ export function createRunnerEngine(options = {}) {
             data.archivedAt = data.archived
               ? data.archivedAt || data.finishedAt || data.createdAt || null
               : null;
+            data.trashed = Boolean(data.trashed);
+            data.trashedAt = data.trashed
+              ? data.trashedAt || data.finishedAt || data.createdAt || null
+              : null;
+            if (data.trashed) {
+              data.archived = false;
+              data.archivedAt = null;
+            }
             data.revision = globalRevision;
             loaded.push(data);
           }
@@ -1023,17 +1032,24 @@ export function createRunnerEngine(options = {}) {
         }
       }
       const activeLoaded = loaded
-        .filter((item) => !item.archived)
+        .filter((item) => !item.archived && !item.trashed)
         .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
         .slice(0, 60);
       const archivedLoaded = loaded
-        .filter((item) => item.archived)
+        .filter((item) => item.archived && !item.trashed)
         .sort(
           (a, b) =>
             (b.archivedAt || b.createdAt || 0) - (a.archivedAt || a.createdAt || 0)
         )
         .slice(0, 100);
-      for (const item of [...activeLoaded, ...archivedLoaded]) {
+      const trashedLoaded = loaded
+        .filter((item) => item.trashed)
+        .sort(
+          (a, b) =>
+            (b.trashedAt || b.createdAt || 0) - (a.trashedAt || a.createdAt || 0)
+        )
+        .slice(0, 100);
+      for (const item of [...activeLoaded, ...archivedLoaded, ...trashedLoaded]) {
         runs.set(item.id, item);
       }
       recomputeLatestRunId();
@@ -1047,7 +1063,7 @@ export function createRunnerEngine(options = {}) {
   function latestRunIdForProvider(providerId) {
     let best = null;
     for (const run of runs.values()) {
-      if (run.archived) continue;
+      if (run.archived || run.trashed) continue;
       if (run.provider !== providerId) continue;
       if (!best || (run.createdAt || 0) > (best.createdAt || 0)) best = run;
     }
@@ -1141,13 +1157,19 @@ export function createRunnerEngine(options = {}) {
         .slice(0, 48) ||
       (providerId === 'codex' ? 'Codex 任务' : 'Claude Code 任务');
 
-    // Resuming an archived session brings the whole thread back into active history
+    // Resuming an archived or trashed session brings the whole thread back into active history
     // so earlier turns and the new turn stay together in one conversation.
     if (resumeSessionId) {
       for (const prev of runs.values()) {
-        if (prev.archived && prev.provider === providerId && prev.sessionId === resumeSessionId) {
+        if (
+          (prev.archived || prev.trashed) &&
+          prev.provider === providerId &&
+          prev.sessionId === resumeSessionId
+        ) {
           prev.archived = false;
           prev.archivedAt = null;
+          prev.trashed = false;
+          prev.trashedAt = null;
           bumpRevision(prev);
           persistRunNow(prev);
         }
@@ -1170,6 +1192,8 @@ export function createRunnerEngine(options = {}) {
       sessionId: resumeSessionId || null,
       archived: false,
       archivedAt: null,
+      trashed: false,
+      trashedAt: null,
       status: 'running',
       liveStatus: providerId === 'codex' ? '正在启动 Codex...' : '正在启动 Claude Code...',
       createdAt: Date.now(),
@@ -1431,6 +1455,11 @@ export function createRunnerEngine(options = {}) {
     if (run.status === 'running') {
       stopRun(runId);
     }
+    const pendingSave = saveTimers.get(runId);
+    if (pendingSave) {
+      clearTimeout(pendingSave);
+      saveTimers.delete(runId);
+    }
     runs.delete(runId);
     try {
       const file = path.join(runsDir, `${runId}.json`);
@@ -1489,9 +1518,13 @@ export function createRunnerEngine(options = {}) {
     const updatedIds = [];
     for (const run of targetRuns.values()) {
       const wasArchived = Boolean(run.archived);
-      if (wasArchived === nextArchived) continue;
+      if (wasArchived === nextArchived && !(nextArchived && run.trashed)) continue;
       run.archived = nextArchived;
       run.archivedAt = nextArchived ? now : null;
+      if (nextArchived) {
+        run.trashed = false;
+        run.trashedAt = null;
+      }
       bumpRevision(run);
       persistRunNow(run);
       updatedIds.push(run.id);
@@ -1502,6 +1535,69 @@ export function createRunnerEngine(options = {}) {
       globalRevision += 1;
     }
     return { ok: true, updatedIds };
+  }
+
+  function setRunsTrashed(rawRunIds, trashed) {
+    const seedIds = Array.isArray(rawRunIds)
+      ? rawRunIds.filter((id) => typeof id === 'string' && id.trim())
+      : typeof rawRunIds === 'string' && rawRunIds.trim()
+      ? [rawRunIds.trim()]
+      : [];
+    const targetRuns = new Map();
+    const sessionKeys = new Set();
+    for (const id of seedIds) {
+      const run = runs.get(id);
+      if (!run) continue;
+      targetRuns.set(run.id, run);
+      if (run.sessionId) {
+        sessionKeys.add(`${run.provider || 'claude'}:${run.sessionId}`);
+      }
+    }
+    if (sessionKeys.size > 0) {
+      for (const run of runs.values()) {
+        if (run.sessionId && sessionKeys.has(`${run.provider || 'claude'}:${run.sessionId}`)) {
+          targetRuns.set(run.id, run);
+        }
+      }
+    }
+
+    const nextTrashed = Boolean(trashed);
+    const now = Date.now();
+    const updatedIds = [];
+    for (const run of targetRuns.values()) {
+      if (
+        Boolean(run.trashed) === nextTrashed &&
+        (!nextTrashed || (!run.archived && run.archivedAt === null && run.status !== 'running'))
+      ) continue;
+      if (nextTrashed && run.status === 'running') {
+        stopRun(run.id);
+      }
+      run.trashed = nextTrashed;
+      run.trashedAt = nextTrashed ? now : null;
+      if (nextTrashed) {
+        run.archived = false;
+        run.archivedAt = null;
+      }
+      bumpRevision(run);
+      persistRunNow(run);
+      updatedIds.push(run.id);
+    }
+
+    recomputeLatestRunId();
+    if (updatedIds.length > 0) {
+      globalRevision += 1;
+    }
+    return { ok: true, updatedIds };
+  }
+
+  function emptyTrash() {
+    const deletedIds = Array.from(runs.values())
+      .filter((run) => run.trashed === true)
+      .map((run) => run.id);
+    for (const id of deletedIds) {
+      deleteRun(id);
+    }
+    return { ok: true, deletedIds };
   }
 
   function summarizeRun(run) {
@@ -1517,6 +1613,8 @@ export function createRunnerEngine(options = {}) {
       sessionId: run.sessionId,
       archived: Boolean(run.archived),
       archivedAt: run.archived ? run.archivedAt || null : null,
+      trashed: Boolean(run.trashed),
+      trashedAt: run.trashed ? run.trashedAt || null : null,
       status: run.status,
       liveStatus: run.liveStatus,
       createdAt: run.createdAt,
@@ -1549,7 +1647,7 @@ export function createRunnerEngine(options = {}) {
 
   function listRunSummaries() {
     return Array.from(runs.values())
-      .filter((run) => !run.archived)
+      .filter((run) => !run.archived && !run.trashed)
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
       .slice(0, 40)
       .map(summarizeRun);
@@ -1557,8 +1655,16 @@ export function createRunnerEngine(options = {}) {
 
   function listArchivedRunSummaries() {
     return Array.from(runs.values())
-      .filter((run) => Boolean(run.archived))
+      .filter((run) => Boolean(run.archived) && !run.trashed)
       .sort((a, b) => (b.archivedAt || b.createdAt || 0) - (a.archivedAt || a.createdAt || 0))
+      .slice(0, 100)
+      .map(summarizeRun);
+  }
+
+  function listTrashedRunSummaries() {
+    return Array.from(runs.values())
+      .filter((run) => Boolean(run.trashed))
+      .sort((a, b) => (b.trashedAt || b.createdAt || 0) - (a.trashedAt || a.createdAt || 0))
       .slice(0, 100)
       .map(summarizeRun);
   }
@@ -1769,6 +1875,7 @@ export function createRunnerEngine(options = {}) {
       skills: providerSkills(activeProvider, resolvedConfig.effectiveCwd),
       runs: listRunSummaries(),
       archivedRuns: listArchivedRunSummaries(),
+      trashedRuns: listTrashedRunSummaries(),
       activeRun,
       latestRunId,
       latestRunIds: latestRunIdsByProvider(),
@@ -2179,7 +2286,11 @@ export function createRunnerEngine(options = {}) {
     }
 
     if (tool === 'app_delete_run') {
-      deleteRun(args.runId);
+      const ids = Array.isArray(args.runIds) ? args.runIds : [args.runId];
+      const deletedIds = [];
+      for (const id of new Set(ids)) {
+        if (deleteRun(id).ok) deletedIds.push(id);
+      }
       const keepId =
         typeof args.keepSelectedRunId === 'string' && runs.has(args.keepSelectedRunId)
           ? args.keepSelectedRunId
@@ -2187,7 +2298,39 @@ export function createRunnerEngine(options = {}) {
       const payload = buildUiPayload(keepId, conversationId, workspaceCwd);
       return {
         content: [{ type: 'text', text: 'deleted' }],
-        structuredContent: payload,
+        structuredContent: { ...payload, deletedIds },
+      };
+    }
+
+    if (tool === 'app_trash_runs') {
+      const ids = Array.isArray(args.runIds)
+        ? args.runIds
+        : typeof args.runId === 'string' && args.runId.trim()
+        ? [args.runId.trim()]
+        : [];
+      const trashed = Boolean(args.trashed);
+      const res = setRunsTrashed(ids, trashed);
+      const keepId =
+        typeof args.keepSelectedRunId === 'string' && runs.has(args.keepSelectedRunId)
+          ? args.keepSelectedRunId
+          : null;
+      const payload = buildUiPayload(keepId, conversationId, workspaceCwd);
+      return {
+        content: [{ type: 'text', text: trashed ? 'trashed' : 'restored' }],
+        structuredContent: { ...payload, updatedIds: res.updatedIds },
+      };
+    }
+
+    if (tool === 'app_empty_trash') {
+      const res = emptyTrash();
+      const keepId =
+        typeof args.keepSelectedRunId === 'string' && runs.has(args.keepSelectedRunId)
+          ? args.keepSelectedRunId
+          : null;
+      const payload = buildUiPayload(keepId, conversationId, workspaceCwd);
+      return {
+        content: [{ type: 'text', text: 'trash emptied' }],
+        structuredContent: { ...payload, deletedIds: res.deletedIds },
       };
     }
 

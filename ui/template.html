@@ -901,15 +901,16 @@
       overflow: hidden;
     }
 
-    .settings-drawer[data-view="archive"] #settingsMainView {
-      display: none;
-    }
-
-    .settings-drawer:not([data-view="archive"]) #settingsArchiveView {
+    #settingsDrawer:not([data-view="main"]) #settingsMainView,
+    #settingsDrawer:not([data-view="archive"]) #settingsArchiveView,
+    #settingsDrawer:not([data-view="trash"]) #settingsTrashView {
       display: none;
     }
 
     .archive-entry-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
       border-top: 0.5px solid var(--ios-hairline);
       padding-top: 10px;
       margin-top: 2px;
@@ -957,6 +958,11 @@
       align-items: center;
       justify-content: center;
       flex-shrink: 0;
+    }
+
+    .trash-entry-icon {
+      color: var(--danger);
+      opacity: 0.8;
     }
 
     .archive-count-pill {
@@ -1020,6 +1026,33 @@
       font-weight: 600;
       color: var(--text-primary);
       letter-spacing: -0.01em;
+    }
+
+    .settings-trash-header .settings-archive-title {
+      flex: 1;
+      text-align: center;
+    }
+
+    .empty-trash-btn {
+      padding: 3.5px 8px;
+      white-space: nowrap;
+    }
+
+    .empty-trash-btn.confirm,
+    .purge-btn {
+      color: var(--danger);
+      border-color: rgba(255, 69, 58, 0.25);
+      background: rgba(255, 69, 58, 0.1);
+    }
+
+    .empty-trash-btn.confirm:hover,
+    .purge-btn:hover {
+      background: rgba(255, 69, 58, 0.18);
+    }
+
+    .empty-trash-btn:disabled {
+      opacity: 0.5;
+      cursor: wait;
     }
 
     .archive-list {
@@ -1101,6 +1134,53 @@
 
     .archived-banner-btn:active {
       transform: scale(0.95);
+    }
+
+    .trashed-banner {
+      border-color: rgba(255, 69, 58, 0.18);
+    }
+
+    .trashed-banner .archived-banner-text svg {
+      color: var(--danger);
+      opacity: 0.8;
+    }
+
+    .trashed-banner-actions {
+      display: inline-flex;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .trashed-banner .purge-btn {
+      color: var(--danger);
+      border-color: rgba(255, 69, 58, 0.25);
+      background: rgba(255, 69, 58, 0.1);
+    }
+
+    .trashed-banner .purge-btn:hover {
+      background: rgba(255, 69, 58, 0.18);
+    }
+
+    /* On the light sheet the default system red is too bright for 10–12px text;
+       use the darker accessible variant so labels keep readable contrast. */
+    :root[data-theme="light"] .trash-entry-icon,
+    :root[data-theme="light"] .trashed-banner .archived-banner-text svg {
+      color: #d70015;
+      opacity: 1;
+    }
+
+    :root[data-theme="light"] .empty-trash-btn.confirm,
+    :root[data-theme="light"] .purge-btn,
+    :root[data-theme="light"] .trashed-banner .purge-btn {
+      color: #d70015;
+      border-color: rgba(215, 0, 21, 0.28);
+      background: rgba(255, 59, 48, 0.08);
+    }
+
+    :root[data-theme="light"] .empty-trash-btn.confirm:hover,
+    :root[data-theme="light"] .purge-btn:hover,
+    :root[data-theme="light"] .trashed-banner .purge-btn:hover {
+      background: rgba(255, 59, 48, 0.15);
     }
 
     .settings-row {
@@ -1701,7 +1781,8 @@
 
     .icon-del,
     .icon-archive,
-    .icon-unarchive {
+    .icon-unarchive,
+    .icon-restore {
       background: transparent;
       border: none;
       color: var(--text-tertiary);
@@ -1727,14 +1808,16 @@
       background: var(--accent-soft);
     }
 
-    .icon-unarchive:hover {
+    .icon-unarchive:hover,
+    .icon-restore:hover {
       color: var(--success);
       background: rgba(48, 209, 88, 0.15);
     }
 
     .icon-del:active,
     .icon-archive:active,
-    .icon-unarchive:active {
+    .icon-unarchive:active,
+    .icon-restore:active {
       transform: scale(0.9);
     }
 
@@ -4277,6 +4360,18 @@
                 <svg class="archive-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
               </span>
             </button>
+            <button id="btnOpenTrash" class="archive-entry-btn" type="button" title="查看回收站中的对话">
+              <span class="archive-entry-left">
+                <span class="archive-entry-icon trash-entry-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6M9 6V3h6v3"/><line x1="10" y1="10" x2="10" y2="16"/><line x1="14" y1="10" x2="14" y2="16"/></svg>
+                </span>
+                <span>回收站</span>
+              </span>
+              <span class="archive-entry-right">
+                <span id="trashCountBadge" class="archive-count-pill">0</span>
+                <svg class="archive-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+              </span>
+            </button>
           </div>
           <div class="plugin-section">
             <div class="extra-label" style="margin-bottom:4px;">插件 / MCP 服务</div>
@@ -4303,6 +4398,17 @@
         </div>
         <div id="archivedList" class="archive-list"></div>
       </div>
+      <div id="settingsTrashView" class="settings-view">
+        <div class="popover-header settings-archive-header settings-trash-header">
+          <button id="btnBackSettingsTrash" class="settings-back-btn" type="button" title="返回设置">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+            <span>设置</span>
+          </button>
+          <span id="trashViewTitle" class="settings-archive-title">回收站</span>
+          <button id="btnEmptyTrash" class="settings-back-btn empty-trash-btn" type="button" style="display:none;">清空</button>
+        </div>
+        <div id="trashList" class="archive-list"></div>
+      </div>
     </div>
 
     <div id="toast" class="toast"></div>
@@ -4320,6 +4426,16 @@
           <span>此对话已归档（续聊将自动恢复到历史列表）</span>
         </span>
         <button id="btnUnarchiveActive" class="archived-banner-btn" type="button">取消归档</button>
+      </div>
+      <div id="runTrashedBanner" class="archived-banner trashed-banner" style="display:none;">
+        <span class="archived-banner-text">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6M9 6V3h6v3"/><line x1="10" y1="10" x2="10" y2="16"/><line x1="14" y1="10" x2="14" y2="16"/></svg>
+          <span>此对话在回收站中（续聊将自动还原到历史列表）</span>
+        </span>
+        <span class="trashed-banner-actions">
+          <button id="btnRestoreActive" class="archived-banner-btn" type="button">还原</button>
+          <button id="btnPurgeActive" class="archived-banner-btn purge-btn" type="button">彻底删除</button>
+        </span>
       </div>
       <div id="runFilesRow" class="run-files-row" style="display:none;"></div>
     </div>

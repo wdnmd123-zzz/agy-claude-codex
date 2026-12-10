@@ -91,6 +91,12 @@ const ARCHIVE_ICON_SVG =
 const UNARCHIVE_ICON_SVG =
   '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5" rx="1.2"/><polyline points="9.5 14.5 12 12 14.5 14.5"/><line x1="12" y1="12" x2="12" y2="17.5"/></svg>';
 
+const TRASH_ICON_SVG =
+  '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6M9 6V3h6v3"/><line x1="10" y1="10" x2="10" y2="16"/><line x1="14" y1="10" x2="14" y2="16"/></svg>';
+
+const RESTORE_ICON_SVG =
+  '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11a9 9 0 1 1 2.6 6.4"/><polyline points="3 4 3 11 10 11"/></svg>';
+
 const TOOL_ICONS = {
   // Claude Code tools
   Write: '📝',
@@ -162,13 +168,16 @@ const state = {
   attachments: [],
   runs: [],
   archivedRuns: [],
+  trashedRuns: [],
   activeRun: null,
   selectedRunId: null,
   isNewDraft: false,
   switchingProvider: false,
   historyOpen: false,
   settingsOpen: false,
-  settingsView: 'main', // 'main' | 'archive'
+  settingsView: 'main', // 'main' | 'archive' | 'trash'
+  emptyTrashConfirmUntil: 0,
+  emptyTrashConfirmTimer: null,
   filesExpanded: false,
   filesExpandedRunId: null,
   pickingCwd: false,
@@ -228,10 +237,16 @@ const els = {
   historyDrawer: document.getElementById('historyDrawer'),
   settingsDrawer: document.getElementById('settingsDrawer'),
   btnOpenArchived: document.getElementById('btnOpenArchived'),
+  btnOpenTrash: document.getElementById('btnOpenTrash'),
   archivedCountBadge: document.getElementById('archivedCountBadge'),
+  trashCountBadge: document.getElementById('trashCountBadge'),
   btnBackSettings: document.getElementById('btnBackSettings'),
+  btnBackSettingsTrash: document.getElementById('btnBackSettingsTrash'),
   archiveViewTitle: document.getElementById('archiveViewTitle'),
+  trashViewTitle: document.getElementById('trashViewTitle'),
+  btnEmptyTrash: document.getElementById('btnEmptyTrash'),
   archivedList: document.getElementById('archivedList'),
+  trashList: document.getElementById('trashList'),
   engineBadge: document.getElementById('engineBadge'),
   engineBadgeText: document.getElementById('engineBadgeText'),
   engineClaudeStatus: document.getElementById('engineClaudeStatus'),
@@ -263,7 +278,10 @@ const els = {
   runSourceTag: document.getElementById('runSourceTag'),
   runTurnsChip: document.getElementById('runTurnsChip'),
   runArchivedBanner: document.getElementById('runArchivedBanner'),
+  runTrashedBanner: document.getElementById('runTrashedBanner'),
   btnUnarchiveActive: document.getElementById('btnUnarchiveActive'),
+  btnRestoreActive: document.getElementById('btnRestoreActive'),
+  btnPurgeActive: document.getElementById('btnPurgeActive'),
   runFilesRow: document.getElementById('runFilesRow'),
   timelineStage: document.getElementById('timelineStage'),
   timeline: document.getElementById('timeline'),
@@ -740,7 +758,10 @@ function threadKeyForRun(r) {
   return r.sessionId ? `${provider}:${r.sessionId}` : `run:${r.id}`;
 }
 
-function groupRunsIntoThreads(runsList, { sortByArchivedAt = false } = {}) {
+function groupRunsIntoThreads(
+  runsList,
+  { sortByArchivedAt = false, sortByTrashedAt = false } = {}
+) {
   const byKey = new Map();
   for (const r of runsList || []) {
     const key = threadKeyForRun(r);
@@ -759,12 +780,14 @@ function groupRunsIntoThreads(runsList, { sortByArchivedAt = false } = {}) {
     let totalTurns = 0;
     let totalDurationMs = 0;
     let archivedAt = 0;
+    let trashedAt = 0;
     const files = [];
     const seenFiles = new Set();
     for (const r of list) {
       totalTurns += r.numTurns || 0;
       totalDurationMs += r.durationMs || 0;
       archivedAt = Math.max(archivedAt, r.archivedAt || r.createdAt || 0);
+      trashedAt = Math.max(trashedAt, r.trashedAt || r.createdAt || 0);
       const full = runCache.get(r.id);
       const rFiles = (full?.modifiedFiles || r.modifiedFiles || []);
       for (const fp of rFiles) {
@@ -785,13 +808,17 @@ function groupRunsIntoThreads(runsList, { sortByArchivedAt = false } = {}) {
       totalDurationMs,
       modifiedFiles: files,
       archivedAt,
+      trashedAt,
       isArchived: list.every((r) => Boolean(r.archived)),
+      isTrashed: list.every((r) => Boolean(r.trashed)),
       isRunning: list.some((r) => r.status === 'running'),
       runningRun: list.find((r) => r.status === 'running') || null,
     });
   }
   if (sortByArchivedAt) {
     threads.sort((a, b) => (b.archivedAt || 0) - (a.archivedAt || 0));
+  } else if (sortByTrashedAt) {
+    threads.sort((a, b) => (b.trashedAt || 0) - (a.trashedAt || 0));
   } else {
     // Running conversations float to the top so a background task is always visible
     // on the first page; within each group keep newest activity first.
@@ -809,6 +836,9 @@ function getAllKnownRuns() {
     if (r?.id) byId.set(r.id, r);
   }
   for (const r of state.archivedRuns || []) {
+    if (r?.id && !byId.has(r.id)) byId.set(r.id, r);
+  }
+  for (const r of state.trashedRuns || []) {
     if (r?.id && !byId.has(r.id)) byId.set(r.id, r);
   }
   return Array.from(byId.values());
@@ -858,6 +888,7 @@ function getActiveThread() {
     totalTurns,
     modifiedFiles: files,
     isArchived: Boolean(run.archived || fullRuns.every((r) => Boolean(r.archived))),
+    isTrashed: Boolean(run.trashed || fullRuns.every((r) => Boolean(r.trashed))),
   };
 }
 
@@ -942,6 +973,11 @@ function applyPayload(payload, { autoFocusLatest = false, expectedEpoch = null }
       if (r?.id) state.knownRunIds.add(r.id);
     }
   }
+  if (Array.isArray(payload.trashedRuns)) {
+    for (const r of payload.trashedRuns) {
+      if (r?.id) state.knownRunIds.add(r.id);
+    }
+  }
   if (payload.latestRunId) state.knownRunIds.add(payload.latestRunId);
   if (payload.activeRun?.id) state.knownRunIds.add(payload.activeRun.id);
   state.hasInitializedRuns = true;
@@ -950,6 +986,7 @@ function applyPayload(payload, { autoFocusLatest = false, expectedEpoch = null }
   if (typeof payload.revision === 'number') state.revision = payload.revision;
   if (Array.isArray(payload.runs)) state.runs = payload.runs;
   if (Array.isArray(payload.archivedRuns)) state.archivedRuns = payload.archivedRuns;
+  if (Array.isArray(payload.trashedRuns)) state.trashedRuns = payload.trashedRuns;
   if (payload.latestRunIds && typeof payload.latestRunIds === 'object') {
     state.latestRunIds = {
       claude: payload.latestRunIds.claude || null,
@@ -1010,7 +1047,8 @@ function applyPayload(payload, { autoFocusLatest = false, expectedEpoch = null }
         state.activeRun &&
         (state.activeRun.provider || 'claude') === state.activeProvider &&
         (state.runs.some((r) => r.id === state.activeRun.id) ||
-          state.archivedRuns.some((r) => r.id === state.activeRun.id));
+          state.archivedRuns.some((r) => r.id === state.activeRun.id) ||
+          state.trashedRuns.some((r) => r.id === state.activeRun.id));
       if (!keepExisting) {
         state.activeRun = null;
         state.selectedRunId = state.latestRunIds?.[state.activeProvider] || null;
@@ -1262,7 +1300,7 @@ function consumeFocusRequest(focusRequest) {
   state.isNewDraft = !runId;
   state.selectedRunId = runId;
   if (runId) {
-    const known = [...(state.runs || []), ...(state.archivedRuns || [])].find(
+    const known = [...(state.runs || []), ...(state.archivedRuns || []), ...(state.trashedRuns || [])].find(
       (r) => r.id === runId
     );
     if (known) state.activeRun = known;
@@ -1573,6 +1611,23 @@ function renderArchivedCountBadge() {
   }
 }
 
+function renderTrashCountBadge() {
+  const count = groupRunsIntoThreads(state.trashedRuns, { sortByTrashedAt: true }).length;
+  if (els.trashCountBadge) {
+    els.trashCountBadge.textContent = String(count);
+    els.trashCountBadge.classList.toggle('has-items', count > 0);
+  }
+  if (els.trashViewTitle) {
+    els.trashViewTitle.textContent = count > 0 ? `回收站 (${count})` : '回收站';
+  }
+  if (els.btnEmptyTrash) {
+    els.btnEmptyTrash.style.display = count > 0 ? 'inline-flex' : 'none';
+    els.btnEmptyTrash.textContent =
+      state.emptyTrashConfirmUntil > Date.now() ? '确认清空？' : '清空';
+    els.btnEmptyTrash.classList.toggle('confirm', state.emptyTrashConfirmUntil > Date.now());
+  }
+}
+
 function resetSettingsMainScroll() {
   const mainScroll = els.settingsDrawer?.querySelector('#settingsMainView .extra-section');
   if (mainScroll) mainScroll.scrollTop = 0;
@@ -1582,11 +1637,16 @@ function renderSettingsDrawer() {
   if (!state.settingsOpen) {
     state.settingsView = 'main';
     if (els.archivedList) delete els.archivedList.dataset.renderSig;
+    if (els.trashList) delete els.trashList.dataset.renderSig;
+    state.emptyTrashConfirmUntil = 0;
+    clearTimeout(state.emptyTrashConfirmTimer);
+    state.emptyTrashConfirmTimer = null;
   }
   els.settingsDrawer.dataset.view = state.settingsView;
   els.settingsDrawer.classList.toggle('open', state.settingsOpen);
   els.btnSettings.classList.toggle('active', state.settingsOpen);
   renderArchivedCountBadge();
+  renderTrashCountBadge();
   if (state.settingsOpen) {
     renderCwdSettings();
     renderWaitTimeout();
@@ -1594,6 +1654,9 @@ function renderSettingsDrawer() {
     renderUpdateSection();
     if (state.settingsView === 'archive') {
       renderArchivedList();
+    }
+    if (state.settingsView === 'trash') {
+      renderTrashList();
     }
   }
 }
@@ -2370,7 +2433,48 @@ async function archiveThread(thread, archived) {
   }
 }
 
-async function deleteThread(thread, { fromArchive = false } = {}) {
+async function trashThread(thread, trashed) {
+  if (!thread?.runs?.length) return;
+  const ids = thread.runs.map((tr) => tr.id);
+  const isCurrent =
+    !state.isNewDraft && (ids.includes(state.selectedRunId) || ids.includes(state.activeRun?.id));
+  const keepSelectedRunId =
+    !state.isNewDraft && (!trashed || !isCurrent)
+      ? state.selectedRunId || state.activeRun?.id || undefined
+      : undefined;
+  const epoch = trashed && isCurrent ? ++state.viewEpoch : state.viewEpoch;
+  try {
+    const payload = await callServer('app_trash_runs', {
+      runIds: ids,
+      trashed: Boolean(trashed),
+      keepSelectedRunId,
+    });
+    const trashedAt = Date.now();
+    for (const id of ids) {
+      const cached = runCache.get(id);
+      if (cached) {
+        cached.trashed = Boolean(trashed);
+        cached.trashedAt = trashed ? trashedAt : null;
+        if (trashed) {
+          cached.archived = false;
+          cached.archivedAt = null;
+        }
+      }
+    }
+    if (trashed && isCurrent) {
+      resetPromptHistoryNav();
+      state.isNewDraft = true;
+      state.selectedRunId = null;
+      state.activeRun = null;
+    }
+    if (payload) applyPayload(payload, { expectedEpoch: epoch });
+    showToast(trashed ? '已移入回收站，可在设置中还原' : '已还原对话，已移回历史列表');
+  } catch (err) {
+    showToast((trashed ? '移入回收站失败: ' : '还原失败: ') + (err?.message || err));
+  }
+}
+
+async function deleteThread(thread, { fromTrash = false } = {}) {
   if (!thread?.runs?.length) return;
   const ids = thread.runs.map((tr) => tr.id);
   const isCurrent =
@@ -2378,21 +2482,57 @@ async function deleteThread(thread, { fromArchive = false } = {}) {
   const keepSelectedRunId =
     !state.isNewDraft && !isCurrent ? state.selectedRunId || state.activeRun?.id || undefined : undefined;
   const epoch = isCurrent ? ++state.viewEpoch : state.viewEpoch;
-  let lastPayload = null;
-  for (const id of ids) {
-    runCache.delete(id);
-    lastPayload = await callServer('app_delete_run', { runId: id, keepSelectedRunId });
-  }
+  for (const id of ids) runCache.delete(id);
+  const lastPayload = await callServer('app_delete_run', {
+    runIds: ids,
+    keepSelectedRunId,
+  });
   if (isCurrent) {
     resetPromptHistoryNav();
     state.selectedRunId = null;
     state.activeRun = null;
-    if (fromArchive) {
-      state.isNewDraft = true;
-    }
+    state.isNewDraft = true;
   }
   if (lastPayload) applyPayload(lastPayload, { expectedEpoch: epoch });
-  if (fromArchive) showToast('已彻底删除归档对话');
+  showToast('已彻底删除对话');
+}
+
+async function emptyTrash() {
+  const count = groupRunsIntoThreads(state.trashedRuns, { sortByTrashedAt: true }).length;
+  if (!count) return;
+  if (state.emptyTrashConfirmUntil <= Date.now()) {
+    state.emptyTrashConfirmUntil = Date.now() + 4000;
+    clearTimeout(state.emptyTrashConfirmTimer);
+    renderTrashCountBadge();
+    state.emptyTrashConfirmTimer = setTimeout(() => {
+      state.emptyTrashConfirmUntil = 0;
+      state.emptyTrashConfirmTimer = null;
+      renderTrashCountBadge();
+    }, 4000);
+    return;
+  }
+  state.emptyTrashConfirmUntil = 0;
+  clearTimeout(state.emptyTrashConfirmTimer);
+  state.emptyTrashConfirmTimer = null;
+  const ids = state.trashedRuns.map((r) => r.id);
+  for (const id of ids) runCache.delete(id);
+  const isCurrentTrashed = getActiveThread()?.isTrashed;
+  const epoch = isCurrentTrashed ? ++state.viewEpoch : state.viewEpoch;
+  try {
+    const payload = await callServer('app_empty_trash', {
+      keepSelectedRunId: !isCurrentTrashed ? state.selectedRunId || state.activeRun?.id : undefined,
+    });
+    if (isCurrentTrashed) {
+      resetPromptHistoryNav();
+      state.isNewDraft = true;
+      state.selectedRunId = null;
+      state.activeRun = null;
+    }
+    if (payload) applyPayload(payload, { expectedEpoch: epoch });
+    showToast('已清空回收站');
+  } catch (err) {
+    showToast('清空回收站失败: ' + (err?.message || err));
+  }
 }
 
 function renderArchivedList() {
@@ -2447,7 +2587,7 @@ function renderArchivedList() {
       </div>
       <div class="history-right">
         <button class="icon-unarchive" type="button" title="取消归档" aria-label="取消归档">${UNARCHIVE_ICON_SVG}</button>
-        <button class="icon-del" type="button" title="彻底删除" aria-label="彻底删除">×</button>
+        <button class="icon-del" type="button" title="移至回收站" aria-label="移至回收站">${TRASH_ICON_SVG}</button>
       </div>
     `;
 
@@ -2464,12 +2604,84 @@ function renderArchivedList() {
 
     item.querySelector('.icon-del').addEventListener('click', async (e) => {
       e.stopPropagation();
-      await deleteThread(thread, { fromArchive: true });
+      await trashThread(thread, true);
     });
 
     els.archivedList.appendChild(item);
   }
   if (prevScrollTop) els.archivedList.scrollTop = prevScrollTop;
+}
+
+function renderTrashList() {
+  if (!els.trashList) return;
+  const threads = groupRunsIntoThreads(state.trashedRuns, { sortByTrashedAt: true });
+  renderTrashCountBadge();
+  if (threads.length === 0) {
+    delete els.trashList.dataset.renderSig;
+    els.trashList.innerHTML = `
+      <div class="archive-empty">
+        <div>回收站为空</div>
+        <div class="archive-empty-sub">删除的历史对话会暂存在这里，支持随时还原或彻底删除</div>
+      </div>
+    `;
+    return;
+  }
+
+  const activeThreadKey = !state.isNewDraft && state.activeRun ? threadKeyForRun(state.activeRun) : '';
+  const sig = `trash|${historyRenderSignature(threads, activeThreadKey)}`;
+  if (els.trashList.dataset.renderSig === sig) return;
+  els.trashList.dataset.renderSig = sig;
+
+  const prevScrollTop = els.trashList.scrollTop;
+  els.trashList.innerHTML = '';
+  for (const thread of threads) {
+    const first = thread.firstRun;
+    const latest = thread.latestRun;
+    const item = document.createElement('div');
+    const isSel = Boolean(activeThreadKey && activeThreadKey === thread.key);
+    item.className = 'history-item trash-item' + (isSel ? ' selected' : '');
+    const engineId = thread.provider === 'codex' ? 'codex' : 'claude';
+    const engineLabel = engineId === 'codex' ? 'Codex' : 'Claude';
+    const msgCountHtml = thread.runs.length > 1 ? `<span>${thread.runs.length} 条对话</span>` : '';
+    item.innerHTML = `
+      <div class="history-meta">
+        <div class="history-title">
+          <span class="history-status-dot ${
+            latest.status === 'completed' ? 'completed' : latest.status === 'stopped' ? 'stopped' : 'failed'
+          }"></span>
+          <span class="source-tag engine-${engineId}">${engineLabel}</span>
+          <span class="source-tag ${first.source === 'antigravity' ? 'antigravity' : 'user'}">${first.source === 'antigravity' ? 'Antigravity' : '手动'}</span>
+          <span class="history-item-title">${escapeHtml(first.title)}</span>
+        </div>
+        <div class="history-sub">
+          <span class="history-model" title="${escapeHtml(latest.model)}">${escapeHtml(latest.model)}</span>
+          ${msgCountHtml}
+          <span>${thread.totalTurns || 0} 轮</span>
+          <span>${formatDuration(thread.totalDurationMs)}</span>
+          <span>${formatTime(thread.trashedAt || latest.createdAt)}</span>
+        </div>
+      </div>
+      <div class="history-right">
+        <button class="icon-restore" type="button" title="还原对话" aria-label="还原对话">${RESTORE_ICON_SVG}</button>
+        <button class="icon-del" type="button" title="彻底删除" aria-label="彻底删除">×</button>
+      </div>
+    `;
+    item.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (e.target.closest('.icon-restore') || e.target.closest('.icon-del')) return;
+      await openThreadInPanel(thread, { closeSettings: true });
+    });
+    item.querySelector('.icon-restore').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      await trashThread(thread, false);
+    });
+    item.querySelector('.icon-del').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      await deleteThread(thread, { fromTrash: true });
+    });
+    els.trashList.appendChild(item);
+  }
+  if (prevScrollTop) els.trashList.scrollTop = prevScrollTop;
 }
 
 function renderHistoryDrawer() {
@@ -2553,7 +2765,7 @@ function renderHistoryDrawer() {
       <div class="history-right">
         ${runningBadgeHtml}
         ${archiveBtnHtml}
-        <button class="icon-del" type="button" title="删除对话" aria-label="删除对话">×</button>
+        <button class="icon-del" type="button" title="移至回收站" aria-label="移至回收站">${TRASH_ICON_SVG}</button>
       </div>
     `;
 
@@ -2572,7 +2784,7 @@ function renderHistoryDrawer() {
 
     item.querySelector('.icon-del').addEventListener('click', async (e) => {
       e.stopPropagation();
-      await deleteThread(thread, { fromArchive: false });
+      await trashThread(thread, true);
     });
 
     els.historyDrawer.appendChild(item);
@@ -2603,7 +2815,10 @@ function renderRunStrip() {
   els.runSourceTag.textContent = firstSource ? 'Antigravity 派发' : '手动发送';
   els.runTurnsChip.textContent = `${thread.totalTurns || 0} 轮`;
   if (els.runArchivedBanner) {
-    els.runArchivedBanner.style.display = thread.isArchived ? 'flex' : 'none';
+    els.runArchivedBanner.style.display = thread.isArchived && !thread.isTrashed ? 'flex' : 'none';
+  }
+  if (els.runTrashedBanner) {
+    els.runTrashedBanner.style.display = thread.isTrashed ? 'flex' : 'none';
   }
 
   const files = thread.modifiedFiles || [];
@@ -4124,11 +4339,44 @@ els.btnOpenArchived?.addEventListener('click', (e) => {
   renderSettingsDrawer();
 });
 
+els.btnOpenTrash?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.settingsView = 'trash';
+  renderSettingsDrawer();
+});
+
 els.btnBackSettings?.addEventListener('click', (e) => {
   e.stopPropagation();
   state.settingsView = 'main';
   renderSettingsDrawer();
   resetSettingsMainScroll();
+});
+
+els.btnBackSettingsTrash?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.settingsView = 'main';
+  state.emptyTrashConfirmUntil = 0;
+  clearTimeout(state.emptyTrashConfirmTimer);
+  state.emptyTrashConfirmTimer = null;
+  renderSettingsDrawer();
+  resetSettingsMainScroll();
+});
+
+els.btnEmptyTrash?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  await emptyTrash();
+});
+
+els.btnRestoreActive?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const thread = getActiveThread();
+  if (thread) await trashThread(thread, false);
+});
+
+els.btnPurgeActive?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const thread = getActiveThread();
+  if (thread) await deleteThread(thread, { fromTrash: true });
 });
 
 els.btnUnarchiveActive?.addEventListener('click', async (e) => {
