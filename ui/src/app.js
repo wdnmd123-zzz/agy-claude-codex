@@ -187,6 +187,8 @@ const state = {
   emptyTrashConfirmTimer: null,
   filesExpanded: false,
   filesExpandedRunId: null,
+  subagentsExpanded: false,
+  subagentsExpandedRunId: null,
   pickingCwd: false,
   waitTimeoutSavePending: false,
   cliStatus: null,
@@ -2903,10 +2905,17 @@ function renderRunSubagentsBar() {
   const completed = entries.filter((e) => e.sub.status === 'completed');
   const failed = entries.filter((e) => e.sub.status === 'failed');
   const ordered = [...running, ...completed, ...failed];
+  const threadKey = thread?.key || state.activeRun?.id || '';
+  if (state.subagentsExpandedRunId !== threadKey) {
+    state.subagentsExpandedRunId = threadKey;
+    state.subagentsExpanded = false;
+  }
+  const hasOverflow = ordered.length > 1;
+  const expanded = state.subagentsExpanded && hasOverflow;
   const activeKey = state.subagentView
     ? `${state.subagentView.runId}:${state.subagentView.subagentId}`
     : '';
-  const sig = `${activeKey}|${ordered
+  const sig = `${activeKey}|${expanded ? 1 : 0}|${ordered
     .map(
       ({ runId, sub: s }) =>
         `${runId}:${s.id}:${s.status}:${s.title || ''}:${s.phase || ''}:${subagentLatestAction(s)}`
@@ -2915,35 +2924,66 @@ function renderRunSubagentsBar() {
   if (bar.dataset.sig === sig && bar.style.display !== 'none') return;
   bar.dataset.sig = sig;
   bar.style.display = 'flex';
-  bar.innerHTML = `
-    <div class="subagents-bar-head">
-      <span class="subagents-bar-summary">🧵 子线程 · ${running.length} 运行中 / 共 ${entries.length}</span>
-    </div>
-    <div class="subagents-bar-chips">
-      ${ordered
-        .map(({ runId, sub: s }) => {
-          const sm = subagentStatusMeta(s);
-          const latest = subagentLatestAction(s);
-          const active =
-            state.subagentView &&
-            state.subagentView.runId === runId &&
-            state.subagentView.subagentId === s.id;
-          const title = s.title || s.agentId || '子线程';
-          return `<button type="button" class="subagent-chip ${sm.cls}${active ? ' active' : ''}" data-run-id="${escapeHtml(runId)}" data-sub-id="${escapeHtml(s.id)}" title="${escapeHtml(title + (latest ? ` · ${latest}` : ''))}">
-            <span class="subagent-chip-status">${sm.icon}</span>
-            <span class="subagent-chip-title">${escapeHtml(title)}</span>
-            ${latest ? `<span class="subagent-chip-action">${escapeHtml(latest)}</span>` : ''}
-          </button>`;
-        })
-        .join('')}
-    </div>
-  `;
+  const renderChip = ({ runId, sub: s }) => {
+    const sm = subagentStatusMeta(s);
+    const latest = subagentLatestAction(s);
+    const active =
+      state.subagentView &&
+      state.subagentView.runId === runId &&
+      state.subagentView.subagentId === s.id;
+    const title = s.title || s.agentId || '子线程';
+    return `<button type="button" class="subagent-chip ${sm.cls}${active ? ' active' : ''}" data-run-id="${escapeHtml(runId)}" data-sub-id="${escapeHtml(s.id)}" title="${escapeHtml(title + (latest ? ` · ${latest}` : ''))}">
+      <span class="subagent-chip-status">${sm.icon}</span>
+      <span class="subagent-chip-title">${escapeHtml(title)}</span>
+      ${latest ? `<span class="subagent-chip-action">${escapeHtml(latest)}</span>` : ''}
+    </button>`;
+  };
+  const fullSummary = `🧵 子线程 · ${running.length} 运行中 / 共 ${ordered.length}`;
+  if (expanded) {
+    bar.innerHTML = `
+      <div class="subagents-bar-head">
+        <span class="subagents-bar-summary">${escapeHtml(fullSummary)}</span>
+        <button type="button" class="run-files-toggle" id="btnToggleSubagents">收起 ▴</button>
+      </div>
+      <div class="subagents-bar-expanded">
+        ${ordered.map(renderChip).join('')}
+      </div>
+    `;
+  } else {
+    const previewEntries = hasOverflow ? ordered.slice(0, 1) : ordered;
+    const hiddenCount = ordered.length - previewEntries.length;
+    const compactLabel =
+      running.length > 0
+        ? `🧵 子线程 (${running.length}/${ordered.length}):`
+        : `🧵 子线程${ordered.length > 1 ? ` (${ordered.length})` : ''}:`;
+    bar.innerHTML = `
+      <div class="subagents-bar-head">
+        <span class="subagents-bar-summary" title="${escapeHtml(fullSummary)}">${escapeHtml(compactLabel)}</span>
+        <div class="subagents-bar-preview">
+          ${previewEntries.map(renderChip).join('')}
+        </div>
+        ${
+          hasOverflow
+            ? `<button type="button" class="run-files-toggle" id="btnToggleSubagents">+${hiddenCount} 展开 ▾</button>`
+            : ''
+        }
+      </div>
+    `;
+  }
   bar.querySelectorAll('[data-sub-id]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       openSubagentView(btn.getAttribute('data-run-id'), btn.getAttribute('data-sub-id'));
     });
   });
+  const toggleBtn = bar.querySelector('#btnToggleSubagents');
+  if (toggleBtn) {
+    toggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.subagentsExpanded = !state.subagentsExpanded;
+      renderRunSubagentsBar();
+    });
+  }
 }
 
 function renderSubagentBar(run, sub) {
@@ -4528,6 +4568,8 @@ async function switchProvider(nextProvider, { focusRunId = null, silent = false 
     state.subagentView = null;
     state.filesExpanded = false;
     state.filesExpandedRunId = null;
+    state.subagentsExpanded = false;
+    state.subagentsExpandedRunId = null;
     if (runId) {
       const payload = await callServer('app_get_state', { selectedRunId: runId });
       applyPayload(payload, { expectedEpoch: epoch });
