@@ -531,7 +531,15 @@ export function readClaudeUserSettings() {
   }
 }
 
-export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistRun, onRevision }) {
+export function createClaudeProvider({
+  pushEvent,
+  bumpRevision,
+  schedulePersistRun,
+  onRevision,
+  notifyWaiters,
+  writeRunStdin,
+  closeRunStdin,
+}) {
   const claudeReportedCache = new Map(); // normalized cwd -> { ts, commands, skills:Set, terminal }
   let lastReportedClaude = null;
   const claudeProbeInflight = new Map();
@@ -794,10 +802,15 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
   function buildArgs({ resolvedCwd, model, effort, ultracode = false, permissionMode, resumeSessionId, attachments = [] }) {
     const args = [
       '-p',
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--verbose',
       '--include-partial-messages',
+      '--permission-prompt-tool',
+      'stdio',
+      '--forward-subagent-text',
       '--permission-mode',
       permissionMode,
     ];
@@ -830,7 +843,11 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
   }
 
   function extractToolSummary(name, input) {
-    if (!input || typeof input !== 'object') return { summary: name, filePath: null };
+    if (!input || typeof input !== 'object') {
+      if (name === 'ListAgents') return { summary: '列出子代理', filePath: null };
+      if (name === 'EnterPlanMode') return { summary: '进入计划模式', filePath: null };
+      return { summary: name, filePath: null };
+    }
     const filePath = input.file_path || input.path || input.notebook_path || null;
     if (name === 'Bash' || name === 'PowerShell') {
       const desc = input.description ? `${input.description} — ` : '';
@@ -845,6 +862,44 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
       const where = input.path ? ` in ${input.path}` : '';
       return { summary: truncateText(`${pat}${where}`, 140), filePath: null };
     }
+    if (name === 'Agent' || name === 'Task') {
+      const type = input.subagent_type || input.agent_type || input.type || '';
+      const desc = input.description || input.title || input.name || '';
+      const prompt = typeof input.prompt === 'string' ? input.prompt.replace(/\s+/g, ' ').trim() : '';
+      const text = desc || prompt;
+      const summary = type && text ? `[${type}] ${text}` : text || type || name;
+      return { summary: truncateText(summary, 140), filePath: null };
+    }
+    if (name === 'Workflow') {
+      const meta = input.meta && typeof input.meta === 'object' ? input.meta : {};
+      const wfName = meta.name || input.name || input.workflow || '';
+      const wfDesc = meta.description || input.description || '';
+      const text = wfName && wfDesc ? `${wfName} — ${wfDesc}` : wfName || wfDesc || 'Workflow';
+      return { summary: truncateText(text, 140), filePath: null };
+    }
+    if (name === 'AskUserQuestion') {
+      const questions = Array.isArray(input.questions) ? input.questions : [];
+      const first = questions[0]?.question || questions[0]?.header || '';
+      const suffix = questions.length > 1 ? ` 等 ${questions.length} 个问题` : '';
+      return { summary: truncateText(`${first}${suffix}` || '等待用户回答', 140), filePath: null };
+    }
+    if (name === 'ExitPlanMode') {
+      const plan = typeof input.plan === 'string' ? input.plan : typeof input.planText === 'string' ? input.planText : '';
+      const firstLine = plan.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+      return { summary: truncateText(firstLine ? `提交计划: ${firstLine}` : '退出计划模式确认', 140), filePath: null };
+    }
+    if (name === 'EnterPlanMode') {
+      return { summary: truncateText(typeof input.reason === 'string' ? input.reason : '进入计划模式', 140), filePath: null };
+    }
+    if (name === 'SendMessage') {
+      const to = input.recipient || input.to || input.agent || input.agentId || '';
+      const msg = typeof input.message === 'string' ? input.message.replace(/\s+/g, ' ').trim() : '';
+      const text = to && msg ? `→ ${to}: ${msg}` : msg || (to ? `→ ${to}` : '发送消息');
+      return { summary: truncateText(text, 140), filePath: null };
+    }
+    if (name === 'ListAgents') {
+      return { summary: '列出子代理', filePath: null };
+    }
     return { summary: truncateText(JSON.stringify(input), 140), filePath: filePath ? String(filePath) : null };
   }
 
@@ -855,6 +910,1189 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
     if (!run.modifiedFiles.includes(resolved)) {
       run.modifiedFiles.push(resolved);
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Subagents (Ultra Agent/Task + Workflow workers) & interactive control
+  // -------------------------------------------------------------------------
+
+  function simpleHash(str) {
+    let h = 5381;
+    const s = String(str || '');
+    for (let i = 0; i < s.length; i++) {
+      h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  function parseTimestamp(value) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+    if (typeof value === 'string' && value.trim()) {
+      const ms = Date.parse(value);
+      if (Number.isFinite(ms) && ms > 0) return ms;
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return null;
+  }
+
+  function ensureRunRuntime(run) {
+    if (!Array.isArray(run.subagents)) run.subagents = [];
+    if (!Array.isArray(run.pendingInteractions)) run.pendingInteractions = [];
+    if (!run._subagentRuntime) {
+      run._subagentRuntime = {
+        streamBlocks: new Map(), // subId -> Map(blockKey -> event)
+        watchers: new Map(), // watcher key -> watcher
+        seen: new Map(), // subId -> Set(dedupe keys)
+      };
+    }
+    return run._subagentRuntime;
+  }
+
+  function getSubSeen(run, subId) {
+    const rt = ensureRunRuntime(run);
+    let set = rt.seen.get(subId);
+    if (!set) {
+      set = new Set();
+      rt.seen.set(subId, set);
+    }
+    return set;
+  }
+
+  function updateSubagent(run, sub, patch) {
+    if (!sub || !patch) return false;
+    let changed = false;
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      if (sub[k] !== v) {
+        sub[k] = v;
+        changed = true;
+      }
+    }
+    if (changed) {
+      bumpRevision(run);
+      schedulePersistRun(run);
+    }
+    return changed;
+  }
+
+  function ensureSubagent(run, init = {}) {
+    ensureRunRuntime(run);
+    const kind = init.kind || 'agent';
+    const agentId = init.agentId || '';
+    const parentToolUseId = init.parentToolUseId || '';
+    const workflowId = init.workflowId || '';
+    let sub = null;
+    if (init.id) sub = run.subagents.find((s) => s.id === init.id) || null;
+    if (!sub && agentId) {
+      sub =
+        run.subagents.find(
+          (s) => s.agentId === agentId && (!workflowId || !s.workflowId || s.workflowId === workflowId)
+        ) || null;
+    }
+    if (!sub && parentToolUseId && kind !== 'workflow') {
+      sub = run.subagents.find((s) => s.parentToolUseId === parentToolUseId && s.kind === kind) || null;
+    }
+    if (!sub && parentToolUseId && kind === 'workflow' && !workflowId) {
+      sub = run.subagents.find((s) => s.parentToolUseId === parentToolUseId && s.kind === 'workflow') || null;
+    }
+    if (!sub) {
+      let id = init.id || '';
+      if (!id) {
+        if (kind === 'workflow') {
+          id = `wf:${workflowId || parentToolUseId || 'run'}:${agentId || Math.random().toString(36).slice(2, 8)}`;
+        } else {
+          id = agentId
+            ? `agent:${agentId}`
+            : `agent:${parentToolUseId || `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`}`;
+        }
+      }
+      const baseId = id;
+      let n = 2;
+      while (run.subagents.some((s) => s.id === id)) id = `${baseId}#${n++}`;
+      sub = {
+        id,
+        kind,
+        parentToolUseId: parentToolUseId || '',
+        workflowId: workflowId || null,
+        workflowName: init.workflowName || '',
+        phase: init.phase || '',
+        agentId: agentId || '',
+        agentType: init.agentType || (kind === 'workflow' ? 'workflow' : 'agent'),
+        title: init.title || '',
+        status: init.status || 'running',
+        liveStatus: init.liveStatus || '',
+        startedAt: init.startedAt || Date.now(),
+        finishedAt: init.finishedAt || null,
+        events: [],
+        resultText: init.resultText || '',
+      };
+      if (init.outputFile) sub.outputFile = init.outputFile;
+      run.subagents.push(sub);
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return sub;
+    }
+
+    const patch = {};
+    if (init.kind === 'workflow' && sub.kind !== 'workflow') patch.kind = 'workflow';
+    if (agentId && !sub.agentId) patch.agentId = agentId;
+    if (parentToolUseId && !sub.parentToolUseId) patch.parentToolUseId = parentToolUseId;
+    if (workflowId && !sub.workflowId) patch.workflowId = workflowId;
+    if (init.workflowName && !sub.workflowName) patch.workflowName = init.workflowName;
+    if (init.phase) patch.phase = init.phase;
+    if (init.agentType && (!sub.agentType || sub.agentType === 'agent' || sub.agentType === 'workflow')) {
+      patch.agentType = init.agentType;
+    }
+    if (init.title && (!sub.title || init.forceTitle)) patch.title = init.title;
+    if (init.outputFile && !sub.outputFile) patch.outputFile = init.outputFile;
+    if (init.liveStatus && init.liveStatus !== sub.liveStatus && (init.forceStatus || !sub.liveStatus)) {
+      patch.liveStatus = init.liveStatus;
+    }
+    if (init.status && init.status !== sub.status && (init.forceStatus || sub.status === 'running')) {
+      patch.status = init.status;
+    }
+    if (init.resultText && init.resultText !== sub.resultText) patch.resultText = init.resultText;
+    if (init.finishedAt && !sub.finishedAt) patch.finishedAt = init.finishedAt;
+    if (init.startedAt && (!sub.startedAt || init.startedAt < sub.startedAt)) {
+      patch.startedAt = init.startedAt;
+    }
+    updateSubagent(run, sub, patch);
+    return sub;
+  }
+
+  function pushSubagentEvent(run, sub, ev) {
+    if (!Array.isArray(sub.events)) sub.events = [];
+    const seq = (sub.events.length ? sub.events[sub.events.length - 1].seq : 0) + 1;
+    const item = { seq, ts: Date.now(), ...ev };
+    sub.events.push(item);
+    bumpRevision(run);
+    schedulePersistRun(run);
+    return item;
+  }
+
+  function subagentBlockDedupeKey(msgId, idx, kind, fallback) {
+    if (msgId && msgId !== 'msg') return `block:${msgId}:${idx}`;
+    return `block:${kind}:${simpleHash(String(fallback || ''))}`;
+  }
+
+  function findSubagentEvent(sub, predicate) {
+    const events = sub.events || [];
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (predicate(events[i])) return events[i];
+    }
+    return null;
+  }
+
+  /**
+   * Ingest a stream-json / transcript object (stream_event, assistant, user)
+   * into a subagent's private event list. Never touches main run.events,
+   * run._streamBlocks, run.numTurns or run.contextUsage.
+   */
+  function ingestSubagentObj(run, sub, obj, sourceTag = '') {
+    if (!obj || !sub) return;
+    const rt = ensureRunRuntime(run);
+    let blocks = rt.streamBlocks.get(sub.id);
+    if (!blocks) {
+      blocks = new Map();
+      rt.streamBlocks.set(sub.id, blocks);
+    }
+    const seen = getSubSeen(run, sub.id);
+
+    if (obj.type === 'stream_event' && obj.event) {
+      const ev = obj.event;
+      const msgId = obj.api_message_id || ev.message?.id || 'msg';
+      if (ev.type === 'message_start') {
+        blocks.clear();
+        updateSubagent(run, sub, { liveStatus: '推理中...' });
+        return;
+      }
+      if (ev.type === 'content_block_start' && ev.content_block) {
+        const idx = ev.index ?? 0;
+        const cb = ev.content_block;
+        const key = `${msgId}:${idx}`;
+        const dedupe = subagentBlockDedupeKey(msgId, idx, cb.type, cb.type === 'tool_use' ? cb.id : cb.text || cb.thinking || '');
+        if (cb.type === 'thinking') {
+          const item = pushSubagentEvent(run, sub, {
+            kind: 'thinking',
+            blockKey: key,
+            text: cb.thinking || '',
+            done: false,
+          });
+          blocks.set(key, item);
+          seen.add(dedupe);
+          updateSubagent(run, sub, { liveStatus: '深度思考中...' });
+        } else if (cb.type === 'text') {
+          const item = pushSubagentEvent(run, sub, {
+            kind: 'text',
+            blockKey: key,
+            text: cb.text || '',
+            done: false,
+          });
+          blocks.set(key, item);
+          seen.add(dedupe);
+          updateSubagent(run, sub, { liveStatus: '输出回复中...' });
+        } else if (cb.type === 'tool_use') {
+          const item = pushSubagentEvent(run, sub, {
+            kind: 'tool_use',
+            blockKey: key,
+            toolUseId: cb.id || key,
+            name: cb.name || 'Tool',
+            summary: '正在生成参数...',
+            inputJson: '',
+            input: null,
+            filePath: null,
+            done: false,
+          });
+          blocks.set(key, item);
+          if (cb.id) seen.add(`tool:${cb.id}`);
+          seen.add(dedupe);
+          updateSubagent(run, sub, { liveStatus: `准备调用 ${cb.name || 'Tool'}...` });
+        }
+        return;
+      }
+      if (ev.type === 'content_block_delta' && ev.delta) {
+        const idx = ev.index ?? 0;
+        const key = `${msgId}:${idx}`;
+        const item = blocks.get(key);
+        if (!item) return;
+        if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
+          item.text += ev.delta.thinking;
+          bumpRevision(run);
+          schedulePersistRun(run);
+        } else if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string') {
+          item.text += ev.delta.text;
+          bumpRevision(run);
+          schedulePersistRun(run);
+        } else if (ev.delta.type === 'input_json_delta' && typeof ev.delta.partial_json === 'string') {
+          item.inputJson = (item.inputJson || '') + ev.delta.partial_json;
+          if (item.inputJson.length < 300) {
+            item.summary = truncateText(item.inputJson.replace(/\s+/g, ' '), 120);
+          }
+          bumpRevision(run);
+        }
+        return;
+      }
+      if (ev.type === 'content_block_stop') {
+        const idx = ev.index ?? 0;
+        const key = `${msgId}:${idx}`;
+        const item = blocks.get(key);
+        if (item) {
+          item.done = true;
+          if (item.kind === 'tool_use' && item.inputJson) {
+            try {
+              const parsed = JSON.parse(item.inputJson);
+              item.input = parsed;
+              const { summary, filePath } = extractToolSummary(item.name, parsed);
+              item.summary = summary;
+              item.filePath = filePath;
+              updateSubagent(run, sub, { liveStatus: `执行 ${item.name}: ${truncateText(summary, 60)}` });
+            } catch {
+              // assistant event reconciles
+            }
+            delete item.inputJson;
+          }
+          bumpRevision(run);
+          schedulePersistRun(run);
+        }
+        return;
+      }
+      return;
+    }
+
+    if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
+      const msgId = obj.message.id || 'msg';
+      obj.message.content.forEach((cb, idx) => {
+        if (!cb || typeof cb !== 'object') return;
+        const key = `${msgId}:${idx}`;
+        const byKey = blocks.get(key);
+        if (cb.type === 'thinking') {
+          const text = cb.thinking || '';
+          if (!text) return;
+          const dedupe = subagentBlockDedupeKey(msgId, idx, 'thinking', text);
+          const existing =
+            byKey?.kind === 'thinking'
+              ? byKey
+              : findSubagentEvent(sub, (e) => e.kind === 'thinking' && e.blockKey === key);
+          if (existing) {
+            if (text.length >= (existing.text || '').length) existing.text = text;
+            existing.done = true;
+            seen.add(dedupe);
+            bumpRevision(run);
+            schedulePersistRun(run);
+            return;
+          }
+          if (seen.has(dedupe) || seen.has(`block:${key}`)) return;
+          seen.add(dedupe);
+          seen.add(`block:${key}`);
+          pushSubagentEvent(run, sub, { kind: 'thinking', blockKey: key, text, done: true });
+          return;
+        }
+        if (cb.type === 'text') {
+          const text = cb.text || '';
+          if (!text) return;
+          const dedupe = subagentBlockDedupeKey(msgId, idx, 'text', text);
+          const existing =
+            byKey?.kind === 'text'
+              ? byKey
+              : findSubagentEvent(sub, (e) => e.kind === 'text' && e.blockKey === key);
+          if (existing) {
+            if (text.length >= (existing.text || '').length) existing.text = text;
+            existing.done = true;
+            seen.add(dedupe);
+            bumpRevision(run);
+            schedulePersistRun(run);
+          } else {
+            if (seen.has(dedupe) || seen.has(`block:${key}`)) {
+              // fall through to resultText update only
+            } else {
+              seen.add(dedupe);
+              seen.add(`block:${key}`);
+              pushSubagentEvent(run, sub, { kind: 'text', blockKey: key, text, done: true });
+            }
+          }
+          if (text.trim()) updateSubagent(run, sub, { resultText: truncateText(text, 4000) });
+          return;
+        }
+        if (cb.type === 'tool_use') {
+          const { summary, filePath } = extractToolSummary(cb.name, cb.input);
+          const toolKey = cb.id ? `tool:${cb.id}` : subagentBlockDedupeKey(msgId, idx, 'tool_use', JSON.stringify(cb.input || {}));
+          const existing =
+            (cb.id && findSubagentEvent(sub, (e) => e.kind === 'tool_use' && e.toolUseId === cb.id)) ||
+            (byKey?.kind === 'tool_use' ? byKey : null) ||
+            findSubagentEvent(sub, (e) => e.kind === 'tool_use' && e.blockKey === key);
+          if (existing) {
+            let changed = false;
+            if (cb.id && existing.toolUseId !== cb.id) {
+              existing.toolUseId = cb.id;
+              changed = true;
+            }
+            if (cb.name && existing.name !== cb.name) {
+              existing.name = cb.name;
+              changed = true;
+            }
+            if (cb.input && existing.input !== cb.input) {
+              existing.input = cb.input;
+              changed = true;
+            }
+            if (summary !== existing.summary) {
+              existing.summary = summary;
+              changed = true;
+            }
+            if (filePath !== existing.filePath) {
+              existing.filePath = filePath;
+              changed = true;
+            }
+            if (!existing.done) {
+              existing.done = true;
+              changed = true;
+            }
+            if (existing.inputJson) {
+              delete existing.inputJson;
+              changed = true;
+            }
+            seen.add(toolKey);
+            if (changed) {
+              bumpRevision(run);
+              schedulePersistRun(run);
+            }
+          } else if (!seen.has(toolKey)) {
+            seen.add(toolKey);
+            pushSubagentEvent(run, sub, {
+              kind: 'tool_use',
+              blockKey: key,
+              toolUseId: cb.id || key,
+              name: cb.name || 'Tool',
+              input: cb.input,
+              summary,
+              filePath,
+              done: true,
+            });
+          }
+          updateSubagent(run, sub, { liveStatus: `执行 ${cb.name || 'Tool'}: ${truncateText(summary, 60)}` });
+          return;
+        }
+      });
+      return;
+    }
+
+    if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
+      for (const cb of obj.message.content) {
+        if (!cb || typeof cb !== 'object') continue;
+        if (cb.type === 'tool_result') {
+          const out = extractToolResultText(cb.content);
+          const toolUseId = cb.tool_use_id || '';
+          const dedupe = `tool_result:${toolUseId || simpleHash(out)}`;
+          if (seen.has(dedupe)) continue;
+          seen.add(dedupe);
+          pushSubagentEvent(run, sub, {
+            kind: 'tool_result',
+            toolUseId,
+            isError: Boolean(cb.is_error),
+            output: truncateText(out, 4000),
+          });
+          updateSubagent(run, sub, { liveStatus: '已获取工具结果，继续推理...' });
+        }
+      }
+      return;
+    }
+  }
+
+  function extractToolResultText(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+      return content
+        .map((p) => (typeof p === 'string' ? p : p?.text || JSON.stringify(p)))
+        .join('\n');
+    }
+    if (content != null) return JSON.stringify(content);
+    return '';
+  }
+
+  function handleSubagentStreamLine(run, obj) {
+    const agentId = obj.agent_id || obj.agentId || '';
+    let sub = null;
+    if (agentId) sub = run.subagents.find((s) => s.agentId === agentId) || null;
+    if (!sub && obj.parent_tool_use_id) {
+      sub =
+        run.subagents.find(
+          (s) => s.parentToolUseId === obj.parent_tool_use_id && s.kind === 'agent'
+        ) || null;
+    }
+    if (!sub) {
+      sub = ensureSubagent(run, {
+        kind: 'agent',
+        parentToolUseId: obj.parent_tool_use_id || '',
+        agentId: agentId || '',
+        title: '',
+        liveStatus: '子线程运行中...',
+      });
+    } else if (agentId && !sub.agentId) {
+      updateSubagent(run, sub, { agentId });
+    }
+    ingestSubagentObj(run, sub, obj, 'stdout');
+  }
+
+  // ----- Incremental file reading helper (byte-offset based) -----
+
+  function readIncrementalLines(filePath, state, maxBytes = 4 * 1024 * 1024) {
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      return null;
+    }
+    if (!stat.isFile() || stat.size <= state.offset) return [];
+    const start = state.offset;
+    const len = Math.min(stat.size - start, maxBytes);
+    let fd;
+    try {
+      fd = fs.openSync(filePath, 'r');
+      const buf = Buffer.alloc(len);
+      const bytesRead = fs.readSync(fd, buf, 0, len, start);
+      if (bytesRead <= 0) return [];
+      const text = buf.subarray(0, bytesRead).toString('utf8');
+      const lastNl = text.lastIndexOf('\n');
+      if (lastNl < 0) return [];
+      const complete = text.slice(0, lastNl + 1);
+      state.offset = start + Buffer.byteLength(complete, 'utf8');
+      return complete
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+    } catch {
+      return null;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  function locateAgentTranscriptFiles(run, agentId, outputFile) {
+    const result = { jsonlPath: '', metaPath: '' };
+    if (outputFile && fs.existsSync(outputFile)) {
+      result.jsonlPath = outputFile;
+      const dir = path.dirname(outputFile);
+      const base = path.basename(outputFile);
+      if (base.endsWith('.jsonl')) {
+        const metaCandidate = path.join(dir, base.replace(/\.jsonl$/i, '.meta.json'));
+        if (fs.existsSync(metaCandidate)) result.metaPath = metaCandidate;
+      }
+      if (agentId) {
+        const metaCandidate2 = path.join(dir, `agent-${agentId}.meta.json`);
+        if (!result.metaPath && fs.existsSync(metaCandidate2)) result.metaPath = metaCandidate2;
+      }
+    }
+    if (!agentId || (result.jsonlPath && result.metaPath)) return result;
+
+    const projectsRoot = path.join(os.homedir(), '.claude', 'projects');
+    if (!fs.existsSync(projectsRoot)) return result;
+
+    const checkSubagentsDir = (dir) => {
+      try {
+        const jsonl = path.join(dir, `agent-${agentId}.jsonl`);
+        const meta = path.join(dir, `agent-${agentId}.meta.json`);
+        if (!result.jsonlPath && fs.existsSync(jsonl)) result.jsonlPath = jsonl;
+        if (!result.metaPath && fs.existsSync(meta)) result.metaPath = meta;
+      } catch {
+        // ignore
+      }
+    };
+
+    // Fast path: project folder derived from cwd.
+    if (run?.cwd) {
+      const encoded = String(run.cwd).replace(/[^A-Za-z0-9]/g, '-');
+      const projectDir = path.join(projectsRoot, encoded);
+      checkSubagentsDir(path.join(projectDir, 'subagents'));
+      try {
+        if (fs.existsSync(projectDir)) {
+          for (const ent of fs.readdirSync(projectDir, { withFileTypes: true })) {
+            if (ent.isDirectory()) checkSubagentsDir(path.join(projectDir, ent.name, 'subagents'));
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (result.jsonlPath && result.metaPath) return result;
+
+    // Bounded recursive scan as fallback.
+    const scanDir = (dir, depth) => {
+      if (depth < 0 || (result.jsonlPath && result.metaPath)) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (result.jsonlPath && result.metaPath) return;
+        if (!ent.isDirectory()) continue;
+        const full = path.join(dir, ent.name);
+        if (ent.name === 'subagents') {
+          checkSubagentsDir(full);
+          continue;
+        }
+        if (depth > 0) scanDir(full, depth - 1);
+      }
+    };
+    scanDir(projectsRoot, 3);
+    return result;
+  }
+
+  function applyAgentMeta(run, sub, meta) {
+    if (!meta || typeof meta !== 'object') return;
+    const title =
+      meta.label || meta.title || meta.name || meta.description || meta.agentName || '';
+    const agentType = meta.agentType || meta.agent_type || meta.subagent_type || meta.type || '';
+    const phase = meta.phase || meta.stage || '';
+    const patch = {};
+    if (title && (!sub.title || sub.title === sub.agentId || sub.title !== title)) {
+      patch.title = truncateText(String(title), 140);
+    }
+    if (agentType && (!sub.agentType || sub.agentType === 'agent' || sub.agentType === 'workflow')) {
+      patch.agentType = String(agentType);
+    }
+    if (phase) patch.phase = String(phase);
+    if (meta.agentId && !sub.agentId) patch.agentId = String(meta.agentId);
+    updateSubagent(run, sub, patch);
+  }
+
+  function pollAgentFileWatcher(run, watcher) {
+    if (watcher.stopped) return;
+    const sub = run.subagents.find((s) => s.id === watcher.subId);
+    if (!sub) return;
+    if (!watcher.jsonlPath || !watcher.metaPath) {
+      if (watcher.agentId && (watcher.pollCount <= 1 || watcher.pollCount % 5 === 0)) {
+        const located = locateAgentTranscriptFiles(run, watcher.agentId, watcher.outputFile);
+        if (located.jsonlPath && !watcher.jsonlPath) watcher.jsonlPath = located.jsonlPath;
+        if (located.metaPath && !watcher.metaPath) watcher.metaPath = located.metaPath;
+      }
+    }
+    if (watcher.metaPath) {
+      try {
+        const raw = fs.readFileSync(watcher.metaPath, 'utf8');
+        if (raw !== watcher.lastMetaRaw) {
+          watcher.lastMetaRaw = raw;
+          const meta = JSON.parse(raw);
+          applyAgentMeta(run, sub, meta);
+        }
+      } catch {
+        // meta may be transiently incomplete
+      }
+    }
+    if (!watcher.jsonlPath) return;
+    const lines = readIncrementalLines(watcher.jsonlPath, watcher.jsonlState);
+    if (!lines || !lines.length) return;
+    for (const line of lines) {
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        // Plain-text output file fallback.
+        if (line.trim()) {
+          watcher.rawText = watcher.rawText ? `${watcher.rawText}\n${line}` : line;
+          if (!sub.events.some((e) => e.kind === 'text' || e.kind === 'tool_use')) {
+            updateSubagent(run, sub, { resultText: truncateText(watcher.rawText, 4000) });
+          }
+        }
+        continue;
+      }
+      ingestSubagentObj(run, sub, obj, 'agent-file');
+    }
+  }
+
+  function startAgentFileWatcher(run, sub, { outputFile = '', agentId = '' } = {}) {
+    const rt = ensureRunRuntime(run);
+    const aid = agentId || sub.agentId || '';
+    const key = `agent-file:${sub.id}`;
+    if (rt.watchers.has(key)) return;
+    const located = locateAgentTranscriptFiles(run, aid, outputFile || sub.outputFile || '');
+    const watcher = {
+      key,
+      type: 'agent-file',
+      subId: sub.id,
+      agentId: aid,
+      outputFile: outputFile || sub.outputFile || '',
+      jsonlPath: located.jsonlPath || '',
+      metaPath: located.metaPath || '',
+      jsonlState: { offset: 0 },
+      lastMetaRaw: '',
+      rawText: '',
+      timer: null,
+      stopped: false,
+      pollCount: 0,
+    };
+    rt.watchers.set(key, watcher);
+    const poll = () => {
+      if (watcher.stopped) return;
+      watcher.pollCount += 1;
+      try {
+        pollAgentFileWatcher(run, watcher);
+      } catch {
+        // never let a watcher crash the run
+      }
+    };
+    poll();
+    watcher.timer = setInterval(poll, 700);
+    watcher.timer.unref?.();
+  }
+
+  // ----- Workflow transcript directory watcher -----
+
+  function ensureWorkflowWorker(run, watcher, agentId, init = {}) {
+    let sub =
+      run.subagents.find((s) => s.agentId === agentId && s.kind === 'workflow') ||
+      run.subagents.find((s) => s.agentId === agentId) ||
+      run.subagents.find(
+        (s) => s.id === `wf:${watcher.workflowId || watcher.parentToolUseId || 'run'}:${agentId}`
+      );
+    if (sub) {
+      const patch = {};
+      if (sub.kind !== 'workflow') patch.kind = 'workflow';
+      if (!sub.workflowId && watcher.workflowId) patch.workflowId = watcher.workflowId;
+      if (!sub.workflowName && watcher.workflowName) patch.workflowName = watcher.workflowName;
+      if (!sub.parentToolUseId && watcher.parentToolUseId) patch.parentToolUseId = watcher.parentToolUseId;
+      if (!sub.agentId) patch.agentId = agentId;
+      if (!sub.agentType || sub.agentType === 'agent') patch.agentType = 'workflow';
+      if (init.label && (!sub.title || sub.title === agentId)) patch.title = truncateText(init.label, 140);
+      if (init.phase) patch.phase = init.phase;
+      if (init.status && init.status !== 'running' && init.status !== sub.status) patch.status = init.status;
+      if (init.liveStatus && init.liveStatus !== sub.liveStatus) patch.liveStatus = init.liveStatus;
+      if (init.resultText && init.resultText !== sub.resultText) patch.resultText = init.resultText;
+      if (init.finishedAt && !sub.finishedAt) patch.finishedAt = init.finishedAt;
+      updateSubagent(run, sub, patch);
+      return sub;
+    }
+    return ensureSubagent(run, {
+      kind: 'workflow',
+      id: `wf:${watcher.workflowId || watcher.parentToolUseId || 'run'}:${agentId}`,
+      agentId,
+      workflowId: watcher.workflowId,
+      workflowName: watcher.workflowName,
+      parentToolUseId: watcher.parentToolUseId,
+      agentType: 'workflow',
+      title: init.label ? truncateText(init.label, 140) : agentId,
+      phase: init.phase || '',
+      status: init.status || 'running',
+      liveStatus: init.liveStatus || '运行中...',
+      resultText: init.resultText || '',
+      finishedAt: init.finishedAt || null,
+    });
+  }
+
+  function pollWorkflowWatcher(run, watcher) {
+    if (watcher.stopped) return;
+    const dir = watcher.transcriptDir;
+    if (!dir) return;
+    const journalPath = path.join(dir, 'journal.jsonl');
+    if (fs.existsSync(journalPath)) {
+      const lines = readIncrementalLines(journalPath, watcher.journalState);
+      if (lines && lines.length) {
+        for (const line of lines) {
+          let entry;
+          try {
+            entry = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          const type = String(entry.type || entry.event || '').toLowerCase();
+          const agentId = String(entry.agentId || entry.agent_id || entry.id || '').trim();
+          if (!agentId) continue;
+          const label = entry.label || entry.title || entry.name || '';
+          const phase = entry.phase || entry.stage || '';
+          const ts = parseTimestamp(entry.ts ?? entry.timestamp ?? entry.time);
+          const sub = ensureWorkflowWorker(run, watcher, agentId, {
+            label,
+            phase,
+            status:
+              type === 'completed'
+                ? 'completed'
+                : type === 'failed'
+                ? 'failed'
+                : 'running',
+            liveStatus:
+              type === 'completed'
+                ? '已完成'
+                : type === 'failed'
+                ? entry.error || '执行失败'
+                : label || '运行中...',
+            resultText: entry.result || entry.summary || entry.error || '',
+            finishedAt: type === 'completed' || type === 'failed' ? ts || Date.now() : null,
+          });
+          if (type === 'started') {
+            updateSubagent(run, sub, {
+              status: 'running',
+              liveStatus: label || '运行中...',
+              ...(ts ? { startedAt: sub.startedAt || ts } : {}),
+            });
+          } else if (type === 'completed') {
+            updateSubagent(run, sub, {
+              status: 'completed',
+              finishedAt: sub.finishedAt || ts || Date.now(),
+              liveStatus: '已完成',
+              ...(entry.result || entry.summary
+                ? { resultText: truncateText(entry.result || entry.summary, 4000) }
+                : {}),
+            });
+          } else if (type === 'failed') {
+            updateSubagent(run, sub, {
+              status: 'failed',
+              finishedAt: sub.finishedAt || ts || Date.now(),
+              liveStatus: entry.error || '执行失败',
+              ...(entry.error || entry.result
+                ? { resultText: truncateText(entry.error || entry.result, 4000) }
+                : {}),
+            });
+          }
+        }
+      }
+    }
+
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      const name = ent.name;
+      if (/^agent-.+\.meta\.json$/i.test(name)) {
+        const agentId = name.replace(/^agent-/i, '').replace(/\.meta\.json$/i, '');
+        const full = path.join(dir, name);
+        let meta;
+        try {
+          meta = JSON.parse(fs.readFileSync(full, 'utf8'));
+        } catch {
+          continue;
+        }
+        const sub = ensureWorkflowWorker(run, watcher, agentId, {});
+        applyAgentMeta(run, sub, meta);
+      } else if (/^agent-.+\.jsonl$/i.test(name)) {
+        const agentId = name.replace(/^agent-/i, '').replace(/\.jsonl$/i, '');
+        const full = path.join(dir, name);
+        const sub = ensureWorkflowWorker(run, watcher, agentId, {});
+        let fstate = watcher.files.get(name);
+        if (!fstate) {
+          fstate = { offset: 0 };
+          watcher.files.set(name, fstate);
+        }
+        const lines = readIncrementalLines(full, fstate);
+        if (!lines || !lines.length) continue;
+        for (const line of lines) {
+          let obj;
+          try {
+            obj = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          ingestSubagentObj(run, sub, obj, `workflow:${agentId}`);
+        }
+      }
+    }
+  }
+
+  function startWorkflowWatcher(run, { transcriptDir, workflowId, parentToolUseId, workflowName }) {
+    const rt = ensureRunRuntime(run);
+    const key = `workflow:${transcriptDir || workflowId || parentToolUseId}`;
+    if (rt.watchers.has(key)) return;
+    const watcher = {
+      key,
+      type: 'workflow',
+      transcriptDir,
+      workflowId: workflowId || '',
+      parentToolUseId: parentToolUseId || '',
+      workflowName: workflowName || '',
+      journalState: { offset: 0 },
+      files: new Map(),
+      timer: null,
+      stopped: false,
+      pollCount: 0,
+    };
+    rt.watchers.set(key, watcher);
+    const poll = () => {
+      if (watcher.stopped) return;
+      watcher.pollCount += 1;
+      try {
+        pollWorkflowWatcher(run, watcher);
+      } catch {
+        // never let a watcher crash the run
+      }
+    };
+    poll();
+    watcher.timer = setInterval(poll, 700);
+    watcher.timer.unref?.();
+  }
+
+  // ----- Main-thread tool_use / tool_result side effects -----
+
+  function findMainToolUseEvent(run, toolUseId) {
+    if (!toolUseId) return null;
+    for (let i = run.events.length - 1; i >= 0; i--) {
+      const e = run.events[i];
+      if (e.kind === 'tool_use' && e.toolUseId === toolUseId) return e;
+    }
+    return null;
+  }
+
+  function onMainToolUse(run, ev, input) {
+    if (!ev) return;
+    const name = ev.name;
+    const inp = input && typeof input === 'object' ? input : {};
+    if (name === 'Agent' || name === 'Task') {
+      const title =
+        inp.description || inp.title || inp.name || inp.subagent_type || '子线程';
+      const sub = ensureSubagent(run, {
+        kind: 'agent',
+        parentToolUseId: ev.toolUseId || '',
+        agentType: inp.subagent_type || inp.agent_type || inp.type || 'agent',
+        title: truncateText(String(title), 140),
+        liveStatus: '正在启动子线程...',
+        status: 'running',
+      });
+      if (sub && ev.subagentId !== sub.id) {
+        ev.subagentId = sub.id;
+        bumpRevision(run);
+        schedulePersistRun(run);
+      }
+    } else if (name === 'Workflow') {
+      const meta = inp.meta && typeof inp.meta === 'object' ? inp.meta : {};
+      const wfName = meta.name || inp.name || inp.workflow || '';
+      if (wfName && ev.workflowName !== wfName) {
+        ev.workflowName = wfName;
+        bumpRevision(run);
+        schedulePersistRun(run);
+      }
+    }
+  }
+
+  function maybeHandleTaskNotification(run, text) {
+    if (!text || typeof text !== 'string' || !text.includes('<task-notification')) return;
+    const pick = (tag) => {
+      const re = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i');
+      const m = text.match(re);
+      return m ? m[1].trim() : '';
+    };
+    const taskId = pick('task-id') || pick('task_id') || pick('agent-id') || pick('agentId');
+    const toolUseId = pick('tool-use-id') || pick('tool_use_id');
+    const statusRaw = pick('status').toLowerCase();
+    const summary = pick('summary');
+    const result = pick('result') || pick('output');
+    const outputFile = pick('output-file') || pick('output_file');
+    let sub = null;
+    if (taskId) sub = run.subagents.find((s) => s.agentId === taskId) || null;
+    if (!sub && toolUseId) sub = run.subagents.find((s) => s.parentToolUseId === toolUseId) || null;
+    if (!sub && outputFile) {
+      sub = run.subagents.find((s) => s.outputFile && s.outputFile === outputFile) || null;
+    }
+    if (!sub) return;
+    const patch = {};
+    if (taskId && !sub.agentId) patch.agentId = taskId;
+    if (outputFile && !sub.outputFile) patch.outputFile = outputFile;
+    const completed = /complet|success|done|finish/.test(statusRaw);
+    const failed = /fail|error|cancel|stop|kill/.test(statusRaw);
+    if (completed || failed) {
+      patch.status = failed ? 'failed' : 'completed';
+      patch.finishedAt = sub.finishedAt || Date.now();
+      patch.liveStatus = failed ? summary || '执行失败' : '已完成';
+    }
+    const rawResult = result || summary;
+    if (rawResult) {
+      const cleanedResult = rawResult
+        .replace(/<tools-used-before-summary>[\s\S]*?<\/tools-used-before-summary>/gi, '')
+        .replace(/^[\s\r\n]*\[Subagent hand-back\][^\n]*(?:\r?\n)?/i, '')
+        .trim();
+      patch.resultText = truncateText(cleanedResult || rawResult, 4000);
+    }
+    updateSubagent(run, sub, patch);
+    if (outputFile && sub.status === 'running') {
+      startAgentFileWatcher(run, sub, { outputFile, agentId: sub.agentId || taskId });
+    }
+  }
+
+  function handleMainToolResult(run, cb, out) {
+    ensureRunRuntime(run);
+    const toolUseId = cb.tool_use_id || '';
+    const ev = findMainToolUseEvent(run, toolUseId);
+    const toolName = ev?.name || '';
+
+    if (out && typeof out === 'string' && out.includes('<task-notification')) {
+      maybeHandleTaskNotification(run, out);
+    }
+
+    const isAgentCall =
+      toolName === 'Agent' ||
+      toolName === 'Task' ||
+      run.subagents.some((s) => s.parentToolUseId === toolUseId && s.kind === 'agent');
+    if (isAgentCall) {
+      let sub =
+        run.subagents.find((s) => s.parentToolUseId === toolUseId && s.kind === 'agent') ||
+        run.subagents.find((s) => s.parentToolUseId === toolUseId);
+      if (!sub) {
+        sub = ensureSubagent(run, {
+          kind: 'agent',
+          parentToolUseId: toolUseId,
+          title: truncateText(
+            String(ev?.input?.description || ev?.input?.subagent_type || '子线程'),
+            140
+          ),
+          agentType: ev?.input?.subagent_type || 'agent',
+        });
+      }
+      const agentIdMatch = out.match(/agentId:\s*([A-Za-z0-9._:-]+)/i);
+      const outputFileMatch = out.match(/output_file:\s*([^\r\n]+)/i);
+      const isAsyncLaunch =
+        /Async agent launched successfully/i.test(out) || Boolean(agentIdMatch && outputFileMatch);
+      if (isAsyncLaunch) {
+        const agentId = agentIdMatch ? agentIdMatch[1].trim() : '';
+        const outputFile = outputFileMatch
+          ? outputFileMatch[1].trim().replace(/^["']+|["']+$/g, '')
+          : '';
+        const patch = { status: 'running', liveStatus: '后台子线程运行中...' };
+        if (agentId) patch.agentId = agentId;
+        if (outputFile) patch.outputFile = outputFile;
+        updateSubagent(run, sub, patch);
+        startAgentFileWatcher(run, sub, { outputFile, agentId });
+      } else {
+        updateSubagent(run, sub, {
+          status: cb.is_error ? 'failed' : 'completed',
+          finishedAt: sub.finishedAt || Date.now(),
+          resultText: truncateText(out, 4000),
+          liveStatus: cb.is_error ? '执行失败' : '已完成',
+        });
+      }
+      return;
+    }
+
+    const isWorkflowCall =
+      toolName === 'Workflow' ||
+      /Run ID:\s*\S+/i.test(out) ||
+      /Transcript dir:\s*/i.test(out);
+    if (isWorkflowCall) {
+      const runIdMatch = out.match(/Run ID:\s*([A-Za-z0-9._:-]+)/i);
+      const dirMatch = out.match(/Transcript dir:\s*([^\r\n]+)/i);
+      if (runIdMatch || dirMatch) {
+        const workflowId = runIdMatch ? runIdMatch[1].trim() : '';
+        const transcriptDir = dirMatch
+          ? dirMatch[1].trim().replace(/^["']+|["']+$/g, '')
+          : '';
+        const meta = ev?.input?.meta && typeof ev.input.meta === 'object' ? ev.input.meta : {};
+        const workflowName =
+          meta.name || meta.description || ev?.input?.name || workflowId || 'Workflow';
+        if (ev) {
+          const patch = {};
+          if (workflowId) patch.workflowId = workflowId;
+          if (workflowName && ev.workflowName !== workflowName) patch.workflowName = workflowName;
+          if (transcriptDir) patch.workflowTranscriptDir = transcriptDir;
+          if (Object.keys(patch).length) {
+            Object.assign(ev, patch);
+            bumpRevision(run);
+            schedulePersistRun(run);
+          }
+        }
+        if (transcriptDir) {
+          startWorkflowWatcher(run, {
+            transcriptDir,
+            workflowId,
+            parentToolUseId: toolUseId,
+            workflowName,
+          });
+        }
+      }
+    }
+  }
+
+  // ----- Interactive control requests -----
+
+  function handleControlRequest(run, obj) {
+    ensureRunRuntime(run);
+    const req = obj.request && typeof obj.request === 'object' ? obj.request : {};
+    if (req.subtype !== 'can_use_tool') return;
+    const requestId = String(obj.request_id || req.request_id || `req_${Date.now()}`);
+    if (run.pendingInteractions.some((p) => p.requestId === requestId)) return;
+    const toolName = String(req.tool_name || req.toolName || '');
+    const kind =
+      toolName === 'AskUserQuestion'
+        ? 'question'
+        : toolName === 'ExitPlanMode'
+        ? 'plan_exit'
+        : 'permission';
+    const interaction = {
+      requestId,
+      kind,
+      toolName,
+      displayName: req.display_name || req.displayName || toolName,
+      toolUseId: req.tool_use_id || req.toolUseId || '',
+      parentToolUseId: req.parent_tool_use_id || obj.parent_tool_use_id || '',
+      input: req.input && typeof req.input === 'object' ? req.input : {},
+      decisionReason: req.decision_reason || req.decisionReason || '',
+      blockedPath: req.blocked_path || req.blockedPath || '',
+      createdAt: Date.now(),
+    };
+    run.pendingInteractions.push(interaction);
+    if (kind === 'question') {
+      run.liveStatus = '等待用户回答问题...';
+    } else if (kind === 'plan_exit') {
+      run.liveStatus = '等待确认退出计划模式...';
+    } else {
+      run.liveStatus = `等待权限确认: ${interaction.displayName || toolName || 'Tool'}`;
+    }
+    bumpRevision(run);
+    schedulePersistRun(run);
+    notifyWaiters?.(run.id);
+  }
+
+  function handleControlCancel(run, obj) {
+    ensureRunRuntime(run);
+    const requestId = String(obj.request_id || obj.requestId || '');
+    if (!requestId) return;
+    const idx = run.pendingInteractions.findIndex((p) => p.requestId === requestId);
+    if (idx < 0) return;
+    run.pendingInteractions.splice(idx, 1);
+    if (run.pendingInteractions.length) {
+      run.liveStatus = '等待用户交互...';
+    } else if (run.status === 'running') {
+      run.liveStatus = '交互已取消，继续执行...';
+    }
+    bumpRevision(run);
+    schedulePersistRun(run);
+    notifyWaiters?.(run.id);
+  }
+
+  function formatStdinMessage(prompt) {
+    return (
+      JSON.stringify({
+        type: 'user',
+        message: { role: 'user', content: String(prompt ?? '') },
+      }) + '\n'
+    );
+  }
+
+  function buildControlResponse(interaction, decision = {}) {
+    const requestId = interaction?.requestId || decision?.requestId || '';
+    const action = decision?.action === 'deny' ? 'deny' : 'allow';
+    let response;
+    if (action === 'deny') {
+      response = {
+        behavior: 'deny',
+        message:
+          typeof decision.message === 'string' && decision.message.trim()
+            ? decision.message.trim()
+            : 'User denied',
+      };
+    } else {
+      const original =
+        interaction?.input && typeof interaction.input === 'object' ? interaction.input : {};
+      const override =
+        decision.updatedInput && typeof decision.updatedInput === 'object'
+          ? decision.updatedInput
+          : null;
+      let updatedInput = override ? { ...original, ...override } : { ...original };
+      if (decision.answers && typeof decision.answers === 'object') {
+        updatedInput = { ...updatedInput, answers: decision.answers };
+      }
+      response = { behavior: 'allow', updatedInput };
+    }
+    return (
+      JSON.stringify({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: requestId,
+          response,
+        },
+      }) + '\n'
+    );
+  }
+
+  function cleanupRunWatchers(run, { flush = false } = {}) {
+    if (!run) return;
+    const rt = run._subagentRuntime;
+    if (rt) {
+      for (const watcher of Array.from(rt.watchers.values())) {
+        if (flush && !watcher.stopped) {
+          try {
+            if (watcher.type === 'agent-file') pollAgentFileWatcher(run, watcher);
+            else if (watcher.type === 'workflow') pollWorkflowWatcher(run, watcher);
+          } catch {
+            // ignore flush errors
+          }
+        }
+        watcher.stopped = true;
+        if (watcher.timer) {
+          clearInterval(watcher.timer);
+          clearTimeout(watcher.timer);
+          watcher.timer = null;
+        }
+      }
+      rt.watchers.clear();
+      rt.streamBlocks.clear();
+      rt.seen.clear();
+    }
+    if (Array.isArray(run.pendingInteractions)) {
+      run.pendingInteractions = [];
+    }
+    if (Array.isArray(run.subagents)) {
+      const now = Date.now();
+      for (const sub of run.subagents) {
+        if (sub.status === 'running') {
+          sub.status = run.status === 'completed' ? 'completed' : 'failed';
+          sub.finishedAt = sub.finishedAt || now;
+          sub.liveStatus = sub.status === 'completed' ? '已完成' : '已结束';
+        }
+        for (const ev of sub.events || []) {
+          if (ev.done === false) ev.done = true;
+        }
+      }
+    }
+    bumpRevision(run);
+    schedulePersistRun(run);
   }
 
   function handleStreamLine(run, line) {
@@ -872,8 +2110,95 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
       bumpRevision(run);
     }
 
+    ensureRunRuntime(run);
+
+    // 0. Interactive control protocol (AskUserQuestion / permission / ExitPlanMode)
+    if (obj.type === 'control_request') {
+      handleControlRequest(run, obj);
+      return;
+    }
+    if (obj.type === 'control_cancel_request') {
+      handleControlCancel(run, obj);
+      return;
+    }
+
+    // 0b. Subagent-forwarded events must never pollute the main timeline/usage.
+    if (
+      obj.parent_tool_use_id &&
+      (obj.type === 'stream_event' || obj.type === 'assistant' || obj.type === 'user')
+    ) {
+      handleSubagentStreamLine(run, obj);
+      return;
+    }
+
     // 1. System events
     if (obj.type === 'system') {
+      if (obj.subtype === 'task_started') {
+        const agentId = obj.task_id || obj.agent_id || obj.agentId || '';
+        const toolUseId = obj.tool_use_id || obj.parent_tool_use_id || '';
+        const sub = ensureSubagent(run, {
+          kind: 'agent',
+          parentToolUseId: toolUseId,
+          agentId,
+          agentType: obj.task_type || obj.agent_type || 'agent',
+          title: truncateText(String(obj.description || obj.title || ''), 140),
+          liveStatus: obj.description || '子线程运行中...',
+          status: 'running',
+          startedAt: parseTimestamp(obj.ts ?? obj.timestamp) || Date.now(),
+        });
+        if (sub && obj.output_file && !sub.outputFile) {
+          updateSubagent(run, sub, { outputFile: obj.output_file });
+        }
+        return;
+      }
+      if (obj.subtype === 'task_progress') {
+        const agentId = obj.task_id || obj.agent_id || obj.agentId || '';
+        const toolUseId = obj.tool_use_id || '';
+        const sub =
+          (agentId && run.subagents.find((s) => s.agentId === agentId)) ||
+          (toolUseId && run.subagents.find((s) => s.parentToolUseId === toolUseId)) ||
+          null;
+        if (sub) {
+          const live =
+            obj.description || obj.summary || obj.message || obj.last_tool || obj.liveStatus || '';
+          if (live) updateSubagent(run, sub, { liveStatus: truncateText(String(live), 160) });
+          if (obj.description && (!sub.title || sub.title === sub.agentId)) {
+            updateSubagent(run, sub, { title: truncateText(String(obj.description), 140) });
+          }
+        }
+        return;
+      }
+      if (obj.subtype === 'task_notification') {
+        const agentId = obj.task_id || obj.agent_id || obj.agentId || '';
+        const toolUseId = obj.tool_use_id || '';
+        const sub =
+          (agentId && run.subagents.find((s) => s.agentId === agentId)) ||
+          (toolUseId && run.subagents.find((s) => s.parentToolUseId === toolUseId)) ||
+          null;
+        if (sub) {
+          const statusRaw = String(obj.status || '').toLowerCase();
+          const completed = /complet|success|done|finish/.test(statusRaw);
+          const failed = /fail|error|cancel|stop|kill/.test(statusRaw);
+          const patch = {};
+          if (agentId && !sub.agentId) patch.agentId = agentId;
+          if (completed || failed) {
+            patch.status = failed ? 'failed' : 'completed';
+            patch.finishedAt = sub.finishedAt || Date.now();
+            patch.liveStatus = failed ? obj.summary || '执行失败' : '已完成';
+          }
+          const resultText = obj.summary || obj.result || obj.output || '';
+          if (resultText) patch.resultText = truncateText(String(resultText), 4000);
+          if (obj.output_file && !sub.outputFile) patch.outputFile = obj.output_file;
+          updateSubagent(run, sub, patch);
+          if (obj.output_file && sub.status === 'running') {
+            startAgentFileWatcher(run, sub, {
+              outputFile: obj.output_file,
+              agentId: sub.agentId || agentId,
+            });
+          }
+        }
+        return;
+      }
       if (obj.subtype === 'init') {
         recordClaudeInit(obj, run.cwd || obj.cwd);
         run.liveStatus = '会话已初始化，等待模型响应...';
@@ -1060,6 +2385,7 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
               item.summary = summary;
               item.filePath = filePath;
               recordModifiedFile(run, item.name, filePath);
+              onMainToolUse(run, item, parsed);
               run.liveStatus = `执行 ${item.name}: ${truncateText(summary, 60)}`;
             } catch {
               // assistant event will reconcile
@@ -1144,8 +2470,9 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
             existing.filePath = filePath;
             existing.done = true;
             delete existing.inputJson;
+            onMainToolUse(run, existing, cb.input);
           } else {
-            pushEvent(run, {
+            const created = pushEvent(run, {
               kind: 'tool_use',
               blockKey: key,
               toolUseId: cb.id || key,
@@ -1155,6 +2482,7 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
               filePath,
               done: true,
             });
+            onMainToolUse(run, created, cb.input);
           }
         }
       });
@@ -1164,6 +2492,12 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
     }
 
     // 4. User message carrying tool_result blocks
+    if (obj.type === 'user' && typeof obj.message?.content === 'string') {
+      maybeHandleTaskNotification(run, obj.message.content);
+      run.liveStatus = '已获取用户消息，继续推理...';
+      bumpRevision(run);
+      return;
+    }
     if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
       for (const cb of obj.message.content) {
         if (cb.type === 'tool_result') {
@@ -1181,6 +2515,9 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
             isError: Boolean(cb.is_error),
             output: truncateText(out, 4000),
           });
+          handleMainToolResult(run, cb, out);
+        } else if (cb.type === 'text' && typeof cb.text === 'string') {
+          maybeHandleTaskNotification(run, cb.text);
         }
       }
       run.liveStatus = '已获取工具结果，继续推理...';
@@ -1266,8 +2603,12 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
         }
       }
 
+      run._resultReceived = true;
       bumpRevision(run);
       schedulePersistRun(run);
+      if (!run.pendingInteractions?.length) {
+        closeRunStdin?.(run);
+      }
     }
   }
 
@@ -1284,11 +2625,15 @@ export function createClaudeProvider({ pushEvent, bumpRevision, schedulePersistR
   return {
     id: 'claude',
     label: 'Claude Code',
+    usesStreamJsonInput: true,
     findExecutable: findClaudeExecutable,
     readUserSettings: readClaudeUserSettings,
     discoverSkills,
     probeCommands,
     buildArgs,
+    formatStdinMessage,
+    buildControlResponse,
+    cleanupRunWatchers,
     handleStreamLine,
     handleStderrLine,
     defaultEffort: CLAUDE_DEFAULT_EFFORT,

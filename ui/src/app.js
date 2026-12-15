@@ -109,6 +109,13 @@ const TOOL_ICONS = {
   Glob: '🗂️',
   Grep: '🔍',
   Task: '🤖',
+  Agent: '🧵',
+  Workflow: '🧩',
+  AskUserQuestion: '❓',
+  ExitPlanMode: '📋',
+  EnterPlanMode: '📋',
+  SendMessage: '📨',
+  ListAgents: '📋',
   WebFetch: '🌐',
   WebSearch: '🌐',
   // Codex tools
@@ -213,6 +220,10 @@ const state = {
   expandedThinking: new Set(),
   expandedTools: new Set(),
   expandedPrompts: new Set(),
+  // Independent subagent view: { runId, subagentId } | null
+  subagentView: null,
+  // Per-request interaction drafts keyed by requestId so polling never resets input.
+  interactionDrafts: new Map(),
   pollInFlight: false,
   pollTimer: null,
   stickToBottom: true,
@@ -283,6 +294,9 @@ const els = {
   btnRestoreActive: document.getElementById('btnRestoreActive'),
   btnPurgeActive: document.getElementById('btnPurgeActive'),
   runFilesRow: document.getElementById('runFilesRow'),
+  runSubagentsBar: document.getElementById('runSubagentsBar'),
+  subagentBar: document.getElementById('subagentBar'),
+  interactionSheet: document.getElementById('interactionSheet'),
   timelineStage: document.getElementById('timelineStage'),
   timeline: document.getElementById('timeline'),
   timelineNav: document.getElementById('timelineNav'),
@@ -1028,6 +1042,7 @@ function applyPayload(payload, { autoFocusLatest = false, expectedEpoch = null }
     state.cliStatus = payload.cliStatus;
   }
 
+  const prevActiveRunId = state.activeRun?.id || null;
   if (shouldAutoFocus) {
     state.isNewDraft = false;
     state.selectedRunId = newest.id;
@@ -1056,6 +1071,9 @@ function applyPayload(payload, { autoFocusLatest = false, expectedEpoch = null }
     } else if (!state.selectedRunId) {
       state.selectedRunId = state.latestRunIds?.[state.activeProvider] || null;
     }
+  }
+  if ((state.activeRun?.id || null) !== prevActiveRunId) {
+    state.subagentView = null;
   }
 
   renderAll();
@@ -2380,6 +2398,7 @@ async function openThreadInPanel(thread, { closeHistory = false, closeSettings =
   const epoch = ++state.viewEpoch;
   state.isNewDraft = false;
   state.selectedRunId = latest.id;
+  state.subagentView = null;
   if (closeHistory) state.historyOpen = false;
   if (closeSettings) {
     state.settingsOpen = false;
@@ -2792,6 +2811,607 @@ function renderHistoryDrawer() {
   if (prevScrollTop) els.historyDrawer.scrollTop = prevScrollTop;
 }
 
+// ---------------------------------------------------------------------------
+// Ultra subagents: status helpers, run-strip quick bar, independent view
+// ---------------------------------------------------------------------------
+
+function uiSimpleHash(str) {
+  let h = 5381;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+function subagentStatusMeta(sub) {
+  const status = sub?.status || 'running';
+  if (status === 'completed') return { icon: '✓', label: '已完成', cls: 'completed' };
+  if (status === 'failed') return { icon: '❌', label: '失败', cls: 'failed' };
+  return { icon: '●', label: '运行中', cls: 'running' };
+}
+
+function subagentElapsedMs(sub) {
+  const start = Number(sub?.startedAt) || 0;
+  if (!start) return 0;
+  const end = Number(sub?.finishedAt) || Date.now();
+  return Math.max(0, end - start);
+}
+
+function subagentLatestAction(sub) {
+  const events = Array.isArray(sub?.events) ? sub.events : [];
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.kind === 'tool_use') {
+      const sum = ev.summary ? `: ${ev.summary}` : '';
+      return `${ev.name || 'Tool'}${sum}`.replace(/\s+/g, ' ').trim().slice(0, 60);
+    }
+  }
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if ((ev.kind === 'text' || ev.kind === 'thinking') && ev.text?.trim()) {
+      return ev.text.replace(/\s+/g, ' ').trim().slice(0, 56);
+    }
+  }
+  return String(sub?.liveStatus || '').trim().slice(0, 56);
+}
+
+function subagentStepCount(sub) {
+  const events = Array.isArray(sub?.events) ? sub.events : [];
+  return events.filter((ev) => ev.kind === 'tool_use').length;
+}
+
+function findSubagentByToolUseId(subagents, toolUseId) {
+  if (!toolUseId || !Array.isArray(subagents)) return null;
+  return (
+    subagents.find((s) => s.parentToolUseId === toolUseId) ||
+    subagents.find((s) => s.workflowId && s.workflowId === toolUseId) ||
+    null
+  );
+}
+
+function openSubagentView(runId, subagentId) {
+  if (!runId || !subagentId) return;
+  state.subagentView = { runId, subagentId };
+  state.stickToBottom = true;
+  renderRunSubagentsBar();
+  renderTimeline();
+}
+
+function renderRunSubagentsBar() {
+  const bar = els.runSubagentsBar;
+  if (!bar) return;
+  const thread = getActiveThread();
+  const entries = [];
+  const seen = new Set();
+  const threadRuns = thread?.runs?.length ? thread.runs : state.activeRun ? [state.activeRun] : [];
+  for (const r of threadRuns) {
+    if (!r || !Array.isArray(r.subagents)) continue;
+    for (const s of r.subagents) {
+      if (!s || !s.id) continue;
+      const k = `${r.id}:${s.id}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      entries.push({ runId: r.id, sub: s });
+    }
+  }
+  if (!entries.length) {
+    bar.style.display = 'none';
+    bar.innerHTML = '';
+    bar.dataset.sig = '';
+    return;
+  }
+  const running = entries.filter((e) => e.sub.status === 'running');
+  const completed = entries.filter((e) => e.sub.status === 'completed');
+  const failed = entries.filter((e) => e.sub.status === 'failed');
+  const ordered = [...running, ...completed, ...failed];
+  const activeKey = state.subagentView
+    ? `${state.subagentView.runId}:${state.subagentView.subagentId}`
+    : '';
+  const sig = `${activeKey}|${ordered
+    .map(
+      ({ runId, sub: s }) =>
+        `${runId}:${s.id}:${s.status}:${s.title || ''}:${s.phase || ''}:${subagentLatestAction(s)}`
+    )
+    .join('|')}`;
+  if (bar.dataset.sig === sig && bar.style.display !== 'none') return;
+  bar.dataset.sig = sig;
+  bar.style.display = 'flex';
+  bar.innerHTML = `
+    <div class="subagents-bar-head">
+      <span class="subagents-bar-summary">🧵 子线程 · ${running.length} 运行中 / 共 ${entries.length}</span>
+    </div>
+    <div class="subagents-bar-chips">
+      ${ordered
+        .map(({ runId, sub: s }) => {
+          const sm = subagentStatusMeta(s);
+          const latest = subagentLatestAction(s);
+          const active =
+            state.subagentView &&
+            state.subagentView.runId === runId &&
+            state.subagentView.subagentId === s.id;
+          const title = s.title || s.agentId || '子线程';
+          return `<button type="button" class="subagent-chip ${sm.cls}${active ? ' active' : ''}" data-run-id="${escapeHtml(runId)}" data-sub-id="${escapeHtml(s.id)}" title="${escapeHtml(title + (latest ? ` · ${latest}` : ''))}">
+            <span class="subagent-chip-status">${sm.icon}</span>
+            <span class="subagent-chip-title">${escapeHtml(title)}</span>
+            ${latest ? `<span class="subagent-chip-action">${escapeHtml(latest)}</span>` : ''}
+          </button>`;
+        })
+        .join('')}
+    </div>
+  `;
+  bar.querySelectorAll('[data-sub-id]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openSubagentView(btn.getAttribute('data-run-id'), btn.getAttribute('data-sub-id'));
+    });
+  });
+}
+
+function renderSubagentBar(run, sub) {
+  if (!els.subagentBar) return;
+  if (!sub) {
+    els.subagentBar.style.display = 'none';
+    els.subagentBar.innerHTML = '';
+    return;
+  }
+  const siblings = Array.isArray(run?.subagents) ? run.subagents : [];
+  const sm = subagentStatusMeta(sub);
+  const elapsed = formatDuration(subagentElapsedMs(sub));
+  const typeTag = sub.kind === 'workflow' ? sub.phase || 'workflow' : sub.agentType || 'agent';
+  els.subagentBar.style.display = 'flex';
+  els.subagentBar.innerHTML = `
+    <div class="subagent-bar-top">
+      <button type="button" class="subagent-back-btn" id="btnBackMainThread">← 返回主线程</button>
+      <div class="subagent-bar-title-wrap">
+        <span class="subagent-bar-title">${escapeHtml(sub.title || sub.agentId || '子线程')}</span>
+        <span class="subagent-bar-tags">
+          <span class="sub-tag">${escapeHtml(typeTag)}</span>
+          <span class="sub-status ${sm.cls}">${sm.icon} ${sm.label}</span>
+          <span class="sub-elapsed">${elapsed}</span>
+        </span>
+      </div>
+    </div>
+    ${
+      siblings.length > 1
+        ? `<div class="subagent-bar-siblings">
+            ${siblings
+              .map((s) => {
+                const ssm = subagentStatusMeta(s);
+                const title = s.title || s.agentId || '子线程';
+                return `<button type="button" class="subagent-sibling-chip ${ssm.cls}${s.id === sub.id ? ' active' : ''}" data-sub-id="${escapeHtml(s.id)}" title="${escapeHtml(title)}">
+                  <span class="sub-chip-status">${ssm.icon}</span>
+                  <span class="sub-chip-title">${escapeHtml(title)}</span>
+                </button>`;
+              })
+              .join('')}
+          </div>`
+        : ''
+    }
+  `;
+  els.subagentBar.querySelector('#btnBackMainThread')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    state.subagentView = null;
+    state.stickToBottom = true;
+    renderRunSubagentsBar();
+    renderTimeline();
+  });
+  els.subagentBar.querySelectorAll('[data-sub-id]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = btn.getAttribute('data-sub-id');
+      if (id) openSubagentView(run.id, id);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Interactive control request sheet (AskUserQuestion / permission / ExitPlanMode)
+// ---------------------------------------------------------------------------
+
+let lastFocusedInteractionId = '';
+
+function currentPendingInteractions() {
+  const run = state.activeRun;
+  if (!run || !Array.isArray(run.pendingInteractions)) return [];
+  return run.pendingInteractions;
+}
+
+function interactionSourceSubagent(run, interaction) {
+  if (!interaction?.parentToolUseId || !Array.isArray(run?.subagents)) return null;
+  return run.subagents.find((s) => s.parentToolUseId === interaction.parentToolUseId) || null;
+}
+
+function ensureInteractionDraft(interaction) {
+  const questions =
+    interaction.kind === 'question' && Array.isArray(interaction.input?.questions)
+      ? interaction.input.questions
+      : [];
+  let draft = state.interactionDrafts.get(interaction.requestId);
+  if (!draft) {
+    draft = {
+      requestId: interaction.requestId,
+      idx: 0,
+      qStates: questions.map(() => ({ selected: [], otherText: '', otherActive: false })),
+      denyReason: '',
+      busy: false,
+    };
+    state.interactionDrafts.set(interaction.requestId, draft);
+  } else {
+    while (draft.qStates.length < questions.length) {
+      draft.qStates.push({ selected: [], otherText: '', otherActive: false });
+    }
+    if (draft.idx >= questions.length) draft.idx = Math.max(0, questions.length - 1);
+  }
+  return draft;
+}
+
+function hideInteractionSheet() {
+  const sheet = els.interactionSheet;
+  if (!sheet) return;
+  sheet.classList.remove('open');
+  sheet.style.display = 'none';
+  sheet.innerHTML = '';
+  sheet.dataset.sig = '';
+}
+
+function buildQuestionSheetHtml(run, interaction, draft, pending, questions) {
+  const q = questions[draft.idx] || {};
+  const qState = draft.qStates[draft.idx] || { selected: [], otherText: '', otherActive: false };
+  const multi = Boolean(q.multiSelect);
+  const options = Array.isArray(q.options) ? q.options : [];
+  const sourceSub = interactionSourceSubagent(run, interaction);
+  const isRecommended = (label) => /(\(recommended\)|\b推荐\b)/i.test(String(label || ''));
+  const optionHtml = options
+    .map((opt, i) => {
+      const label = String(opt?.label ?? '');
+      const selected = Array.isArray(qState.selected) && qState.selected.includes(label);
+      const rec = isRecommended(label) || isRecommended(opt?.description);
+      return `<button type="button" class="interaction-option ${selected ? 'selected' : ''} ${multi ? 'multi' : 'single'}" data-option-idx="${i}" data-option-label="${escapeHtml(label)}">
+        <span class="interaction-option-num">${i + 1}</span>
+        <span class="interaction-option-main">
+          <span class="interaction-option-label">${escapeHtml(label)}${rec ? '<span class="rec-badge">推荐</span>' : ''}</span>
+          ${opt?.description ? `<span class="interaction-option-desc">${escapeHtml(opt.description)}</span>` : ''}
+          ${opt?.preview ? `<pre class="interaction-option-preview">${escapeHtml(opt.preview)}</pre>` : ''}
+        </span>
+        <span class="interaction-option-check">${multi ? (selected ? '☑' : '☐') : selected ? '●' : '○'}</span>
+      </button>`;
+    })
+    .join('');
+  const otherActive = Boolean(qState.otherActive || qState.otherText);
+  const otherHtml = `<div class="interaction-option interaction-other ${otherActive ? 'selected' : ''}" data-other-card="1">
+    <span class="interaction-option-num">${options.length + 1}</span>
+    <span class="interaction-option-main">
+      <span class="interaction-option-label">其他（自定义输入）</span>
+      <input type="text" class="interaction-other-input" id="interactionOtherInput" placeholder="输入你的自定义回答..." value="${escapeHtml(qState.otherText || '')}" />
+    </span>
+    <span class="interaction-option-check">${multi ? (otherActive ? '☑' : '☐') : otherActive ? '●' : '○'}</span>
+  </div>`;
+  return `
+    <div class="interaction-sheet-head">
+      <div class="interaction-sheet-title">
+        <span class="interaction-title-main">❓ 需要你的回答</span>
+        ${sourceSub ? `<span class="interaction-source">来自子线程: ${escapeHtml(sourceSub.title || sourceSub.agentId || '子线程')}</span>` : ''}
+      </div>
+      <div class="interaction-sheet-meta">
+        ${questions.length > 1 ? `<span class="interaction-pager">${draft.idx + 1} / ${questions.length}</span>` : ''}
+        ${pending.length > 1 ? `<span class="interaction-queue">还有 ${pending.length - 1} 条待处理</span>` : ''}
+      </div>
+    </div>
+    <div class="interaction-sheet-body">
+      <div class="interaction-question">
+        <div class="interaction-question-head">
+          ${q.header ? `<span class="interaction-q-header">${escapeHtml(q.header)}</span>` : ''}
+          <span class="interaction-q-type">${multi ? '多选' : '单选'}</span>
+        </div>
+        <div class="interaction-question-text">${escapeHtml(q.question || '')}</div>
+        <div class="interaction-options">${optionHtml}${otherHtml}</div>
+      </div>
+    </div>
+    <div class="interaction-sheet-actions">
+      <button type="button" class="interaction-btn ghost" data-action="cancel" ${draft.busy ? 'disabled' : ''}>跳过 / 取消</button>
+      <div class="interaction-actions-right">
+        ${
+          questions.length > 1
+            ? `<button type="button" class="interaction-btn" data-action="prev" ${draft.idx === 0 || draft.busy ? 'disabled' : ''}>上一题</button>
+               <button type="button" class="interaction-btn" data-action="next" ${draft.idx >= questions.length - 1 || draft.busy ? 'disabled' : ''}>下一题</button>`
+            : ''
+        }
+        <button type="button" class="interaction-btn primary" data-action="submit" ${draft.busy ? 'disabled' : ''}>${draft.busy ? '提交中...' : '提交回答'}</button>
+      </div>
+    </div>
+  `;
+}
+
+function buildPermissionSheetHtml(run, interaction, draft, pending) {
+  const input = interaction.input && typeof interaction.input === 'object' ? interaction.input : {};
+  const toolName = interaction.toolName || '';
+  const displayName = interaction.displayName || toolName || 'Tool';
+  const sourceSub = interactionSourceSubagent(run, interaction);
+  const isPlanExit = interaction.kind === 'plan_exit' || toolName === 'ExitPlanMode';
+  let previewHtml = '';
+  if (toolName === 'Bash' || toolName === 'PowerShell') {
+    previewHtml = `${
+      input.description
+        ? `<div class="interaction-perm-desc">${escapeHtml(String(input.description))}</div>`
+        : ''
+    }<pre class="interaction-perm-code">${escapeHtml(String(input.command || ''))}</pre>`;
+  } else if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName)) {
+    const fp = input.file_path || input.path || input.notebook_path || '';
+    let detail = '';
+    if (toolName === 'Write' && typeof input.content === 'string') {
+      detail = input.content.length > 2400 ? input.content.slice(0, 2400) + '\n... [已截断]' : input.content;
+    } else if (toolName === 'Edit') {
+      const parts = [];
+      if (typeof input.old_string === 'string') parts.push(`- ${input.old_string}`);
+      if (typeof input.new_string === 'string') parts.push(`+ ${input.new_string}`);
+      detail = parts.join('\n');
+    } else if (toolName === 'MultiEdit' && Array.isArray(input.edits)) {
+      detail = input.edits
+        .map((ed, i) => `# Edit ${i + 1}\n- ${ed?.old_string || ''}\n+ ${ed?.new_string || ''}`)
+        .join('\n\n');
+    } else if (toolName === 'NotebookEdit' && typeof input.new_source === 'string') {
+      detail = input.new_source;
+    }
+    if (detail.length > 2400) detail = detail.slice(0, 2400) + '\n... [已截断]';
+    previewHtml = `<div class="interaction-perm-path">📄 ${escapeHtml(String(fp))}</div>${
+      detail ? `<pre class="interaction-perm-code">${escapeHtml(detail)}</pre>` : ''
+    }`;
+  } else if (isPlanExit) {
+    const plan =
+      typeof input.plan === 'string'
+        ? input.plan
+        : typeof input.planText === 'string'
+        ? input.planText
+        : typeof input.planMarkdown === 'string'
+        ? input.planMarkdown
+        : input;
+    previewHtml = `<pre class="interaction-perm-code plan-preview">${escapeHtml(
+      typeof plan === 'string' ? plan : JSON.stringify(plan, null, 2)
+    )}</pre>`;
+  } else {
+    previewHtml = `<pre class="interaction-perm-code">${escapeHtml(JSON.stringify(input, null, 2))}</pre>`;
+  }
+  if (interaction.decisionReason) {
+    previewHtml += `<div class="interaction-perm-reason">${escapeHtml(interaction.decisionReason)}</div>`;
+  }
+  if (interaction.blockedPath) {
+    previewHtml += `<div class="interaction-perm-path">${escapeHtml(interaction.blockedPath)}</div>`;
+  }
+  return `
+    <div class="interaction-sheet-head">
+      <div class="interaction-sheet-title">
+        <span class="interaction-title-main">${isPlanExit ? '📋 退出计划模式确认' : '🛡️ 需要权限确认'}</span>
+        <span class="interaction-tool-badge">${escapeHtml(displayName)}</span>
+        ${sourceSub ? `<span class="interaction-source">来自子线程: ${escapeHtml(sourceSub.title || sourceSub.agentId || '子线程')}</span>` : ''}
+      </div>
+      <div class="interaction-sheet-meta">
+        ${pending.length > 1 ? `<span class="interaction-queue">还有 ${pending.length - 1} 条待处理</span>` : ''}
+      </div>
+    </div>
+    <div class="interaction-sheet-body">
+      <div class="interaction-perm-preview">${previewHtml}</div>
+      <input type="text" class="interaction-deny-input" id="interactionDenyReason" placeholder="拒绝原因（可选）" value="${escapeHtml(draft.denyReason || '')}" />
+    </div>
+    <div class="interaction-sheet-actions">
+      <button type="button" class="interaction-btn ghost danger" data-action="deny" ${draft.busy ? 'disabled' : ''}>拒绝</button>
+      <div class="interaction-actions-right">
+        <button type="button" class="interaction-btn primary" data-action="allow" ${draft.busy ? 'disabled' : ''}>${draft.busy ? '提交中...' : '允许继续'}</button>
+      </div>
+    </div>
+  `;
+}
+
+function updateQuestionSelectionUI(sheet, draft, questions) {
+  const q = questions[draft.idx] || {};
+  const qState = draft.qStates[draft.idx];
+  if (!qState) return;
+  const multi = Boolean(q.multiSelect);
+  sheet.querySelectorAll('[data-option-label]').forEach((el) => {
+    const label = el.getAttribute('data-option-label') || '';
+    const selected = Array.isArray(qState.selected) && qState.selected.includes(label);
+    el.classList.toggle('selected', selected);
+    const check = el.querySelector('.interaction-option-check');
+    if (check) check.textContent = multi ? (selected ? '☑' : '☐') : selected ? '●' : '○';
+  });
+  const otherCard = sheet.querySelector('[data-other-card]');
+  if (otherCard) {
+    const otherActive = Boolean(qState.otherActive || qState.otherText);
+    otherCard.classList.toggle('selected', otherActive);
+    const check = otherCard.querySelector('.interaction-option-check');
+    if (check) check.textContent = multi ? (otherActive ? '☑' : '☐') : otherActive ? '●' : '○';
+  }
+}
+
+async function submitInteractionResponse(run, interaction, decision, draft) {
+  if (!run || !interaction || draft.busy) return;
+  draft.busy = true;
+  renderInteractionSheet();
+  try {
+    const payload = await callServer('app_respond_interaction', {
+      runId: run.id,
+      requestId: interaction.requestId,
+      action: decision.action,
+      ...(decision.answers ? { answers: decision.answers } : {}),
+      ...(decision.message ? { message: decision.message } : {}),
+      ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
+    });
+    draft.busy = false;
+    state.interactionDrafts.delete(interaction.requestId);
+    if (payload && (payload.activeRun !== undefined || payload.revision !== undefined)) {
+      applyPayload(payload);
+    } else {
+      requestImmediatePoll();
+    }
+  } catch (err) {
+    draft.busy = false;
+    renderInteractionSheet();
+    showToast('提交交互失败: ' + (err?.message || err));
+  }
+}
+
+function bindInteractionSheetEvents(sheet, run, interaction, draft, pending, questions) {
+  if (interaction.kind === 'question') {
+    const q = questions[draft.idx] || {};
+    const multi = Boolean(q.multiSelect);
+    const qState = draft.qStates[draft.idx];
+    sheet.querySelectorAll('[data-option-label]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const label = btn.getAttribute('data-option-label') || '';
+        if (!qState) return;
+        if (multi) {
+          const idx = qState.selected.indexOf(label);
+          if (idx >= 0) qState.selected.splice(idx, 1);
+          else qState.selected.push(label);
+        } else {
+          qState.selected = [label];
+          qState.otherActive = false;
+        }
+        updateQuestionSelectionUI(sheet, draft, questions);
+      });
+    });
+    const otherCard = sheet.querySelector('[data-other-card]');
+    const otherInput = sheet.querySelector('#interactionOtherInput');
+    if (otherCard && otherInput) {
+      const activateOther = () => {
+        if (!qState) return;
+        qState.otherActive = true;
+        if (!multi) qState.selected = [];
+        updateQuestionSelectionUI(sheet, draft, questions);
+      };
+      otherCard.addEventListener('click', (e) => {
+        e.stopPropagation();
+        activateOther();
+        otherInput.focus();
+      });
+      otherInput.addEventListener('focus', activateOther);
+      otherInput.addEventListener('input', () => {
+        if (!qState) return;
+        qState.otherText = otherInput.value;
+        qState.otherActive = Boolean(otherInput.value.trim()) || document.activeElement === otherInput;
+        if (!multi && qState.otherActive) qState.selected = [];
+        updateQuestionSelectionUI(sheet, draft, questions);
+      });
+    }
+    sheet.querySelector('[data-action="cancel"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      submitInteractionResponse(
+        run,
+        interaction,
+        { action: 'deny', message: '用户跳过/取消了此问题' },
+        draft
+      );
+    });
+    sheet.querySelector('[data-action="prev"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (draft.idx > 0) {
+        draft.idx -= 1;
+        renderInteractionSheet();
+      }
+    });
+    sheet.querySelector('[data-action="next"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (draft.idx < questions.length - 1) {
+        draft.idx += 1;
+        renderInteractionSheet();
+      }
+    });
+    sheet.querySelector('[data-action="submit"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const answers = {};
+      for (let i = 0; i < questions.length; i++) {
+        const qq = questions[i] || {};
+        const st = draft.qStates[i] || { selected: [], otherText: '', otherActive: false };
+        const parts = [];
+        if (Array.isArray(st.selected)) parts.push(...st.selected.filter(Boolean));
+        const otherText = String(st.otherText || '').trim();
+        if (otherText && (st.otherActive || parts.length === 0)) parts.push(otherText);
+        if (!parts.length) {
+          draft.idx = i;
+          renderInteractionSheet();
+          showToast('请先回答当前问题');
+          return;
+        }
+        answers[String(qq.question ?? qq.header ?? i)] = parts.join(', ');
+      }
+      submitInteractionResponse(run, interaction, { action: 'allow', answers }, draft);
+    });
+  } else {
+    const denyInput = sheet.querySelector('#interactionDenyReason');
+    denyInput?.addEventListener('input', () => {
+      draft.denyReason = denyInput.value;
+    });
+    sheet.querySelector('[data-action="deny"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const message = String(draft.denyReason || '').trim() || '用户拒绝了此操作';
+      submitInteractionResponse(run, interaction, { action: 'deny', message }, draft);
+    });
+    sheet.querySelector('[data-action="allow"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      submitInteractionResponse(run, interaction, { action: 'allow' }, draft);
+    });
+  }
+}
+
+function renderInteractionSheet() {
+  const sheet = els.interactionSheet;
+  if (!sheet) return;
+  const run = state.activeRun;
+  const pending = currentPendingInteractions();
+  const pendingIds = new Set(pending.map((p) => p.requestId));
+  for (const key of Array.from(state.interactionDrafts.keys())) {
+    if (!pendingIds.has(key)) state.interactionDrafts.delete(key);
+  }
+  if (!run || !pending.length) {
+    lastFocusedInteractionId = '';
+    hideInteractionSheet();
+    return;
+  }
+  const interaction = pending[0];
+  const draft = ensureInteractionDraft(interaction);
+  const questions =
+    interaction.kind === 'question' && Array.isArray(interaction.input?.questions)
+      ? interaction.input.questions
+      : [];
+  const inputSig = uiSimpleHash(JSON.stringify(interaction.input || {}));
+  const sig = `${run.id}|${interaction.requestId}|${interaction.kind}|${draft.idx}|${questions.length}|${pending.length}|${draft.busy ? 1 : 0}|${inputSig}`;
+  if (sheet.dataset.sig === sig && sheet.style.display !== 'none') {
+    return;
+  }
+  sheet.style.display = 'flex';
+  sheet.classList.add('open');
+  sheet.dataset.sig = sig;
+  sheet.innerHTML =
+    interaction.kind === 'question'
+      ? buildQuestionSheetHtml(run, interaction, draft, pending, questions)
+      : buildPermissionSheetHtml(run, interaction, draft, pending);
+  bindInteractionSheetEvents(sheet, run, interaction, draft, pending, questions);
+  if (lastFocusedInteractionId !== interaction.requestId) {
+    lastFocusedInteractionId = interaction.requestId;
+    requestAnimationFrame(() => {
+      if (sheet.style.display === 'none') return;
+      const first = sheet.querySelector(
+        '.interaction-option, .interaction-other-input, .interaction-primary-btn, .interaction-btn.primary, input, textarea'
+      );
+      first?.focus?.({ preventScroll: true });
+    });
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  const sheet = els.interactionSheet;
+  if (!sheet || sheet.style.display === 'none') return;
+  if (e.key === 'Escape') {
+    if (!sheet.contains(document.activeElement) && (state.settingsOpen || state.historyOpen)) return;
+    e.preventDefault();
+    const btn = sheet.querySelector('[data-action="cancel"], [data-action="deny"]');
+    btn?.click();
+  } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    const btn = sheet.querySelector('[data-action="submit"], [data-action="allow"]');
+    btn?.click();
+  }
+});
+
 function renderRunStrip() {
   const thread = getActiveThread();
   const run = thread?.latestRun || null;
@@ -2802,6 +3422,7 @@ function renderRunStrip() {
   }
   if (!thread || !run) {
     els.runStrip.style.display = 'none';
+    renderRunSubagentsBar();
     return;
   }
   els.runStrip.style.display = 'flex';
@@ -2878,14 +3499,670 @@ function renderRunStrip() {
       els.runFilesRow.innerHTML = '';
     }
   }
+  renderRunSubagentsBar();
+}
+
+// Shared incremental event-stream renderer used by both the main timeline and the
+// independent subagent view. Every node is keyed so polling updates in place.
+function renderEventStream({
+  events,
+  idPrefix,
+  runStatus,
+  nodes,
+  registerNode,
+  appendNode,
+  subagents = [],
+  isSubagentView = false,
+  runId = '',
+}) {
+  const list = Array.isArray(events) ? events : [];
+  const resultsByToolId = new Map();
+  const interactionsByToolUseId = new Map();
+  const questionToolUseIds = new Set();
+  for (const ev of list) {
+    if (!ev) continue;
+    if (ev.kind === 'tool_result' && ev.toolUseId) {
+      resultsByToolId.set(ev.toolUseId, ev);
+    } else if (ev.kind === 'interaction') {
+      if (ev.toolUseId) interactionsByToolUseId.set(ev.toolUseId, ev);
+      if (ev.requestId) interactionsByToolUseId.set(`req:${ev.requestId}`, ev);
+    } else if (ev.kind === 'tool_use' && ev.name === 'AskUserQuestion' && ev.toolUseId) {
+      questionToolUseIds.add(ev.toolUseId);
+    }
+  }
+
+  for (const ev of list) {
+    if (!ev || ev.kind === 'tool_result') continue;
+
+    if (ev.kind === 'system') {
+      const nodeKey = `${idPrefix}:system:${ev.seq}`;
+      let div = nodes.get(nodeKey);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'ev-system';
+        div.textContent = `${formatTime(ev.ts)} · ${ev.text}`;
+        appendNode(div);
+      }
+      registerNode(nodeKey, div);
+      continue;
+    }
+
+    if (ev.kind === 'interaction') {
+      if (ev.interactionKind === 'question' && ev.toolUseId && questionToolUseIds.has(ev.toolUseId)) {
+        continue;
+      }
+      const nodeKey = `${idPrefix}:interaction:${ev.seq}`;
+      const sig = `${ev.action || ''}:${ev.text || ''}`;
+      let div = nodes.get(nodeKey);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'ev-interaction';
+        appendNode(div);
+      }
+      if (div.dataset.sig !== sig) {
+        div.dataset.sig = sig;
+        div.classList.toggle('denied', ev.action === 'deny');
+        div.innerHTML = `<span class="ev-interaction-icon">${ev.action === 'deny' ? '⛔' : '✓'}</span><span class="ev-interaction-text">${escapeHtml(ev.text || (ev.action === 'deny' ? '已拒绝' : '已允许'))}</span>`;
+      }
+      registerNode(nodeKey, div);
+      continue;
+    }
+
+    if (ev.kind === 'thinking') {
+      const stateKey = `${idPrefix}:${ev.seq}`;
+      const nodeKey = `${idPrefix}:thinking:${ev.seq}`;
+      const isOpen = state.expandedThinking.has(stateKey);
+      const text = ev.text || '';
+      const label = ev.done ? `💭 思考过程 · ${text.length} 字` : `💭 正在思考... · ${text.length} 字`;
+
+      let card = nodes.get(nodeKey);
+      if (!card) {
+        card = document.createElement('div');
+        card.className = 'ev-thinking' + (isOpen ? ' open' : '');
+        card.innerHTML = `
+          <div class="ev-thinking-head">
+            <span class="ev-thinking-label"></span>
+            <span class="ev-thinking-arrow"></span>
+          </div>
+          <div class="ev-thinking-body"></div>
+        `;
+        card.querySelector('.ev-thinking-head').addEventListener('click', () => {
+          if (state.expandedThinking.has(stateKey)) state.expandedThinking.delete(stateKey);
+          else state.expandedThinking.add(stateKey);
+          renderTimeline();
+        });
+        appendNode(card);
+      }
+
+      card.classList.toggle('open', isOpen);
+      const labelEl = card.querySelector('.ev-thinking-label');
+      const arrowEl = card.querySelector('.ev-thinking-arrow');
+      const bodyEl = card.querySelector('.ev-thinking-body');
+      if (labelEl.textContent !== label) labelEl.textContent = label;
+      arrowEl.textContent = isOpen ? '▾' : '▸';
+
+      if (bodyEl.dataset.textLen !== String(text.length) || bodyEl.textContent !== text) {
+        const savedTop = bodyEl.scrollTop;
+        bodyEl.textContent = text;
+        bodyEl.dataset.textLen = String(text.length);
+        bodyEl.scrollTop = savedTop;
+      }
+      registerNode(nodeKey, card);
+      continue;
+    }
+
+    if (ev.kind === 'tool_use') {
+      const stateKey = `${idPrefix}:${ev.seq}`;
+      const resultEv = ev.toolUseId ? resultsByToolId.get(ev.toolUseId) : null;
+      const inputStr = ev.input ? JSON.stringify(ev.input, null, 2) : ev.inputJson || '';
+      const resultStr = resultEv ? resultEv.output || '(无输出)' : '';
+      const bodySig = `${inputStr.length}:${resultStr.length}:${resultEv ? (resultEv.isError ? 'E' : 'O') : 'N'}`;
+
+      // ----- AskUserQuestion: polished Q&A record card -----
+      if (ev.name === 'AskUserQuestion') {
+        const nodeKey = `${idPrefix}:qa:${ev.seq}`;
+        const interactionEv = ev.toolUseId ? interactionsByToolUseId.get(ev.toolUseId) : null;
+        const questions = Array.isArray(ev.input?.questions) ? ev.input.questions : [];
+        const answers = ev.answers || interactionEv?.answers || null;
+        const denied =
+          ev.interactionAction === 'deny' ||
+          interactionEv?.action === 'deny' ||
+          Boolean(resultEv?.isError && !answers);
+        const pendingInteraction = (state.activeRun?.pendingInteractions || []).some(
+          (p) => p && p.toolUseId && p.toolUseId === ev.toolUseId
+        );
+        const qSig = uiSimpleHash(
+          JSON.stringify({
+            questions,
+            answers,
+            denied,
+            pending: pendingInteraction,
+            msg: interactionEv?.message || ev.interactionMessage || '',
+          })
+        );
+        let card = nodes.get(nodeKey);
+        if (!card) {
+          card = document.createElement('div');
+          card.className = 'ev-qa-card';
+          card.innerHTML = `
+            <div class="ev-qa-head">
+              <span class="ev-qa-title">❓ 问答记录</span>
+              <span class="ev-qa-status"></span>
+            </div>
+            <div class="ev-qa-body"></div>
+          `;
+          appendNode(card);
+        }
+        if (card.dataset.sig !== qSig) {
+          card.dataset.sig = qSig;
+          const statusEl = card.querySelector('.ev-qa-status');
+          if (answers) {
+            statusEl.textContent = '✓ 已回答';
+            statusEl.className = 'ev-qa-status done';
+          } else if (denied) {
+            statusEl.textContent = '已跳过';
+            statusEl.className = 'ev-qa-status denied';
+          } else {
+            statusEl.textContent = '⏳ 等待回答';
+            statusEl.className = 'ev-qa-status pending';
+          }
+          const bodyEl = card.querySelector('.ev-qa-body');
+          if (!questions.length) {
+            bodyEl.innerHTML = `<div class="ev-qa-empty">${escapeHtml(interactionEv?.text || '等待用户回答…')}</div>`;
+          } else {
+            bodyEl.innerHTML = questions
+              .map((q) => {
+                const question = String(q?.question || q?.header || '');
+                const ans = answers ? answers[question] : '';
+                let answerHtml;
+                if (ans) {
+                  answerHtml = `<span class="ev-qa-answer">✓ ${escapeHtml(String(ans))}</span>`;
+                } else if (denied) {
+                  const msg = interactionEv?.message || ev.interactionMessage || '';
+                  answerHtml = `<span class="ev-qa-skipped">已跳过${msg ? `：${escapeHtml(msg)}` : ''}</span>`;
+                } else {
+                  answerHtml = '<span class="ev-qa-pending">等待回答…</span>';
+                }
+                return `<div class="ev-qa-item">
+                  <div class="ev-qa-q">${q?.header ? `<span class="ev-qa-header">${escapeHtml(q.header)}</span>` : ''}<span>${escapeHtml(question)}</span></div>
+                  <div class="ev-qa-a">${answerHtml}</div>
+                </div>`;
+              })
+              .join('');
+          }
+        }
+        registerNode(nodeKey, card);
+        continue;
+      }
+
+      // ----- Agent / Task subagent card -----
+      if (ev.name === 'Agent' || ev.name === 'Task') {
+        const nodeKey = `${idPrefix}:subagent:${ev.seq}`;
+        const isOpen = state.expandedTools.has(stateKey);
+        let sub = (ev.subagentId && subagents.find((s) => s.id === ev.subagentId)) || null;
+        if (!sub) sub = findSubagentByToolUseId(subagents, ev.toolUseId);
+        const subId = sub?.id || '';
+        const status =
+          sub?.status || (ev.done ? (resultEv?.isError ? 'failed' : 'completed') : 'running');
+        const sm = subagentStatusMeta({ status });
+        const title =
+          sub?.title || ev.input?.description || ev.input?.subagent_type || ev.summary || '子线程';
+        const typeTag = sub?.agentType || ev.input?.subagent_type || ev.input?.type || 'agent';
+        const steps = sub ? subagentStepCount(sub) : 0;
+        const elapsed = sub ? formatDuration(subagentElapsedMs(sub)) : '';
+        const latest = sub ? subagentLatestAction(sub) : ev.summary || '';
+        let card = nodes.get(nodeKey);
+        if (!card) {
+          card = document.createElement('div');
+          card.className = 'ev-tool ev-subagent-card agent-card';
+          card.innerHTML = `
+            <div class="ev-tool-head">
+              <div class="ev-tool-left">
+                <span class="tool-badge"></span>
+                <span class="tool-summary"></span>
+              </div>
+              <div class="ev-tool-right">
+                <button class="subagent-open-btn" type="button" style="display:none;">查看子线程 →</button>
+                <span class="tool-status" style="font-size:11px;"></span>
+                <span class="tool-arrow" style="font-size:11px;color:var(--text-tertiary);"></span>
+              </div>
+            </div>
+            <div class="subagent-card-meta"></div>
+            <div class="ev-tool-body"></div>
+          `;
+          card.querySelector('.ev-tool-head').addEventListener('click', () => {
+            if (state.expandedTools.has(stateKey)) state.expandedTools.delete(stateKey);
+            else state.expandedTools.add(stateKey);
+            renderTimeline();
+          });
+          card.querySelector('.subagent-open-btn').addEventListener('click', (e) => {
+            e.stopPropagation();
+            const sid = card.dataset.subId;
+            if (sid && runId) openSubagentView(runId, sid);
+          });
+          appendNode(card);
+        }
+        card.classList.toggle('open', isOpen);
+        card.classList.toggle('error', Boolean(resultEv?.isError));
+        card.classList.toggle('running', status === 'running');
+        card.classList.toggle('completed', status === 'completed');
+        card.classList.toggle('failed', status === 'failed');
+        card.dataset.subId = subId;
+        const badgeEl = card.querySelector('.tool-badge');
+        const sumEl = card.querySelector('.tool-summary');
+        const openBtn = card.querySelector('.subagent-open-btn');
+        const statusEl = card.querySelector('.tool-status');
+        const arrowEl = card.querySelector('.tool-arrow');
+        const metaEl = card.querySelector('.subagent-card-meta');
+        const bodyEl = card.querySelector('.ev-tool-body');
+        badgeEl.textContent = `${ev.name === 'Task' ? '🤖' : '🧵'} ${ev.name}`;
+        sumEl.textContent = title;
+        sumEl.title = title;
+        openBtn.style.display = sub ? 'inline-flex' : 'none';
+        statusEl.textContent = sm.icon;
+        statusEl.style.color =
+          status === 'failed'
+            ? 'var(--danger)'
+            : status === 'completed'
+            ? 'var(--success)'
+            : 'var(--accent)';
+        arrowEl.textContent = isOpen ? '▾' : '▸';
+        const metaHtml = `
+          <span class="sub-tag">${escapeHtml(String(typeTag))}</span>
+          <span class="sub-status ${sm.cls}">${sm.icon} ${sm.label}</span>
+          <span class="sub-meta-item">${steps} 步</span>
+          ${elapsed ? `<span class="sub-meta-item">${elapsed}</span>` : ''}
+          ${latest ? `<span class="sub-latest" title="${escapeHtml(latest)}">${escapeHtml(latest)}</span>` : ''}
+        `;
+        if (metaEl.dataset.sig !== metaHtml) {
+          metaEl.dataset.sig = metaHtml;
+          metaEl.innerHTML = metaHtml;
+        }
+        if (bodyEl.dataset.sig !== bodySig) {
+          const prevScrolls = Array.from(bodyEl.querySelectorAll('.code-box')).map((b) => b.scrollTop);
+          bodyEl.innerHTML = `
+            ${inputStr ? `<div class="code-label">参数</div><pre class="code-box">${escapeHtml(inputStr)}</pre>` : ''}
+            ${resultEv ? `<div class="code-label">${resultEv.isError ? '错误输出' : '返回结果'}</div><pre class="code-box">${escapeHtml(resultStr)}</pre>` : ''}
+          `;
+          bodyEl.dataset.sig = bodySig;
+          Array.from(bodyEl.querySelectorAll('.code-box')).forEach((b, i) => {
+            if (prevScrolls[i]) b.scrollTop = prevScrolls[i];
+          });
+        }
+        registerNode(nodeKey, card);
+        continue;
+      }
+
+      // ----- Workflow card with progress + worker chips -----
+      if (ev.name === 'Workflow') {
+        const nodeKey = `${idPrefix}:workflow:${ev.seq}`;
+        const isOpen = state.expandedTools.has(stateKey);
+        const workers = subagents.filter(
+          (s) =>
+            s &&
+            s.kind === 'workflow' &&
+            ((ev.workflowId && s.workflowId === ev.workflowId) ||
+              (ev.toolUseId && s.parentToolUseId === ev.toolUseId))
+        );
+        const wfName =
+          ev.workflowName ||
+          ev.input?.meta?.name ||
+          ev.input?.meta?.description ||
+          ev.input?.name ||
+          ev.summary ||
+          'Workflow';
+        const completed = workers.filter((s) => s.status === 'completed').length;
+        const failed = workers.filter((s) => s.status === 'failed').length;
+        const running = workers.filter((s) => s.status === 'running').length;
+        const total = workers.length;
+        const phases = Array.from(new Set(workers.map((s) => s.phase).filter(Boolean)));
+        const progressText = total
+          ? `${completed}/${total} 完成${running ? ` · ${running} 运行中` : ''}${failed ? ` · ${failed} 失败` : ''}`
+          : ev.workflowId
+          ? '工作流启动中...'
+          : '等待工作流输出...';
+        const pct = total ? Math.round((completed / total) * 100) : 0;
+        const wfSig = uiSimpleHash(
+          JSON.stringify({
+            wfName,
+            progressText,
+            pct,
+            phases,
+            workers: workers.map((s) => [s.id, s.title, s.status, s.phase, s.agentType]),
+            isOpen,
+            bodySig,
+          })
+        );
+        let card = nodes.get(nodeKey);
+        if (!card) {
+          card = document.createElement('div');
+          card.className = 'ev-tool ev-subagent-card workflow-card';
+          card.innerHTML = `
+            <div class="ev-tool-head">
+              <div class="ev-tool-left">
+                <span class="tool-badge">🧩 Workflow</span>
+                <span class="tool-summary"></span>
+              </div>
+              <div class="ev-tool-right">
+                <span class="tool-status" style="font-size:11px;"></span>
+                <span class="tool-arrow" style="font-size:11px;color:var(--text-tertiary);"></span>
+              </div>
+            </div>
+            <div class="wf-card-body">
+              <div class="wf-progress-row">
+                <div class="wf-progress-track"><div class="wf-progress-fill"></div></div>
+                <span class="wf-progress-text"></span>
+              </div>
+              <div class="wf-phases"></div>
+              <div class="wf-workers"></div>
+            </div>
+            <div class="ev-tool-body"></div>
+          `;
+          card.querySelector('.ev-tool-head').addEventListener('click', () => {
+            if (state.expandedTools.has(stateKey)) state.expandedTools.delete(stateKey);
+            else state.expandedTools.add(stateKey);
+            renderTimeline();
+          });
+          appendNode(card);
+        }
+        card.classList.toggle('open', isOpen);
+        card.classList.toggle('error', Boolean(resultEv?.isError));
+        card.classList.toggle('running', running > 0);
+        const sumEl = card.querySelector('.tool-summary');
+        const statusEl = card.querySelector('.tool-status');
+        const arrowEl = card.querySelector('.tool-arrow');
+        sumEl.textContent = wfName;
+        sumEl.title = wfName;
+        statusEl.textContent = failed ? '❌' : running > 0 || !total ? '⏳' : '✓';
+        statusEl.style.color = failed ? 'var(--danger)' : 'var(--text-tertiary)';
+        arrowEl.textContent = isOpen ? '▾' : '▸';
+        if (card.dataset.wfSig !== wfSig) {
+          card.dataset.wfSig = wfSig;
+          const fill = card.querySelector('.wf-progress-fill');
+          if (fill) fill.style.width = `${pct}%`;
+          const pText = card.querySelector('.wf-progress-text');
+          if (pText) pText.textContent = progressText;
+          const phasesEl = card.querySelector('.wf-phases');
+          if (phasesEl) {
+            phasesEl.innerHTML = phases
+              .map((p) => `<span class="wf-phase-chip">${escapeHtml(p)}</span>`)
+              .join('');
+          }
+          const workersEl = card.querySelector('.wf-workers');
+          if (workersEl) {
+            workersEl.innerHTML = workers.length
+              ? workers
+                  .map((s) => {
+                    const sm = subagentStatusMeta(s);
+                    const title = s.title || s.agentId || 'worker';
+                    return `<button type="button" class="wf-worker-chip ${sm.cls}" data-sub-id="${escapeHtml(s.id)}" title="${escapeHtml(title)}">
+                      <span class="wf-worker-status">${sm.icon}</span>
+                      <span class="wf-worker-title">${escapeHtml(title)}</span>
+                      ${s.phase ? `<span class="wf-worker-phase">${escapeHtml(s.phase)}</span>` : ''}
+                    </button>`;
+                  })
+                  .join('')
+              : '<span class="wf-workers-empty">等待 worker 启动...</span>';
+            workersEl.querySelectorAll('[data-sub-id]').forEach((btn) => {
+              btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const sid = btn.getAttribute('data-sub-id');
+                if (sid && runId) openSubagentView(runId, sid);
+              });
+            });
+          }
+          const bodyEl = card.querySelector('.ev-tool-body');
+          if (bodyEl && bodyEl.dataset.sig !== bodySig) {
+            bodyEl.innerHTML = `
+              ${inputStr ? `<div class="code-label">参数</div><pre class="code-box">${escapeHtml(inputStr)}</pre>` : ''}
+              ${resultEv ? `<div class="code-label">${resultEv.isError ? '错误输出' : '返回结果'}</div><pre class="code-box">${escapeHtml(resultStr)}</pre>` : ''}
+            `;
+            bodyEl.dataset.sig = bodySig;
+          }
+        }
+        registerNode(nodeKey, card);
+        continue;
+      }
+
+      // ----- Generic tool card -----
+      const nodeKey = `${idPrefix}:tool:${ev.seq}`;
+      const isOpen = state.expandedTools.has(stateKey);
+      const icon = TOOL_ICONS[ev.name] || '🔧';
+      const statusMark = !ev.done
+        ? '⏳'
+        : resultEv
+        ? resultEv.isError
+          ? '❌'
+          : '✓'
+        : runStatus === 'running'
+        ? '⏳'
+        : '✓';
+
+      let card = nodes.get(nodeKey);
+      if (!card) {
+        card = document.createElement('div');
+        card.className = 'ev-tool';
+        card.innerHTML = `
+          <div class="ev-tool-head">
+            <div class="ev-tool-left">
+              <span class="tool-badge"></span>
+              <span class="tool-summary"></span>
+            </div>
+            <div class="ev-tool-right">
+              <button class="open-file-btn" style="display:none;" title="在 Antigravity 中打开文件">打开</button>
+              <span class="tool-status" style="font-size:11px;"></span>
+              <span class="tool-arrow" style="font-size:11px;color:var(--text-tertiary);"></span>
+            </div>
+          </div>
+          <div class="ev-tool-body"></div>
+        `;
+        card.querySelector('.open-file-btn').addEventListener('click', (e) => {
+          e.stopPropagation();
+          const fp = card.dataset.filePath;
+          if (fp) openWorkspaceFile(fp);
+        });
+        card.querySelector('.ev-tool-head').addEventListener('click', () => {
+          if (state.expandedTools.has(stateKey)) state.expandedTools.delete(stateKey);
+          else state.expandedTools.add(stateKey);
+          renderTimeline();
+        });
+        appendNode(card);
+      }
+
+      card.classList.toggle('open', isOpen);
+      card.classList.toggle('error', Boolean(resultEv?.isError));
+      card.dataset.filePath = ev.filePath || '';
+
+      const badgeEl = card.querySelector('.tool-badge');
+      const sumEl = card.querySelector('.tool-summary');
+      const openBtn = card.querySelector('.open-file-btn');
+      const statusEl = card.querySelector('.tool-status');
+      const arrowEl = card.querySelector('.tool-arrow');
+      const bodyEl = card.querySelector('.ev-tool-body');
+
+      badgeEl.textContent = `${icon} ${ev.name}`;
+      sumEl.textContent = ev.summary || '';
+      sumEl.title = ev.summary || '';
+      openBtn.style.display = ev.filePath ? 'inline-block' : 'none';
+      statusEl.textContent = statusMark;
+      statusEl.style.color = resultEv?.isError ? 'var(--danger)' : 'var(--text-tertiary)';
+      arrowEl.textContent = isOpen ? '▾' : '▸';
+
+      if (bodyEl.dataset.sig !== bodySig) {
+        const prevScrolls = Array.from(bodyEl.querySelectorAll('.code-box')).map((b) => b.scrollTop);
+        bodyEl.innerHTML = `
+          ${inputStr ? `<div class="code-label">参数</div><pre class="code-box">${escapeHtml(inputStr)}</pre>` : ''}
+          ${resultEv ? `<div class="code-label">${resultEv.isError ? '错误输出' : '返回结果'}</div><pre class="code-box">${escapeHtml(resultStr)}</pre>` : ''}
+        `;
+        bodyEl.dataset.sig = bodySig;
+        Array.from(bodyEl.querySelectorAll('.code-box')).forEach((b, i) => {
+          if (prevScrolls[i]) b.scrollTop = prevScrolls[i];
+        });
+      }
+      registerNode(nodeKey, card);
+      continue;
+    }
+
+    if (ev.kind === 'text') {
+      const nodeKey = `${idPrefix}:text:${ev.seq}`;
+      const text = ev.text || '';
+      let div = nodes.get(nodeKey);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'ev-text';
+        appendNode(div);
+      }
+      if (div.dataset.textLen !== String(text.length)) {
+        div.innerHTML = renderSimpleMarkdown(text);
+        div.dataset.textLen = String(text.length);
+      }
+      registerNode(nodeKey, div);
+      continue;
+    }
+
+    if (ev.kind === 'stderr') {
+      const nodeKey = `${idPrefix}:stderr:${ev.seq}`;
+      let div = nodes.get(nodeKey);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'ev-stderr';
+        div.textContent = ev.text || '';
+        appendNode(div);
+      }
+      registerNode(nodeKey, div);
+      continue;
+    }
+
+    if (ev.kind === 'result') {
+      const nodeKey = `${idPrefix}:result:${ev.seq}`;
+      let div = nodes.get(nodeKey);
+      if (!div) {
+        div = document.createElement('div');
+        div.className = 'ev-result' + (ev.isError ? ' error' : '');
+        div.innerHTML = `
+          <span>${ev.isError ? '❌ ' : '✅ '}${escapeHtml(ev.text || (ev.isError ? '执行失败' : '已完成'))}</span>
+          <span>${ev.numTurns || 0} 轮 · ${formatDuration(ev.durationMs)}</span>
+        `;
+        appendNode(div);
+      }
+      registerNode(nodeKey, div);
+    }
+  }
 }
 
 let renderedThreadRunIds = new Set();
 let renderedEmpty = false;
+let renderedSubViewKey = '';
 const timelineNodes = new Map();
+
+function hideSubagentBar() {
+  if (!els.subagentBar) return;
+  els.subagentBar.style.display = 'none';
+  els.subagentBar.innerHTML = '';
+}
+
+function renderSubagentTimeline(run, sub) {
+  const viewKey = `sub:${run.id}:${sub.id}`;
+  const switched = renderedSubViewKey !== viewKey;
+  if (switched) {
+    renderedSubViewKey = viewKey;
+    timelineNodes.clear();
+    els.timeline.innerHTML = '';
+    renderedEmpty = false;
+    renderedThreadRunIds = new Set();
+    state.stickToBottom = true;
+  }
+  renderSubagentBar(run, sub);
+
+  const seenKeys = new Set();
+  const orderedKeys = [];
+  const registerNode = (key, node) => {
+    seenKeys.add(key);
+    orderedKeys.push(key);
+    timelineNodes.set(key, node);
+  };
+  const appendNode = (node) => els.timeline.appendChild(node);
+
+  if (!Array.isArray(sub.events) || !sub.events.length) {
+    const emptyKey = `${viewKey}:empty`;
+    let div = timelineNodes.get(emptyKey);
+    if (!div) {
+      div = document.createElement('div');
+      div.className = 'subagent-empty';
+      div.textContent =
+        sub.status === 'running'
+          ? '子线程正在启动，等待输出...'
+          : '该子线程没有记录到事件输出。';
+      els.timeline.appendChild(div);
+    }
+    registerNode(emptyKey, div);
+  } else {
+    renderEventStream({
+      events: sub.events,
+      idPrefix: viewKey,
+      runStatus: sub.status,
+      nodes: timelineNodes,
+      registerNode,
+      appendNode,
+      subagents: Array.isArray(run.subagents) ? run.subagents : [],
+      isSubagentView: true,
+      runId: run.id,
+    });
+  }
+
+  if (sub.resultText && !(sub.events || []).some((e) => e.kind === 'text')) {
+    const resKey = `${viewKey}:resultText`;
+    let div = timelineNodes.get(resKey);
+    if (!div) {
+      div = document.createElement('div');
+      div.className = 'ev-text';
+      els.timeline.appendChild(div);
+    }
+    if (div.dataset.textLen !== String(sub.resultText.length)) {
+      div.innerHTML = renderSimpleMarkdown(sub.resultText);
+      div.dataset.textLen = String(sub.resultText.length);
+    }
+    registerNode(resKey, div);
+  }
+
+  for (const [k, node] of timelineNodes) {
+    if (!seenKeys.has(k)) {
+      node.remove();
+      timelineNodes.delete(k);
+    }
+  }
+  for (let i = 0; i < orderedKeys.length; i++) {
+    const node = timelineNodes.get(orderedKeys[i]);
+    if (node && els.timeline.children[i] !== node) {
+      els.timeline.insertBefore(node, els.timeline.children[i] || null);
+    }
+  }
+  if (state.stickToBottom) {
+    els.timeline.scrollTop = els.timeline.scrollHeight;
+  }
+  renderTimelineNav();
+  updateScrollToBottomBtn();
+}
 
 function renderTimeline() {
   const thread = getActiveThread();
+  if (state.subagentView) {
+    const targetRun =
+      thread?.runs?.find((r) => r.id === state.subagentView.runId) ||
+      (state.activeRun && state.activeRun.id === state.subagentView.runId
+        ? state.activeRun
+        : null);
+    const sub = targetRun
+      ? (targetRun.subagents || []).find((s) => s.id === state.subagentView.subagentId)
+      : null;
+    if (targetRun && sub) {
+      renderSubagentTimeline(targetRun, sub);
+      return;
+    }
+    state.subagentView = null;
+  }
+  renderedSubViewKey = '';
+  hideSubagentBar();
   if (!thread || !thread.runs.length) {
     if (!renderedEmpty) {
       renderedEmpty = true;
@@ -2997,205 +4274,21 @@ function renderTimeline() {
       continue;
     }
 
-    // Pair tool_result events by toolUseId
-    const resultsByToolId = new Map();
-    for (const ev of run.events || []) {
-      if (ev.kind === 'tool_result' && ev.toolUseId) {
-        resultsByToolId.set(ev.toolUseId, ev);
-      }
-    }
-
-    // 2. Event Stream (in-place keyed updates per turn — never resets internal scrollTop!)
-    for (const ev of run.events || []) {
-      if (ev.kind === 'tool_result') continue;
-
-      if (ev.kind === 'system') {
-        const nodeKey = `${run.id}:system:${ev.seq}`;
-        let div = timelineNodes.get(nodeKey);
-        if (!div) {
-          div = document.createElement('div');
-          div.className = 'ev-system';
-          div.textContent = `${formatTime(ev.ts)} · ${ev.text}`;
-          els.timeline.appendChild(div);
-        }
-        registerNode(nodeKey, div);
-        continue;
-      }
-
-      if (ev.kind === 'thinking') {
-        const stateKey = `${run.id}:${ev.seq}`;
-        const nodeKey = `${run.id}:thinking:${ev.seq}`;
-        const isOpen = state.expandedThinking.has(stateKey);
-        const text = ev.text || '';
-        const label = ev.done ? `💭 思考过程 · ${text.length} 字` : `💭 正在思考... · ${text.length} 字`;
-
-        let card = timelineNodes.get(nodeKey);
-        if (!card) {
-          card = document.createElement('div');
-          card.className = 'ev-thinking' + (isOpen ? ' open' : '');
-          card.innerHTML = `
-            <div class="ev-thinking-head">
-              <span class="ev-thinking-label"></span>
-              <span class="ev-thinking-arrow"></span>
-            </div>
-            <div class="ev-thinking-body"></div>
-          `;
-          card.querySelector('.ev-thinking-head').addEventListener('click', () => {
-            if (state.expandedThinking.has(stateKey)) state.expandedThinking.delete(stateKey);
-            else state.expandedThinking.add(stateKey);
-            renderTimeline();
-          });
-          els.timeline.appendChild(card);
-        }
-
-        card.classList.toggle('open', isOpen);
-        const labelEl = card.querySelector('.ev-thinking-label');
-        const arrowEl = card.querySelector('.ev-thinking-arrow');
-        const bodyEl = card.querySelector('.ev-thinking-body');
-        if (labelEl.textContent !== label) labelEl.textContent = label;
-        arrowEl.textContent = isOpen ? '▾' : '▸';
-
-        if (bodyEl.dataset.textLen !== String(text.length) || bodyEl.textContent !== text) {
-          const savedTop = bodyEl.scrollTop;
-          bodyEl.textContent = text;
-          bodyEl.dataset.textLen = String(text.length);
-          bodyEl.scrollTop = savedTop;
-        }
-        registerNode(nodeKey, card);
-        continue;
-      }
-
-      if (ev.kind === 'tool_use') {
-        const stateKey = `${run.id}:${ev.seq}`;
-        const nodeKey = `${run.id}:tool:${ev.seq}`;
-        const isOpen = state.expandedTools.has(stateKey);
-        const resultEv = ev.toolUseId ? resultsByToolId.get(ev.toolUseId) : null;
-        const icon = TOOL_ICONS[ev.name] || '🔧';
-
-        const statusMark = !ev.done
-          ? '⏳'
-          : resultEv
-          ? resultEv.isError
-            ? '❌'
-            : '✓'
-          : run.status === 'running'
-          ? '⏳'
-          : '✓';
-
-        const inputStr = ev.input ? JSON.stringify(ev.input, null, 2) : ev.inputJson || '';
-        const resultStr = resultEv ? resultEv.output || '(无输出)' : '';
-        const bodySig = `${inputStr.length}:${resultStr.length}:${resultEv ? (resultEv.isError ? 'E' : 'O') : 'N'}`;
-
-        let card = timelineNodes.get(nodeKey);
-        if (!card) {
-          card = document.createElement('div');
-          card.className = 'ev-tool';
-          card.innerHTML = `
-            <div class="ev-tool-head">
-              <div class="ev-tool-left">
-                <span class="tool-badge"></span>
-                <span class="tool-summary"></span>
-              </div>
-              <div class="ev-tool-right">
-                <button class="open-file-btn" style="display:none;" title="在 Antigravity 中打开文件">打开</button>
-                <span class="tool-status" style="font-size:11px;"></span>
-                <span class="tool-arrow" style="font-size:11px;color:var(--text-tertiary);"></span>
-              </div>
-            </div>
-            <div class="ev-tool-body"></div>
-          `;
-          card.querySelector('.open-file-btn').addEventListener('click', (e) => {
-            e.stopPropagation();
-            const fp = card.dataset.filePath;
-            if (fp) openWorkspaceFile(fp);
-          });
-          card.querySelector('.ev-tool-head').addEventListener('click', () => {
-            if (state.expandedTools.has(stateKey)) state.expandedTools.delete(stateKey);
-            else state.expandedTools.add(stateKey);
-            renderTimeline();
-          });
-          els.timeline.appendChild(card);
-        }
-
-        card.classList.toggle('open', isOpen);
-        card.classList.toggle('error', Boolean(resultEv?.isError));
-        card.dataset.filePath = ev.filePath || '';
-
-        const badgeEl = card.querySelector('.tool-badge');
-        const sumEl = card.querySelector('.tool-summary');
-        const openBtn = card.querySelector('.open-file-btn');
-        const statusEl = card.querySelector('.tool-status');
-        const arrowEl = card.querySelector('.tool-arrow');
-        const bodyEl = card.querySelector('.ev-tool-body');
-
-        badgeEl.textContent = `${icon} ${ev.name}`;
-        sumEl.textContent = ev.summary || '';
-        sumEl.title = ev.summary || '';
-        openBtn.style.display = ev.filePath ? 'inline-block' : 'none';
-        statusEl.textContent = statusMark;
-        statusEl.style.color = resultEv?.isError ? 'var(--danger)' : 'var(--text-tertiary)';
-        arrowEl.textContent = isOpen ? '▾' : '▸';
-
-        if (bodyEl.dataset.sig !== bodySig) {
-          const prevScrolls = Array.from(bodyEl.querySelectorAll('.code-box')).map((b) => b.scrollTop);
-          bodyEl.innerHTML = `
-            ${inputStr ? `<div class="code-label">参数</div><pre class="code-box">${escapeHtml(inputStr)}</pre>` : ''}
-            ${resultEv ? `<div class="code-label">${resultEv.isError ? '错误输出' : '返回结果'}</div><pre class="code-box">${escapeHtml(resultStr)}</pre>` : ''}
-          `;
-          bodyEl.dataset.sig = bodySig;
-          Array.from(bodyEl.querySelectorAll('.code-box')).forEach((b, i) => {
-            if (prevScrolls[i]) b.scrollTop = prevScrolls[i];
-          });
-        }
-        registerNode(nodeKey, card);
-        continue;
-      }
-
-      if (ev.kind === 'text') {
-        const nodeKey = `${run.id}:text:${ev.seq}`;
-        const text = ev.text || '';
-        let div = timelineNodes.get(nodeKey);
-        if (!div) {
-          div = document.createElement('div');
-          div.className = 'ev-text';
-          els.timeline.appendChild(div);
-        }
-        if (div.dataset.textLen !== String(text.length)) {
-          div.innerHTML = renderSimpleMarkdown(text);
-          div.dataset.textLen = String(text.length);
-        }
-        registerNode(nodeKey, div);
-        continue;
-      }
-
-      if (ev.kind === 'stderr') {
-        const nodeKey = `${run.id}:stderr:${ev.seq}`;
-        let div = timelineNodes.get(nodeKey);
-        if (!div) {
-          div = document.createElement('div');
-          div.className = 'ev-stderr';
-          div.textContent = ev.text || '';
-          els.timeline.appendChild(div);
-        }
-        registerNode(nodeKey, div);
-        continue;
-      }
-
-      if (ev.kind === 'result') {
-        const nodeKey = `${run.id}:result:${ev.seq}`;
-        let div = timelineNodes.get(nodeKey);
-        if (!div) {
-          div = document.createElement('div');
-          div.className = 'ev-result' + (ev.isError ? ' error' : '');
-          div.innerHTML = `
-            <span>${ev.isError ? '❌ ' : '✅ '}${escapeHtml(ev.text || (ev.isError ? '执行失败' : '已完成'))}</span>
-            <span>${ev.numTurns || 0} 轮 · ${formatDuration(ev.durationMs)}</span>
-          `;
-          els.timeline.appendChild(div);
-        }
-        registerNode(nodeKey, div);
-      }
-    }
+    renderEventStream({
+      events: run.events || [],
+      idPrefix: run.id,
+      runStatus: run.status,
+      nodes: timelineNodes,
+      registerNode,
+      appendNode: (node) => els.timeline.appendChild(node),
+      subagents: Array.isArray(run.subagents)
+        ? run.subagents
+        : run.id === state.activeRun?.id
+        ? state.activeRun?.subagents || []
+        : [],
+      isSubagentView: false,
+      runId: run.id,
+    });
   }
 
   // Remove any stale nodes no longer in current thread
@@ -3328,7 +4421,7 @@ function jumpToTimelineNavItem(item) {
 function renderTimelineNav() {
   if (!els.timelineStage || !els.timelineNav) return;
   const thread = getActiveThread();
-  const nextItems = collectTimelineNavItems(thread);
+  const nextItems = state.subagentView ? [] : collectTimelineNavItems(thread);
 
   if (!thread || !nextItems.length) {
     els.timelineStage.classList.remove('has-nav');
@@ -3404,6 +4497,7 @@ function renderAll() {
   renderSettingsDrawer();
   renderRunStrip();
   renderTimeline();
+  renderInteractionSheet();
   if (state.openPopover === 'slash') {
     renderSlashList();
   }
@@ -3431,6 +4525,7 @@ async function switchProvider(nextProvider, { focusRunId = null, silent = false 
     state.isNewDraft = !runId;
     state.activeRun = null;
     state.selectedRunId = runId;
+    state.subagentView = null;
     state.filesExpanded = false;
     state.filesExpandedRunId = null;
     if (runId) {
@@ -4432,7 +5527,7 @@ async function saveWaitTimeoutSetting({ blurAfter = false } = {}) {
     if (blurAfter) els.waitTimeoutInput.blur();
     return;
   }
-  const clamped = Math.min(55, Math.max(5, n));
+  const clamped = Math.min(120, Math.max(5, n));
   const changed = clamped !== saved;
   // Backfill the normalized value in the input either way.
   els.waitTimeoutInput.value = String(clamped);
@@ -4535,6 +5630,7 @@ els.btnNew.addEventListener('click', () => {
   state.isNewDraft = true;
   state.activeRun = null;
   state.selectedRunId = null;
+  state.subagentView = null;
   renderAll();
   syncHostWorkspaceAndPoll();
   els.promptInput.focus();

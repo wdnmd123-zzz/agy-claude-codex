@@ -34,10 +34,10 @@ const __dirname = path.dirname(__filename);
 
 export const DEFAULT_WAIT_TIMEOUT_SEC = 45;
 export const MIN_WAIT_TIMEOUT_SEC = 5;
-export const MAX_WAIT_TIMEOUT_SEC = 55;
+export const MAX_WAIT_TIMEOUT_SEC = 120;
 
 /**
- * Normalize a wait-interval value (seconds) into the valid [5, 55] integer range.
+ * Normalize a wait-interval value (seconds) into the valid [5, 120] integer range.
  * Non-numeric / non-finite / empty values fall back to `fallback` (default 45).
  */
 export function normalizeWaitTimeoutSec(raw, fallback = DEFAULT_WAIT_TIMEOUT_SEC) {
@@ -224,6 +224,19 @@ export function createRunnerEngine(options = {}) {
     return text.slice(0, maxLen) + `\n... [已截断，共 ${text.length} 字符]`;
   }
 
+  function stripRuntimeFields(obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    const out = {};
+    for (const [key, value] of Object.entries(obj)) {
+      if (key.startsWith('_')) continue;
+      out[key] = value;
+    }
+    if (Array.isArray(out.subagents)) {
+      out.subagents = out.subagents.map((sub) => stripRuntimeFields(sub));
+    }
+    return out;
+  }
+
   function persistRunNow(run) {
     const existing = saveTimers.get(run.id);
     if (existing) {
@@ -233,13 +246,7 @@ export function createRunnerEngine(options = {}) {
     if (runs.get(run.id) !== run) return;
     try {
       const file = path.join(runsDir, `${run.id}.json`);
-      const snapshot = {
-        ...run,
-        _streamBlocks: undefined,
-        _configWarnings: undefined,
-        _usageState: undefined,
-        _contextMeta: undefined,
-      };
+      const snapshot = stripRuntimeFields(run);
       fs.writeFileSync(file, JSON.stringify(snapshot, null, 2), 'utf8');
     } catch {
       // ignore disk errors
@@ -279,12 +286,36 @@ export function createRunnerEngine(options = {}) {
     globalRevision += 1;
   }
 
+  function writeRunStdin(run, data) {
+    const child = run ? activeChildren.get(run.id) : null;
+    if (!child || !child.stdin || child.stdin.destroyed || !child.stdin.writable) return false;
+    try {
+      child.stdin.write(data);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function closeRunStdin(run) {
+    const child = run ? activeChildren.get(run.id) : null;
+    if (!child || !child.stdin || child.stdin.destroyed) return;
+    try {
+      if (child.stdin.writable) child.stdin.end();
+    } catch {
+      // ignore
+    }
+  }
+
   const providerInstances = {
     claude: createClaudeProvider({
       pushEvent,
       bumpRevision,
       schedulePersistRun,
       onRevision,
+      notifyWaiters: (runId) => notifyFinishWaiters(runId),
+      writeRunStdin,
+      closeRunStdin,
     }),
     codex: createCodexProvider({
       pushEvent,
@@ -1024,6 +1055,23 @@ export function createRunnerEngine(options = {}) {
               data.archived = false;
               data.archivedAt = null;
             }
+            // Drop any legacy runtime fields and normalize new persisted collections.
+            for (const key of Object.keys(data)) {
+              if (key.startsWith('_')) delete data[key];
+            }
+            if (!Array.isArray(data.subagents)) data.subagents = [];
+            data.pendingInteractions = [];
+            for (const sub of data.subagents) {
+              for (const key of Object.keys(sub || {})) {
+                if (key.startsWith('_')) delete sub[key];
+              }
+              if (!Array.isArray(sub.events)) sub.events = [];
+              if (sub.status === 'running') {
+                sub.status = data.status === 'completed' ? 'completed' : 'failed';
+                sub.finishedAt = sub.finishedAt || data.finishedAt || Date.now();
+                sub.liveStatus = sub.status === 'completed' ? '已完成' : '已结束';
+              }
+            }
             data.revision = globalRevision;
             loaded.push(data);
           }
@@ -1208,6 +1256,8 @@ export function createRunnerEngine(options = {}) {
       contextUsage: null,
       modifiedFiles: [],
       events: [],
+      subagents: [],
+      pendingInteractions: [],
       revision: globalRevision + 1,
       _streamBlocks: new Map(),
       _configWarnings: new Set(),
@@ -1305,10 +1355,25 @@ export function createRunnerEngine(options = {}) {
 
     activeChildren.set(runId, child);
 
-    // Feed prompt via UTF-8 stdin cleanly
+    // Feed prompt via UTF-8 stdin cleanly. Providers using bidirectional stream-json
+    // (Claude Code) keep stdin open for interactive control responses; all others
+    // (Codex) keep the original one-shot behavior and close stdin immediately.
     try {
-      child.stdin.write(effectivePrompt, 'utf8');
-      child.stdin.end();
+      child.stdin.on('error', () => {});
+    } catch {
+      // ignore
+    }
+    try {
+      if (providerImpl.usesStreamJsonInput) {
+        const line =
+          typeof providerImpl.formatStdinMessage === 'function'
+            ? providerImpl.formatStdinMessage(effectivePrompt)
+            : JSON.stringify({ type: 'user', message: { role: 'user', content: effectivePrompt } }) + '\n';
+        child.stdin.write(line, 'utf8');
+      } else {
+        child.stdin.write(effectivePrompt, 'utf8');
+        child.stdin.end();
+      }
     } catch {
       // ignore
     }
@@ -1352,6 +1417,8 @@ export function createRunnerEngine(options = {}) {
         run.liveStatus = '进程异常';
         run.finishedAt = Date.now();
         run.durationMs = run.finishedAt - run.startedAt;
+        providerImpl.cleanupRunWatchers?.(run, { flush: false });
+        run.pendingInteractions = [];
         pushEvent(run, { kind: 'stderr', text: run.error });
         persistRunNow(run);
         notifyFinishWaiters(runId);
@@ -1403,6 +1470,9 @@ export function createRunnerEngine(options = {}) {
           text: run.status === 'completed' ? '任务执行完成' : run.error,
         });
       }
+      // Final watcher flush + converge unfinished subagents and clear pending interactions.
+      providerImpl.cleanupRunWatchers?.(run, { flush: true });
+      run.pendingInteractions = [];
       // Flush any final usage event before settling the streaming-rate flag.
       settleContextUsage(run);
       bumpRevision(run);
@@ -1425,6 +1495,8 @@ export function createRunnerEngine(options = {}) {
     run.finishedAt = Date.now();
     run.durationMs = run.finishedAt - run.startedAt;
     settleContextUsage(run);
+    providerFor(run.provider).cleanupRunWatchers?.(run, { flush: true });
+    run.pendingInteractions = [];
     pushEvent(run, { kind: 'system', text: '任务已被用户或编排器手动停止。' });
 
     if (child) {
@@ -1455,6 +1527,8 @@ export function createRunnerEngine(options = {}) {
     if (run.status === 'running') {
       stopRun(runId);
     }
+    providerFor(run.provider).cleanupRunWatchers?.(run, { flush: false });
+    if (Array.isArray(run.pendingInteractions)) run.pendingInteractions = [];
     const pendingSave = saveTimers.get(runId);
     if (pendingSave) {
       clearTimeout(pendingSave);
@@ -1626,12 +1700,17 @@ export function createRunnerEngine(options = {}) {
       contextUsage: run.contextUsage || null,
       modifiedFiles: run.modifiedFiles,
       eventCount: run.events.length,
+      subagentCount: Array.isArray(run.subagents) ? run.subagents.length : 0,
+      runningSubagentCount: Array.isArray(run.subagents)
+        ? run.subagents.filter((s) => s && s.status === 'running').length
+        : 0,
       revision: run.revision,
     };
   }
 
   function serializeFullRun(run) {
     if (!run) return null;
+    const clean = stripRuntimeFields(run);
     return {
       ...summarizeRun(run),
       prompt: run.prompt,
@@ -1641,6 +1720,8 @@ export function createRunnerEngine(options = {}) {
       error: run.error,
       resultText: run.resultText,
       usage: run.usage || null,
+      subagents: Array.isArray(clean.subagents) ? clean.subagents : [],
+      pendingInteractions: Array.isArray(clean.pendingInteractions) ? clean.pendingInteractions : [],
       events: run.events.slice(-250),
     };
   }
@@ -1931,6 +2012,9 @@ export function createRunnerEngine(options = {}) {
       elapsedMs: run.status === 'running' ? Date.now() - run.startedAt : run.durationMs,
       modifiedFiles: run.modifiedFiles,
       recentTools,
+      pendingInteractions: Array.isArray(run.pendingInteractions)
+        ? run.pendingInteractions
+        : [],
       error: run.error,
       resultText: run.status === 'running' ? '' : truncateText(run.resultText, 6000),
     };
@@ -2276,6 +2360,154 @@ export function createRunnerEngine(options = {}) {
       };
     }
 
+    if (tool === 'app_respond_interaction') {
+      const run = runs.get(args.runId);
+      if (!run) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `未找到任务: ${args.runId}` }],
+        };
+      }
+      const pending = Array.isArray(run.pendingInteractions) ? run.pendingInteractions : [];
+      const requestId = typeof args.requestId === 'string' ? args.requestId.trim() : '';
+      const idx = requestId
+        ? pending.findIndex((p) => p && p.requestId === requestId)
+        : pending.length
+        ? 0
+        : -1;
+      if (idx < 0) {
+        return {
+          isError: true,
+          content: [
+            { type: 'text', text: `未找到挂起的交互请求: ${requestId || '(无)'}` },
+          ],
+        };
+      }
+      const interaction = pending[idx];
+      const action = args.action === 'deny' ? 'deny' : args.action === 'allow' ? 'allow' : '';
+      if (!action) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '参数 action 必须为 allow 或 deny' }],
+        };
+      }
+      const provider = providerFor(run.provider);
+      if (typeof provider.buildControlResponse !== 'function') {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '当前引擎不支持交互式控制请求' }],
+        };
+      }
+      const decision = {
+        action,
+        ...(args.answers && typeof args.answers === 'object' ? { answers: args.answers } : {}),
+        ...(typeof args.message === 'string' ? { message: args.message } : {}),
+        ...(args.updatedInput && typeof args.updatedInput === 'object'
+          ? { updatedInput: args.updatedInput }
+          : {}),
+      };
+      const child = activeChildren.get(run.id);
+      if (!child || !child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '任务进程未在运行，无法回应交互请求' }],
+        };
+      }
+      let line;
+      try {
+        line = provider.buildControlResponse(interaction, decision);
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `构造交互响应失败: ${err?.message || err}` }],
+        };
+      }
+      try {
+        child.stdin.write(line, 'utf8');
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `写入交互响应失败: ${err?.message || err}` }],
+        };
+      }
+      pending.splice(idx, 1);
+      run.pendingInteractions = pending;
+
+      // Record a human-readable decision/answer summary for history display.
+      const answers = decision.answers || null;
+      let summaryText = '';
+      if (interaction.kind === 'question') {
+        if (action === 'deny') {
+          summaryText = decision.message || '用户跳过/取消了提问';
+        } else if (answers) {
+          summaryText = Object.entries(answers)
+            .map(([q, a]) => `${q} → ${a}`)
+            .join('；');
+        } else {
+          summaryText = '已提交回答';
+        }
+      } else if (interaction.kind === 'plan_exit') {
+        summaryText =
+          action === 'allow'
+            ? '用户允许退出计划模式'
+            : decision.message || '用户拒绝退出计划模式';
+      } else {
+        const toolLabel = interaction.displayName || interaction.toolName || '工具';
+        summaryText =
+          action === 'allow'
+            ? `用户允许执行 ${toolLabel}`
+            : `用户拒绝执行 ${toolLabel}${decision.message ? `：${decision.message}` : ''}`;
+      }
+      if (interaction.toolUseId) {
+        for (let i = run.events.length - 1; i >= 0; i--) {
+          const ev = run.events[i];
+          if (ev.kind === 'tool_use' && ev.toolUseId === interaction.toolUseId) {
+            if (action === 'allow' && answers) ev.answers = answers;
+            ev.interactionAction = action;
+            ev.interactionMessage = decision.message || '';
+            break;
+          }
+        }
+      }
+      pushEvent(run, {
+        kind: 'interaction',
+        interactionKind: interaction.kind,
+        requestId: interaction.requestId,
+        toolName: interaction.toolName,
+        toolUseId: interaction.toolUseId || '',
+        parentToolUseId: interaction.parentToolUseId || '',
+        action,
+        answers,
+        message: decision.message || null,
+        input: interaction.input || {},
+        text: summaryText,
+      });
+
+      if (pending.length) {
+        const next = pending[0];
+        run.liveStatus =
+          next.kind === 'question'
+            ? '等待用户回答问题...'
+            : next.kind === 'plan_exit'
+            ? '等待确认退出计划模式...'
+            : `等待权限确认: ${next.displayName || next.toolName || '工具'}`;
+      } else if (run._resultReceived) {
+        run.liveStatus = '已完成';
+        closeRunStdin(run);
+      } else if (run.status === 'running') {
+        run.liveStatus =
+          action === 'allow' ? '已允许，继续执行...' : '已拒绝，继续执行...';
+      }
+      bumpRevision(run);
+      schedulePersistRun(run);
+      notifyFinishWaiters(run.id);
+      const payload = buildUiPayload(args.runId, conversationId, workspaceCwd);
+      return {
+        content: [{ type: 'text', text: action === 'allow' ? 'allowed' : 'denied' }],
+        structuredContent: payload,
+      };
+    }
+
     if (tool === 'app_stop_run') {
       stopRun(args.runId);
       const payload = buildUiPayload(args.runId, conversationId, workspaceCwd);
@@ -2594,7 +2826,13 @@ export function createRunnerEngine(options = {}) {
         run.liveStatus = '服务已关闭';
         run.finishedAt = run.finishedAt || Date.now();
       }
+      providerFor(run.provider).cleanupRunWatchers?.(run, { flush: false });
+      if (Array.isArray(run.pendingInteractions)) run.pendingInteractions = [];
     }
+    for (const t of saveTimers.values()) {
+      clearTimeout(t);
+    }
+    saveTimers.clear();
   }
 
   return {

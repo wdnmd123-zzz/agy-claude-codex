@@ -45,7 +45,7 @@ metadata:
    - 拿到 `runId` 后，顺手调用一次 `open_panel(provider="claude", runId=runId)`：右侧 `agy-Claude/Codex` 面板已打开时，会立即切到 Claude 引擎并聚焦该任务（面板为本机 Sidecar 直连，可秒级同步）；未打开时先提示用户从右侧 `+ → 插件` 打开。
    - 快捷入口：[agy-Claude/Codex](sidecar://agy-claude-codex/agy_claude_codex/)
 4. **等待完成（防超时分段等待）**：
-   - 循环调用 `claude_wait_task(runId=runId)`（**不要传 `timeoutSec`**，等待间隔由面板设置「Antigravity 读取间隔」控制，5～55 秒、默认 45 秒；任务提前完成会立即返回）。
+   - 循环调用 `claude_wait_task(runId=runId)`（**不要传 `timeoutSec`**，等待间隔由面板设置「Antigravity 读取间隔」控制，5～120 秒、默认 45 秒；任务提前完成会立即返回）。
    - 若返回 `status === "running"`，用 1 句中文简报当前进度（如轮次、最新执行的工具）后继续调用 `claude_wait_task(runId=runId)`，直到状态变为 `completed`、`failed` 或 `stopped`。
    - 如用户要求中止，调用 `claude_stop_task(runId=runId)`。
 
