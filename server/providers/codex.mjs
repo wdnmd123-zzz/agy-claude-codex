@@ -10,17 +10,10 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
-export const CODEX_VALID_EFFORTS = new Set([
-  'none',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra',
-  'persistent',
-]);
+// Strictly align with Codex Desktop's 4 standard reasoning tiers (低 / 中 / 高 / 极高).
+// Advanced/special catalog entries (max / ultra / persistent) are not placed on the slider.
+export const CODEX_DEFAULT_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
+export const CODEX_VALID_EFFORTS = new Set(CODEX_DEFAULT_EFFORT_IDS);
 export const CODEX_VALID_MODES = new Set([
   'workspace-write',
   'approve-for-me',
@@ -30,7 +23,15 @@ export const CODEX_VALID_MODES = new Set([
 ]);
 export const CODEX_DEFAULT_EFFORT = 'high';
 export const CODEX_DEFAULT_MODE = 'workspace-write';
-export const CODEX_DEFAULT_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
+
+export function normalizeCodexEffort(value) {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!raw) return null;
+  if (CODEX_VALID_EFFORTS.has(raw)) return raw;
+  if (raw === 'max' || raw === 'ultra' || raw === 'persistent') return 'xhigh';
+  if (raw === 'none' || raw === 'minimal') return 'low';
+  return null;
+}
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
 const CODEX_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
@@ -858,12 +859,15 @@ function normalizeCatalogEntry(entry) {
   const model = String(entry.slug || entry.id || entry.model || '').trim();
   if (!model) return null;
 
-  const supported = Array.isArray(entry.supported_reasoning_levels)
-    ? entry.supported_reasoning_levels
-        .map((level) => (typeof level === 'string' ? level : level?.effort))
-        .filter((level) => typeof level === 'string' && CODEX_VALID_EFFORTS.has(level))
-    : [];
-  const suggested = CODEX_VALID_EFFORTS.has(entry.default_reasoning_level) ? entry.default_reasoning_level : null;
+  const rawSupported = new Set(
+    Array.isArray(entry.supported_reasoning_levels)
+      ? entry.supported_reasoning_levels
+          .map((level) => (typeof level === 'string' ? level : level?.effort))
+          .filter((level) => typeof level === 'string' && CODEX_VALID_EFFORTS.has(level))
+      : []
+  );
+  const supported = CODEX_DEFAULT_EFFORT_IDS.filter((id) => rawSupported.has(id));
+  const suggested = normalizeCodexEffort(entry.default_reasoning_level);
 
   return {
     model,
@@ -908,7 +912,7 @@ export function readCodexUserSettings() {
         model: toml.model,
         label: toml.model,
         description: 'config.toml 中的默认模型',
-        suggestedEffort: CODEX_VALID_EFFORTS.has(toml.effort) ? toml.effort : null,
+        suggestedEffort: normalizeCodexEffort(toml.effort),
         supportedReasoningLevels: [],
         contextWindow: null,
         autoCompactWindow: null,
@@ -918,11 +922,10 @@ export function readCodexUserSettings() {
 
   const defaultModel = toml.model || availableModels[0]?.model || 'gpt-5.4';
   const defaultEntry = availableModels.find((m) => m.model === defaultModel) || availableModels[0];
-  const defaultEffort = CODEX_VALID_EFFORTS.has(toml.effort)
-    ? toml.effort
-    : CODEX_VALID_EFFORTS.has(defaultEntry?.suggestedEffort)
-    ? defaultEntry.suggestedEffort
-    : CODEX_DEFAULT_EFFORT;
+  const defaultEffort =
+    normalizeCodexEffort(toml.effort) ||
+    normalizeCodexEffort(defaultEntry?.suggestedEffort) ||
+    CODEX_DEFAULT_EFFORT;
 
   return {
     availableModels,

@@ -18,6 +18,7 @@ import {
   CODEX_VALID_MODES,
   createCodexProvider,
   findCodexExecutable,
+  normalizeCodexEffort,
   readCodexUserSettings,
 } from './providers/codex.mjs';
 import {
@@ -399,6 +400,12 @@ export function createRunnerEngine(options = {}) {
   // Persistent config: activeProvider + independent per-provider selections
   // ---------------------------------------------------------------------------
 
+  function normalizeEffortFor(providerId, value) {
+    if (providerId === 'codex') return normalizeCodexEffort(value);
+    const meta = PROVIDER_META[providerId];
+    return typeof value === 'string' && meta.validEfforts.has(value) ? value : null;
+  }
+
   function defaultProviderConfig(providerId) {
     const meta = PROVIDER_META[providerId];
     const settings = discoveredSettings[providerId];
@@ -407,9 +414,7 @@ export function createRunnerEngine(options = {}) {
         typeof settings.defaultModel === 'string' && settings.defaultModel.trim()
           ? settings.defaultModel.trim()
           : '',
-      effort: meta.validEfforts.has(settings.defaultEffort)
-        ? settings.defaultEffort
-        : meta.defaultEffort,
+      effort: normalizeEffortFor(providerId, settings.defaultEffort) || meta.defaultEffort,
       permissionMode: meta.defaultMode,
       ...(providerId === 'claude' ? { ultracode: false } : {}),
     };
@@ -422,7 +427,7 @@ export function createRunnerEngine(options = {}) {
     const legacyUltracode = providerId === 'claude' && raw.effort === 'ultracode';
     return {
       model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : fallback.model,
-      effort: meta.validEfforts.has(raw.effort) ? raw.effort : fallback.effort,
+      effort: normalizeEffortFor(providerId, raw.effort) || fallback.effort,
       permissionMode: meta.validModes.has(raw.permissionMode)
         ? raw.permissionMode
         : fallback.permissionMode,
@@ -492,8 +497,8 @@ export function createRunnerEngine(options = {}) {
 
     if (typeof patch.model === 'string' && patch.model.trim())
       providerCfg.model = patch.model.trim();
-    if (typeof patch.effort === 'string' && meta.validEfforts.has(patch.effort))
-      providerCfg.effort = patch.effort;
+    const normalizedPatchEffort = normalizeEffortFor(targetProvider, patch.effort);
+    if (normalizedPatchEffort) providerCfg.effort = normalizedPatchEffort;
     if (targetProvider === 'claude' && typeof patch.ultracode === 'boolean') {
       providerCfg.ultracode = patch.ultracode;
     }
@@ -1162,7 +1167,9 @@ export function createRunnerEngine(options = {}) {
 
     const effModel = (model && model.trim()) || cfg.model;
     const effEffort =
-      (effort && meta.validEfforts.has(effort) ? effort : cfg.effort) || meta.defaultEffort;
+      normalizeEffortFor(providerId, effort) ||
+      normalizeEffortFor(providerId, cfg.effort) ||
+      meta.defaultEffort;
     const effUltracode =
       providerId === 'claude'
         ? typeof ultracode === 'boolean'

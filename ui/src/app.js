@@ -6,7 +6,8 @@ import { createEffortSlider } from './effort-slider.js';
 // ---------------------------------------------------------------------------
 
 const CLAUDE_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const CODEX_FALLBACK_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
+const CODEX_DESKTOP_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
+const CODEX_DESKTOP_EFFORT_SET = new Set(CODEX_DESKTOP_EFFORT_IDS);
 
 const CLAUDE_EFFORT_LABELS = {
   low: 'Low',
@@ -16,13 +17,17 @@ const CLAUDE_EFFORT_LABELS = {
   max: 'Max',
 };
 
+// Match Codex Desktop's 4 standard reasoning tiers (低 / 中 / 高 / 极高).
 const CODEX_EFFORT_LABELS = {
-  none: 'None',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra High',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+};
+
+const CODEX_LEGACY_EFFORT_LABELS = {
+  none: '无',
+  minimal: '最低',
   max: 'Max',
   ultra: 'Ultra',
   persistent: 'Persistent',
@@ -500,9 +505,26 @@ function effortLabelsFor(provider = state.activeProvider) {
   return provider === 'codex' ? CODEX_EFFORT_LABELS : CLAUDE_EFFORT_LABELS;
 }
 
+function normalizeUiEffort(id, provider = state.activeProvider) {
+  if (provider !== 'codex') return id;
+  if (CODEX_DESKTOP_EFFORT_SET.has(id)) return id;
+  if (id === 'max' || id === 'ultra' || id === 'persistent') return 'xhigh';
+  if (id === 'none' || id === 'minimal') return 'low';
+  return id;
+}
+
 function effortLabel(id, provider = state.activeProvider) {
   const labels = effortLabelsFor(provider);
-  return labels[id] || CLAUDE_EFFORT_LABELS[id] || CODEX_EFFORT_LABELS[id] || id || 'High';
+  if (labels[id]) return labels[id];
+  if (provider === 'codex' && CODEX_LEGACY_EFFORT_LABELS[id]) {
+    return CODEX_LEGACY_EFFORT_LABELS[id];
+  }
+  return (
+    CLAUDE_EFFORT_LABELS[id] ||
+    CODEX_EFFORT_LABELS[id] ||
+    id ||
+    (provider === 'codex' ? '高' : 'High')
+  );
 }
 
 function modeInfo(id) {
@@ -510,16 +532,25 @@ function modeInfo(id) {
   return modes.find((m) => m.id === id) || modes[0];
 }
 
-// Each engine uses its own native effort tiers and English labels:
+// Each engine uses its own native effort tiers:
 // - Claude Code: low / medium / high / xhigh / max (plus separate Ultracode toggle)
-// - Codex: per-model supportedReasoningLevels from the catalog, falling back to low / medium / high / xhigh
+// - Codex: matches Codex Desktop's 4 standard tiers (low / medium / high / xhigh -> 低 / 中 / 高 / 极高)
 function levelsForModel(modelInfo, provider = state.activeProvider) {
   const labels = effortLabelsFor(provider);
+  if (provider === 'codex') {
+    const rawSet = new Set(
+      Array.isArray(modelInfo?.supportedReasoningLevels)
+        ? modelInfo.supportedReasoningLevels.filter((id) => CODEX_DESKTOP_EFFORT_SET.has(id))
+        : []
+    );
+    const matched = CODEX_DESKTOP_EFFORT_IDS.filter((id) => rawSet.has(id));
+    const ids = matched.length >= 2 ? matched : CODEX_DESKTOP_EFFORT_IDS;
+    return ids.map((id) => ({ id, label: labels[id] || id }));
+  }
   const supported = Array.isArray(modelInfo?.supportedReasoningLevels)
     ? modelInfo.supportedReasoningLevels.filter((id) => labels[id])
     : [];
-  const fallbackIds = provider === 'codex' ? CODEX_FALLBACK_EFFORT_IDS : CLAUDE_EFFORT_IDS;
-  const ids = supported.length >= 2 ? supported : fallbackIds;
+  const ids = supported.length >= 2 ? supported : CLAUDE_EFFORT_IDS;
   return ids.map((id) => ({ id, label: labels[id] || id }));
 }
 
@@ -553,7 +584,8 @@ function currentModelInfo() {
 
 function syncEffortLevels() {
   const info = currentModelInfo();
-  const chosen = effortSlider.setLevels(levelsForModel(info), state.config.effort, info?.suggestedEffort);
+  const desired = normalizeUiEffort(state.config.effort);
+  const chosen = effortSlider.setLevels(levelsForModel(info), desired, info?.suggestedEffort);
   if (chosen && chosen !== state.config.effort) {
     state.config.effort = chosen;
     updateConfig({ effort: chosen }).catch(() => {});
@@ -2293,7 +2325,8 @@ function renderControls() {
       ${item.model === cfg.model ? '<span class="check-mark">✓</span>' : ''}
     `;
     div.addEventListener('click', async () => {
-      const chosen = effortSlider.setLevels(levelsForModel(item), state.config.effort, item.suggestedEffort);
+      const desired = normalizeUiEffort(state.config.effort);
+      const chosen = effortSlider.setLevels(levelsForModel(item), desired, item.suggestedEffort);
       const patch = { model: item.model };
       if (chosen && chosen !== state.config.effort) {
         state.config.effort = chosen;
