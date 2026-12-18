@@ -417,6 +417,7 @@ export function createRunnerEngine(options = {}) {
       effort: normalizeEffortFor(providerId, settings.defaultEffort) || meta.defaultEffort,
       permissionMode: meta.defaultMode,
       ...(providerId === 'claude' ? { ultracode: false } : {}),
+      ...(providerId === 'codex' ? { fastMode: Boolean(settings.defaultFastMode) } : {}),
     };
   }
 
@@ -432,6 +433,9 @@ export function createRunnerEngine(options = {}) {
         ? raw.permissionMode
         : fallback.permissionMode,
       ...(providerId === 'claude' ? { ultracode: Boolean(raw.ultracode || legacyUltracode) } : {}),
+      ...(providerId === 'codex'
+        ? { fastMode: typeof raw.fastMode === 'boolean' ? raw.fastMode : Boolean(fallback.fastMode) }
+        : {}),
     };
   }
 
@@ -501,6 +505,9 @@ export function createRunnerEngine(options = {}) {
     if (normalizedPatchEffort) providerCfg.effort = normalizedPatchEffort;
     if (targetProvider === 'claude' && typeof patch.ultracode === 'boolean') {
       providerCfg.ultracode = patch.ultracode;
+    }
+    if (targetProvider === 'codex' && typeof patch.fastMode === 'boolean') {
+      providerCfg.fastMode = patch.fastMode;
     }
     if (typeof patch.permissionMode === 'string' && meta.validModes.has(patch.permissionMode)) {
       providerCfg.permissionMode = patch.permissionMode;
@@ -644,6 +651,7 @@ export function createRunnerEngine(options = {}) {
       model: active.model,
       effort: active.effort,
       ultracode: activeProvider === 'claude' ? Boolean(active.ultracode) : false,
+      fastMode: activeProvider === 'codex' ? Boolean(active.fastMode) : false,
       permissionMode: active.permissionMode,
       providers: currentConfig.providers,
       defaultCwd: currentConfig.defaultCwd,
@@ -1156,6 +1164,7 @@ export function createRunnerEngine(options = {}) {
     model,
     effort,
     ultracode,
+    fastMode,
     permissionMode,
     source = 'antigravity',
     attachments = [],
@@ -1177,6 +1186,12 @@ export function createRunnerEngine(options = {}) {
           : effort === 'ultracode'
           ? true
           : Boolean(cfg.ultracode)
+        : false;
+    const effFastMode =
+      providerId === 'codex'
+        ? typeof fastMode === 'boolean'
+          ? fastMode
+          : Boolean(cfg.fastMode)
         : false;
     const effMode =
       (permissionMode && meta.validModes.has(permissionMode)
@@ -1242,6 +1257,7 @@ export function createRunnerEngine(options = {}) {
       model: effModel,
       effort: effEffort,
       ultracode: effUltracode,
+      fastMode: effFastMode,
       permissionMode: effMode,
       resumeFrom: resumeSessionId || null,
       sessionId: resumeSessionId || null,
@@ -1299,6 +1315,7 @@ export function createRunnerEngine(options = {}) {
       model: effModel,
       effort: effEffort,
       ultracode: effUltracode,
+      fastMode: effFastMode,
       permissionMode: effMode,
       resumeSessionId,
       attachments: cleanAttachments,
@@ -1984,6 +2001,7 @@ export function createRunnerEngine(options = {}) {
         model: cfg.model,
         effort: cfg.effort,
         ...(providerId === 'claude' ? { ultracode: Boolean(cfg.ultracode) } : {}),
+        ...(providerId === 'codex' ? { fastMode: Boolean(cfg.fastMode) } : {}),
         permissionMode: cfg.permissionMode,
         defaultCwd: currentConfig.defaultCwd,
         followConversationCwd: currentConfig.followConversationCwd,
@@ -2057,6 +2075,7 @@ export function createRunnerEngine(options = {}) {
       model: args.model,
       effort: args.effort,
       ultracode: args.ultracode,
+      fastMode: args.fastMode,
       permissionMode: args.permissionMode,
       source: 'antigravity',
     });
@@ -2064,7 +2083,7 @@ export function createRunnerEngine(options = {}) {
     const payload = buildUiPayload(run.id, convId, workspaceCwd);
     const label = providerMeta(provider).label;
     const waitTool = provider === 'codex' ? 'codex_wait_task' : 'claude_wait_task';
-    const effortDesc = `${run.effort}${run.ultracode ? ' + Ultracode' : ''}`;
+    const effortDesc = `${run.effort}${run.ultracode ? ' + Ultracode' : ''}${run.fastMode ? ' · 1.5x 快速' : ''}`;
     return {
       content: [
         {
@@ -2122,7 +2141,7 @@ export function createRunnerEngine(options = {}) {
         content: [
           {
             type: 'text',
-            text: `agy-Claude/Codex 面板已就绪。引擎: ${label} | 模型: ${payload.config.model} | 强度: ${payload.config.effort}${payload.config.ultracode ? ' + Ultracode' : ''} | 权限模式: ${payload.config.permissionMode} | 目录: ${payload.config.effectiveCwd} | ${activeText}${cliHint}`,
+            text: `agy-Claude/Codex 面板已就绪。引擎: ${label} | 模型: ${payload.config.model} | 强度: ${payload.config.effort}${payload.config.ultracode ? ' + Ultracode' : ''}${payload.config.fastMode ? ' · 1.5x 快速' : ''} | 权限模式: ${payload.config.permissionMode} | 目录: ${payload.config.effectiveCwd} | ${activeText}${cliHint}`,
           },
         ],
         structuredContent: payload,

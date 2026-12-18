@@ -209,6 +209,76 @@ function paintSpark(ctx, w, h, progress, flow, clock, energy, pal) {
   ctx.globalAlpha = 1;
 }
 
+// Official Codex Desktop Persistent nebula + drifting circular starfield (full pill width, no seam).
+function paintPersistentCosmos(ctx, w, h, progress, flow, clock, light) {
+  ctx.clearRect(0, 0, w, h);
+  if (w <= 0 || h <= 0) return;
+
+  ctx.save();
+  ctx.globalAlpha = 0.4 + 0.6 * progress;
+
+  // Deep cosmic purple base gradient (darker indigo edges, luminous violet-lavender center glow)
+  const baseGrad = ctx.createLinearGradient(0, 0, w, 0);
+  if (light) {
+    baseGrad.addColorStop(0, '#3e1a9e');
+    baseGrad.addColorStop(0.26, '#5627c9');
+    baseGrad.addColorStop(0.55, '#7c4ee0');
+    baseGrad.addColorStop(0.82, '#5c2cc7');
+    baseGrad.addColorStop(1, '#461db0');
+  } else {
+    baseGrad.addColorStop(0, '#2a166b');
+    baseGrad.addColorStop(0.24, '#3e218e');
+    baseGrad.addColorStop(0.54, '#6b42c4');
+    baseGrad.addColorStop(0.82, '#47249b');
+    baseGrad.addColorStop(1, '#311a7a');
+  }
+  ctx.fillStyle = baseGrad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Drifting radial nebula bloom (mirrors Codex Gradient-XYvFYG[data-persistent=true]:after)
+  ctx.globalCompositeOperation = 'screen';
+  const shift = ((flow * 36) % (w + 120)) - 60;
+  for (let k = 0; k < 2; k++) {
+    const cx = k === 0 ? shift : shift - (w + 120);
+    const rg = ctx.createRadialGradient(cx + w * 0.5, h * 0.85, 2, cx + w * 0.5, h * 0.5, w * 0.52);
+    rg.addColorStop(0, light ? 'rgba(180, 139, 255, 0.55)' : 'rgba(178, 140, 255, 0.44)');
+    rg.addColorStop(0.55, light ? 'rgba(139, 92, 246, 0.24)' : 'rgba(124, 77, 255, 0.18)');
+    rg.addColorStop(1, 'rgba(69, 37, 160, 0)');
+    ctx.fillStyle = rg;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  // Soft circular drifting starfield (mirrors Codex Orbit-SYetsL circular specks, zero square artifacts)
+  const starCount = 34;
+  for (let i = 0; i < starCount; i++) {
+    const speed = 7 + hash2(i, 1, 13) * 14;
+    const baseX = hash2(i, 2, 23) * (w + 24);
+    const px = ((baseX - flow * speed) % (w + 24) + (w + 24)) % (w + 24) - 12;
+    const py =
+      h * (0.16 + 0.68 * hash2(i, 3, 31)) +
+      Math.sin(clock * (0.9 + hash2(i, 4, 43) * 1.1) + i * 1.7) * 2.1;
+    const r = 0.58 + hash2(i, 5, 53) * 1.15;
+    const twinkle = 0.52 + 0.48 * Math.sin(clock * (1.4 + hash2(i, 6, 67)) + i * 2.3);
+    const alpha = (0.34 + 0.56 * twinkle).toFixed(3);
+
+    ctx.fillStyle = `rgba(244, 238, 255, ${alpha})`;
+    ctx.beginPath();
+    ctx.arc(px, py, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (r > 1.2) {
+      ctx.fillStyle = `rgba(218, 198, 255, ${(0.18 * twinkle).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, r * 2.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+  drawGlassSheen(ctx, w, h, [146, 98, 248], 0.34);
+  ctx.globalAlpha = 1;
+}
+
 function prefersReducedMotion() {
   try {
     return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
@@ -269,6 +339,7 @@ export function createEffortSlider({
   theme = 'claude',
   onSelect,
   onDragEnd,
+  onOverrideClick,
 }) {
   let levelsArr = Array.isArray(levels) ? levels.filter((l) => l && l.id).slice() : [];
   let count = levelsArr.length;
@@ -324,6 +395,18 @@ export function createEffortSlider({
   const notchEl = document.createElement('div');
   notchEl.className = 'ces-knob-notch';
   knobEl.appendChild(notchEl);
+  const infinityEl = document.createElement('span');
+  infinityEl.className = 'ces-knob-infinity';
+  infinityEl.setAttribute('aria-hidden', 'true');
+  infinityEl.innerHTML =
+    '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.7 6.1a2.9 2.9 0 1 0 0 5.8c1.7 0 2.7-1.45 3.3-2.9.6-1.45 1.6-2.9 3.3-2.9a2.9 2.9 0 1 1 0 5.8c-1.7 0-2.7-1.45-3.3-2.9-.6-1.45-1.6-2.9-3.3-2.9z"/></svg>';
+  knobEl.appendChild(infinityEl);
+  knobEl.addEventListener('pointerdown', (e) => {
+    if (!isOverrideActive()) return;
+    e.stopPropagation();
+    e.preventDefault();
+    onOverrideClick?.(overrideState);
+  });
   trackEl.appendChild(knobEl);
 
   rootEl.appendChild(trackEl);
@@ -339,6 +422,7 @@ export function createEffortSlider({
   let draftPct = null;
   let visible = false;
   let lastShownMax = null;
+  let overrideState = null; // e.g. { id: 'persistent', label: 'Persistent' } when off-slider mode is active
 
   const motion = { x: pctFor(officialIdx), v: 0, target: pctFor(officialIdx) };
   let motionRaf = null;
@@ -374,8 +458,15 @@ export function createEffortSlider({
     return officialIdx;
   }
 
+  function isOverrideActive() {
+    return !dragging && Boolean(overrideState);
+  }
+
   function activePaletteFor(idx) {
     if (themeKey !== 'codex') return palette;
+    if (isOverrideActive() && CODEX_TIER_PALETTES[overrideState.id]) {
+      return CODEX_TIER_PALETTES[overrideState.id];
+    }
     const id = levelsArr[Math.max(0, Math.min(count - 1, idx))]?.id;
     return (id && CODEX_TIER_PALETTES[id]) || palette;
   }
@@ -393,11 +484,12 @@ export function createEffortSlider({
     return document.documentElement.dataset.theme === 'light';
   }
 
-  function valueColorFor(idx) {
+  function valueColorFor(idx, explicitId = null) {
     const safe = Math.max(0, Math.min(count - 1, idx));
     const light = isLightTheme();
     if (themeKey === 'codex') {
-      const tierPal = CODEX_TIER_PALETTES[levelsArr[safe]?.id];
+      const targetId = explicitId || (isOverrideActive() ? overrideState.id : levelsArr[safe]?.id);
+      const tierPal = targetId ? CODEX_TIER_PALETTES[targetId] : null;
       if (tierPal) return light ? tierPal.accentTextLight : tierPal.accentTextDark;
     }
     const low = light ? palette.accentLowLight : palette.accentLow;
@@ -420,10 +512,11 @@ export function createEffortSlider({
 
   function syncHeader(idx) {
     const safe = Math.max(0, Math.min(count - 1, idx));
-    const item = levelsArr[safe];
+    const override = isOverrideActive() ? overrideState : null;
+    const item = override || levelsArr[safe];
     const pal = activePaletteFor(safe);
     const isSpecialTier = themeKey === 'codex' && Boolean(CODEX_TIER_PALETTES[item?.id]);
-    const isMax = safe === count - 1 || isSpecialTier;
+    const isMax = Boolean(override) || safe === count - 1 || isSpecialTier;
     const accentRgb = pal.core.join(', ');
 
     if (lastShownMax !== null && (isMax !== lastShownMax || isSpecialTier)) {
@@ -449,7 +542,7 @@ export function createEffortSlider({
           }, 260);
         }
       }
-      valueEl.style.color = valueColorFor(safe);
+      valueEl.style.color = valueColorFor(safe, override?.id || null);
     }
 
     rootEl.setAttribute('aria-valuenow', String(safe));
@@ -486,7 +579,10 @@ export function createEffortSlider({
       }
     }
 
-    const tw = Math.max(1, Math.round(KNOB_RADIUS + (trackWidth - KNOB_RADIUS * 2) * currentPct));
+    const override = isOverrideActive() ? overrideState : null;
+    const tw = override
+      ? Math.max(1, Math.round(trackWidth))
+      : Math.max(1, Math.round(KNOB_RADIUS + (trackWidth - KNOB_RADIUS * 2) * currentPct));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const pxW = Math.max(1, Math.round(tw * dpr));
     const pxH = Math.max(1, Math.round(trackHeight * dpr));
@@ -494,7 +590,11 @@ export function createEffortSlider({
     if (canvasEl.height !== pxH) canvasEl.height = pxH;
     ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    paintSpark(ctx2d, tw, trackHeight, progress, flowTime * 0.72, clockTime, currentEnergy, pal);
+    if (override && override.id === 'persistent') {
+      paintPersistentCosmos(ctx2d, tw, trackHeight, progress, flowTime * 0.65, clockTime, isLightTheme());
+    } else {
+      paintSpark(ctx2d, tw, trackHeight, progress, flowTime * 0.72, clockTime, currentEnergy, pal);
+    }
 
     if (!reduced && visible && currentEnergy > 0) {
       canvasRaf = requestAnimationFrame(stepCanvas);
@@ -513,17 +613,26 @@ export function createEffortSlider({
   }
 
   function applyVisual(pct, idx) {
-    const p = clamp01(pct);
+    const override = isOverrideActive() ? overrideState : null;
+    const p = override ? 1 : clamp01(pct);
     currentPct = p;
     const offset = offsetCssFor(p);
     const pal = activePaletteFor(idx);
     const accentRgb = pal.core.join(', ');
 
+    if (override) rootEl.setAttribute('data-override', override.id);
+    else rootEl.removeAttribute('data-override');
     rootEl.style.setProperty('--ces-accent-rgb', accentRgb);
-    trackEl.style.setProperty('--ces-fill', offset);
-    fillEl.style.width = offset;
-    fillEl.style.background = fillBgFor(p, pal);
-    knobEl.style.left = offset;
+    trackEl.style.setProperty('--ces-fill', override ? '100%' : offset);
+    fillEl.style.width = override ? '100%' : offset;
+    canvasEl.style.width = override ? '100%' : '';
+    fillEl.style.background =
+      override && override.id === 'persistent'
+        ? isLightTheme()
+          ? 'linear-gradient(90deg, #3e1a9e 0%, #5627c9 26%, #7c4ee0 55%, #5c2cc7 82%, #461db0 100%)'
+          : 'linear-gradient(90deg, #2a166b 0%, #3e218e 24%, #6b42c4 54%, #47249b 82%, #311a7a 100%)'
+        : fillBgFor(p, pal);
+    knobEl.style.left = override ? `calc(100% - ${KNOB_RADIUS}px)` : offset;
 
     currentEnergy = p;
     const energyOn = currentEnergy > 0 ? '1' : '0';
@@ -637,7 +746,8 @@ export function createEffortSlider({
     knobEl.classList.remove('is-dragging');
     releaseCapture();
 
-    if (!cancelled && finalIdx !== officialIdx) {
+    if (!cancelled && (finalIdx !== officialIdx || overrideState)) {
+      overrideState = null;
       officialIdx = finalIdx;
       onSelect?.(levelsArr[finalIdx], finalIdx);
     }
@@ -753,7 +863,8 @@ export function createEffortSlider({
 
     e.preventDefault();
     e.stopPropagation();
-    if (next === officialIdx) return;
+    if (next === officialIdx && !overrideState) return;
+    overrideState = null;
     officialIdx = next;
     snapIdx = next;
     onSelect?.(levelsArr[next], next);
@@ -801,12 +912,24 @@ export function createEffortSlider({
       palette = THEMES[themeKey] || THEMES.claude;
       applyVisual(motion.x, shownIdx());
     },
+    setOverride(nextOverride) {
+      overrideState =
+        nextOverride && nextOverride.id
+          ? { id: String(nextOverride.id), label: String(nextOverride.label || nextOverride.id) }
+          : null;
+      if (!dragging) {
+        applyVisual(motion.x, shownIdx());
+      }
+    },
     refreshColors() {
       syncHeader(shownIdx());
     },
     getColor(effortId) {
+      if (themeKey === 'codex' && effortId && CODEX_TIER_PALETTES[effortId]) {
+        return valueColorFor(officialIdx, effortId);
+      }
       const idx = effortId ? levelsArr.findIndex((l) => l.id === effortId) : officialIdx;
-      return valueColorFor(idx === -1 ? officialIdx : idx);
+      return valueColorFor(idx === -1 ? officialIdx : idx, effortId || null);
     },
     // Rebuild the tick marks when the selected model exposes a different set of
     // supported reasoning levels. Returns the effort actually selected: if the

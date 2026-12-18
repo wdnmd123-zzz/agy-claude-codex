@@ -6,7 +6,8 @@ import { createEffortSlider } from './effort-slider.js';
 // ---------------------------------------------------------------------------
 
 const CLAUDE_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const CODEX_EFFORT_IDS = [
+// Regular Codex slider tiers (Persistent is controlled by its dedicated toggle below the slider).
+const CODEX_SLIDER_EFFORT_IDS = [
   'none',
   'minimal',
   'low',
@@ -15,7 +16,6 @@ const CODEX_EFFORT_IDS = [
   'xhigh',
   'max',
   'ultra',
-  'persistent',
 ];
 const CODEX_FALLBACK_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
 const CODEX_FULL_ACCESS_MODES = new Set(['danger-full-access', 'bypass']);
@@ -175,6 +175,7 @@ const state = {
     model: '',
     effort: 'xhigh',
     ultracode: false,
+    fastMode: false,
     permissionMode: 'auto',
     defaultCwd: '',
     effectiveCwd: '',
@@ -185,6 +186,7 @@ const state = {
     conversationCwd: '',
   },
   availableModels: [],
+  lastCodexSliderEffort: null,
   skills: [],
   attachments: [],
   runs: [],
@@ -329,6 +331,12 @@ const els = {
   effortSliderWrap: document.getElementById('effortSliderWrap'),
   ultracodeRow: document.getElementById('ultracodeRow'),
   chkUltracode: document.getElementById('chkUltracode'),
+  codexPersistentRow: document.getElementById('codexPersistentRow'),
+  codexPersistentDesc: document.getElementById('codexPersistentDesc'),
+  chkCodexPersistent: document.getElementById('chkCodexPersistent'),
+  codexFastModeRow: document.getElementById('codexFastModeRow'),
+  codexFastModeDesc: document.getElementById('codexFastModeDesc'),
+  chkCodexFastMode: document.getElementById('chkCodexFastMode'),
   modePopover: document.getElementById('modePopover'),
   modeList: document.getElementById('modeList'),
   extraPopover: document.getElementById('extraPopover'),
@@ -389,6 +397,7 @@ const els = {
   selectedModelText: document.getElementById('selectedModelText'),
   selectedEffortText: document.getElementById('selectedEffortText'),
   selectedUltracodeTag: document.getElementById('selectedUltracodeTag'),
+  selectedFastModeTag: document.getElementById('selectedFastModeTag'),
   btnModePicker: document.getElementById('btnModePicker'),
   selectedModeIcon: document.getElementById('selectedModeIcon'),
   selectedModeText: document.getElementById('selectedModeText'),
@@ -535,18 +544,30 @@ function modeInfo(id) {
 }
 
 // Each engine uses its own native effort tiers:
-// - Claude Code: low / medium / high / xhigh / max (plus separate Ultracode toggle)
-// - Codex: per-model supportedReasoningLevels from models_cache.json / config.toml
-//   (none / minimal / low / medium / high / xhigh / max / ultra / persistent)
+// - Claude Code: low / medium / high / xhigh / max (plus separate Ultracode toggle below slider)
+// - Codex: per-model slider tiers from models_cache.json (none / minimal / low / medium / high / xhigh / max / ultra);
+//   Persistent and Fast mode (1.5x) live in dedicated toggles below the slider, matching Codex client UX.
+function modelSupportsPersistent(modelInfo) {
+  return (
+    Array.isArray(modelInfo?.supportedReasoningLevels) &&
+    modelInfo.supportedReasoningLevels.includes('persistent')
+  );
+}
+
+function modelSupportsFastMode(modelInfo) {
+  if (!modelInfo || typeof modelInfo !== 'object') return true;
+  return modelInfo.supportsFastMode !== false;
+}
+
 function levelsForModel(modelInfo, provider = state.activeProvider) {
   const labels = effortLabelsFor(provider);
   if (provider === 'codex') {
     const rawSet = new Set(
       Array.isArray(modelInfo?.supportedReasoningLevels)
-        ? modelInfo.supportedReasoningLevels.filter((id) => labels[id])
+        ? modelInfo.supportedReasoningLevels.filter((id) => labels[id] && id !== 'persistent')
         : []
     );
-    const matched = CODEX_EFFORT_IDS.filter((id) => rawSet.has(id));
+    const matched = CODEX_SLIDER_EFFORT_IDS.filter((id) => rawSet.has(id));
     const ids = matched.length >= 2 ? matched : CODEX_FALLBACK_EFFORT_IDS;
     return ids.map((id) => ({ id, label: labels[id] || id }));
   }
@@ -561,23 +582,88 @@ function isUltracodeActive() {
   return state.activeProvider === 'claude' && Boolean(state.config.ultracode);
 }
 
+function isCodexPersistentActive() {
+  return state.activeProvider === 'codex' && state.config.effort === 'persistent';
+}
+
+function isCodexFastModeActive() {
+  return state.activeProvider === 'codex' && Boolean(state.config.fastMode);
+}
+
+function resolveCodexSliderFallback(modelInfo) {
+  const sliderLevels = levelsForModel(modelInfo, 'codex');
+  const ids = sliderLevels.map((l) => l.id);
+  if (state.lastCodexSliderEffort && ids.includes(state.lastCodexSliderEffort)) {
+    return state.lastCodexSliderEffort;
+  }
+  if (modelInfo?.suggestedEffort && ids.includes(modelInfo.suggestedEffort)) {
+    return modelInfo.suggestedEffort;
+  }
+  if (ids.includes('xhigh')) return 'xhigh';
+  if (ids.includes('high')) return 'high';
+  return ids[0] || 'high';
+}
+
 function renderUltracodeState() {
   const isClaude = state.activeProvider === 'claude';
-  const active = isUltracodeActive();
+  const isCodex = state.activeProvider === 'codex';
+  const ultracodeActive = isUltracodeActive();
+  const info = currentModelInfo();
+
   if (els.ultracodeRow) {
     els.ultracodeRow.classList.toggle('visible', isClaude);
-    els.ultracodeRow.classList.toggle('active', active);
+    els.ultracodeRow.classList.toggle('active', ultracodeActive);
   }
   if (els.chkUltracode) {
-    els.chkUltracode.checked = active;
+    els.chkUltracode.checked = ultracodeActive;
   }
+
+  const persistentSupported = isCodex && modelSupportsPersistent(info);
+  const persistentActive = isCodexPersistentActive();
+  const persistentDisabled = isCodex && !persistentSupported && !persistentActive;
+  if (els.codexPersistentRow) {
+    els.codexPersistentRow.classList.toggle('visible', isCodex);
+    els.codexPersistentRow.classList.toggle('active', persistentActive);
+    els.codexPersistentRow.classList.toggle('is-disabled', persistentDisabled);
+  }
+  if (els.chkCodexPersistent) {
+    els.chkCodexPersistent.checked = persistentActive;
+    els.chkCodexPersistent.disabled = persistentDisabled;
+  }
+  if (els.codexPersistentDesc) {
+    els.codexPersistentDesc.textContent = persistentDisabled
+      ? '当前模型不支持 Persistent'
+      : '持续深度推进长耗时任务（替代上方思考强度）';
+  }
+
+  const fastSupported = isCodex && modelSupportsFastMode(info);
+  const fastActive = isCodexFastModeActive();
+  const fastDisabled = isCodex && !fastSupported && !fastActive;
+  if (els.codexFastModeRow) {
+    els.codexFastModeRow.classList.toggle('visible', isCodex);
+    els.codexFastModeRow.classList.toggle('active', fastActive);
+    els.codexFastModeRow.classList.toggle('is-disabled', fastDisabled);
+  }
+  if (els.chkCodexFastMode) {
+    els.chkCodexFastMode.checked = fastActive;
+    els.chkCodexFastMode.disabled = fastDisabled;
+  }
+  if (els.codexFastModeDesc) {
+    els.codexFastModeDesc.textContent = fastDisabled
+      ? '当前模型不支持快速模式'
+      : '1.5 倍速度，用量更多（独立于思考强度）';
+  }
+
   if (els.selectedEffortText) {
     els.selectedEffortText.textContent = effortLabel(state.config.effort);
     const color = effortSlider?.getColor?.(state.config.effort);
     if (color) els.selectedEffortText.style.color = color;
   }
   if (els.selectedUltracodeTag) {
-    els.selectedUltracodeTag.style.display = active ? 'inline-flex' : 'none';
+    els.selectedUltracodeTag.style.display = ultracodeActive ? 'inline-flex' : 'none';
+  }
+  if (els.selectedFastModeTag) {
+    els.selectedFastModeTag.style.display = fastActive ? 'inline-flex' : 'none';
   }
 }
 
@@ -587,11 +673,36 @@ function currentModelInfo() {
 
 function syncEffortLevels() {
   const info = currentModelInfo();
+  const levels = levelsForModel(info);
+  if (state.activeProvider === 'codex' && state.config.effort === 'persistent') {
+    if (modelSupportsPersistent(info)) {
+      const underlying = resolveCodexSliderFallback(info);
+      effortSlider.setLevels(levels, underlying, info?.suggestedEffort);
+      effortSlider.setOverride({ id: 'persistent', label: effortLabel('persistent', 'codex') });
+      renderUltracodeState();
+      return;
+    }
+    const fallback = resolveCodexSliderFallback(info);
+    effortSlider.setOverride(null);
+    const chosen = effortSlider.setLevels(levels, fallback, info?.suggestedEffort);
+    if (chosen && chosen !== state.config.effort) {
+      state.config.effort = chosen;
+      state.lastCodexSliderEffort = chosen;
+      updateConfig({ effort: chosen }).catch(() => {});
+    }
+    renderUltracodeState();
+    return;
+  }
+
+  effortSlider.setOverride(null);
   const chosen = effortSlider.setLevels(
-    levelsForModel(info),
+    levels,
     state.config.effort,
     info?.suggestedEffort
   );
+  if (state.activeProvider === 'codex' && chosen && chosen !== 'persistent') {
+    state.lastCodexSliderEffort = chosen;
+  }
   if (chosen && chosen !== state.config.effort) {
     state.config.effort = chosen;
     updateConfig({ effort: chosen }).catch(() => {});
@@ -2331,15 +2442,42 @@ function renderControls() {
       ${item.model === cfg.model ? '<span class="check-mark">✓</span>' : ''}
     `;
     div.addEventListener('click', async () => {
-      const chosen = effortSlider.setLevels(
-        levelsForModel(item),
-        state.config.effort,
-        item.suggestedEffort
-      );
       const patch = { model: item.model };
-      if (chosen && chosen !== state.config.effort) {
-        state.config.effort = chosen;
-        patch.effort = chosen;
+      if (state.activeProvider === 'codex' && state.config.effort === 'persistent') {
+        if (modelSupportsPersistent(item)) {
+          effortSlider.setLevels(
+            levelsForModel(item),
+            resolveCodexSliderFallback(item),
+            item.suggestedEffort
+          );
+          effortSlider.setOverride({ id: 'persistent', label: effortLabel('persistent', 'codex') });
+        } else {
+          effortSlider.setOverride(null);
+          const chosen = effortSlider.setLevels(
+            levelsForModel(item),
+            resolveCodexSliderFallback(item),
+            item.suggestedEffort
+          );
+          if (chosen && chosen !== state.config.effort) {
+            state.config.effort = chosen;
+            state.lastCodexSliderEffort = chosen;
+            patch.effort = chosen;
+          }
+        }
+      } else {
+        effortSlider.setOverride(null);
+        const chosen = effortSlider.setLevels(
+          levelsForModel(item),
+          state.config.effort,
+          item.suggestedEffort
+        );
+        if (state.activeProvider === 'codex' && chosen && chosen !== 'persistent') {
+          state.lastCodexSliderEffort = chosen;
+        }
+        if (chosen && chosen !== state.config.effort) {
+          state.config.effort = chosen;
+          patch.effort = chosen;
+        }
       }
       await updateConfig(patch);
       closePopovers();
@@ -4671,7 +4809,12 @@ function closeUltraFullAccessModal({ revert = true } = {}) {
   }
   if (revert && pending.source === 'effort') {
     state.config.effort = pending.prevEffort;
-    effortSlider.update({ effortId: pending.prevEffort });
+    if (pending.prevEffort === 'persistent') {
+      effortSlider.setOverride({ id: 'persistent', label: effortLabel('persistent', 'codex') });
+    } else {
+      effortSlider.setOverride(null);
+      effortSlider.update({ effortId: pending.prevEffort });
+    }
     renderUltracodeState();
   }
 }
@@ -4692,6 +4835,8 @@ els.btnUltraUseFullAccess?.addEventListener('click', async () => {
   closeUltraFullAccessModal({ revert: false });
   if (pending.source === 'effort') {
     state.config.effort = pending.targetEffort;
+    state.lastCodexSliderEffort = pending.targetEffort;
+    effortSlider.setOverride(null);
     renderUltracodeState();
     await updateConfig({ effort: pending.targetEffort });
     showToast('推理强度: Ultra（完整访问权限）');
@@ -4707,7 +4852,9 @@ els.btnUltraContinue?.addEventListener('click', async () => {
   closeUltraFullAccessModal({ revert: false });
   if (pending.source === 'effort') {
     state.config.effort = pending.targetEffort;
+    state.lastCodexSliderEffort = pending.targetEffort;
     state.config.permissionMode = CODEX_RESTRICTED_DEFAULT_MODE;
+    effortSlider.setOverride(null);
     renderUltracodeState();
     await updateConfig({
       effort: pending.targetEffort,
@@ -4744,6 +4891,10 @@ const effortSlider = createEffortSlider({
       });
       return;
     }
+    if (state.activeProvider === 'codex' && item.id !== 'persistent') {
+      state.lastCodexSliderEffort = item.id;
+    }
+    effortSlider.setOverride(null);
     state.config.effort = item.id;
     renderUltracodeState();
     await updateConfig({ effort: item.id });
@@ -4751,6 +4902,12 @@ const effortSlider = createEffortSlider({
   },
   onDragEnd: () => {
     suppressOutsideClickUntil = Date.now() + 180;
+  },
+  onOverrideClick: () => {
+    if (state.activeProvider === 'codex' && state.config.effort === 'persistent' && els.chkCodexPersistent) {
+      els.chkCodexPersistent.checked = false;
+      els.chkCodexPersistent.dispatchEvent(new Event('change', { bubbles: true }));
+    }
   },
 });
 
@@ -5871,6 +6028,76 @@ els.chkUltracode?.addEventListener('change', async (e) => {
     state.config.ultracode = !enabled;
     renderUltracodeState();
     showToast('切换 Ultracode 失败: ' + (err?.message || err));
+  }
+});
+
+els.chkCodexPersistent?.addEventListener('change', async (e) => {
+  e.stopPropagation();
+  const enabled = Boolean(els.chkCodexPersistent.checked);
+  const info = currentModelInfo();
+  if (enabled && !modelSupportsPersistent(info)) {
+    els.chkCodexPersistent.checked = false;
+    showToast('当前模型不支持 Persistent');
+    return;
+  }
+  const prevEffort = state.config.effort;
+  if (enabled) {
+    if (prevEffort && prevEffort !== 'persistent') {
+      state.lastCodexSliderEffort = prevEffort;
+    }
+    state.config.effort = 'persistent';
+    effortSlider.setOverride({ id: 'persistent', label: effortLabel('persistent', 'codex') });
+    renderUltracodeState();
+    try {
+      await updateConfig({ effort: 'persistent' });
+      showToast('Persistent: 已开启（持续深度推进长耗时任务）');
+    } catch (err) {
+      state.config.effort = prevEffort;
+      effortSlider.setOverride(null);
+      effortSlider.update({ effortId: prevEffort });
+      renderUltracodeState();
+      showToast('切换 Persistent 失败: ' + (err?.message || err));
+    }
+    return;
+  }
+
+  const nextEffort = resolveCodexSliderFallback(info);
+  state.config.effort = nextEffort;
+  state.lastCodexSliderEffort = nextEffort;
+  effortSlider.setOverride(null);
+  effortSlider.update({ effortId: nextEffort });
+  renderUltracodeState();
+  try {
+    await updateConfig({ effort: nextEffort });
+    showToast(`Persistent: 已关闭 · 推理强度: ${effortLabel(nextEffort, 'codex')}`);
+  } catch (err) {
+    state.config.effort = prevEffort;
+    if (prevEffort === 'persistent') {
+      effortSlider.setOverride({ id: 'persistent', label: effortLabel('persistent', 'codex') });
+    }
+    renderUltracodeState();
+    showToast('切换 Persistent 失败: ' + (err?.message || err));
+  }
+});
+
+els.chkCodexFastMode?.addEventListener('change', async (e) => {
+  e.stopPropagation();
+  const enabled = Boolean(els.chkCodexFastMode.checked);
+  const info = currentModelInfo();
+  if (enabled && !modelSupportsFastMode(info)) {
+    els.chkCodexFastMode.checked = false;
+    showToast('当前模型不支持快速模式');
+    return;
+  }
+  state.config.fastMode = enabled;
+  renderUltracodeState();
+  try {
+    await updateConfig({ fastMode: enabled });
+    showToast(enabled ? '快速模式 (1.5x): 已开启' : '快速模式 (1.5x): 已关闭');
+  } catch (err) {
+    state.config.fastMode = !enabled;
+    renderUltracodeState();
+    showToast('切换快速模式失败: ' + (err?.message || err));
   }
 });
 

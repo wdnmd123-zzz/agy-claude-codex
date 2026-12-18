@@ -39,6 +39,11 @@ export function normalizeCodexEffort(value) {
   return raw && CODEX_VALID_EFFORTS.has(raw) ? raw : null;
 }
 
+export function isFastServiceTier(value) {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return raw === 'fast' || raw === 'priority';
+}
+
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
 const CODEX_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
 const SENSITIVE_KEY_RE = /(api[_-]?key|token|secret|password|credential|bearer)/i;
@@ -807,7 +812,7 @@ function parseTomlScalar(raw) {
 
 function readCodexConfigToml(codexHome) {
   const configPath = path.join(codexHome, 'config.toml');
-  const out = { found: false, model: '', effort: '', catalogPath: '' };
+  const out = { found: false, model: '', effort: '', serviceTier: '', catalogPath: '' };
   let raw;
   try {
     if (!isFile(configPath)) return out;
@@ -834,6 +839,7 @@ function readCodexConfigToml(codexHome) {
 
     if (key === 'model') out.model = parseTomlScalar(match[2]);
     else if (key === 'model_reasoning_effort') out.effort = parseTomlScalar(match[2]);
+    else if (key === 'service_tier') out.serviceTier = parseTomlScalar(match[2]);
     else if (key === 'model_catalog_json') out.catalogPath = parseTomlScalar(match[2]);
   }
   return out;
@@ -874,6 +880,18 @@ function normalizeCatalogEntry(entry) {
   );
   const supported = CODEX_EFFORT_ORDER.filter((id) => rawSupported.has(id));
   const suggested = normalizeCodexEffort(entry.default_reasoning_level);
+  const serviceTiers = Array.isArray(entry.service_tiers) ? entry.service_tiers : [];
+  const additionalSpeedTiers = Array.isArray(entry.additional_speed_tiers)
+    ? entry.additional_speed_tiers
+    : [];
+  const supportsFastMode = Boolean(
+    serviceTiers.some(
+      (tier) =>
+        isFastServiceTier(tier?.id) ||
+        isFastServiceTier(tier?.name)
+    ) ||
+      additionalSpeedTiers.some((tier) => isFastServiceTier(tier))
+  );
 
   return {
     model,
@@ -881,6 +899,7 @@ function normalizeCatalogEntry(entry) {
     description: typeof entry.description === 'string' ? entry.description : '',
     suggestedEffort: suggested,
     supportedReasoningLevels: supported,
+    supportsFastMode,
     contextWindow: Number(entry.context_window || entry.max_context_window) || null,
     autoCompactWindow: Number(entry.auto_compact_token_limit) || null,
   };
@@ -892,7 +911,13 @@ function fallbackCodexModels() {
     { model: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', description: '面向编码优化的模型', contextWindow: 272000 },
     { model: 'gpt-5.2-codex', label: 'GPT-5.2 Codex', description: '稳定的编码模型', contextWindow: 272000 },
     { model: 'o3', label: 'o3', description: 'OpenAI o3 推理模型', contextWindow: 200000 },
-  ].map((m) => ({ ...m, suggestedEffort: null, supportedReasoningLevels: [], autoCompactWindow: null }));
+  ].map((m) => ({
+    ...m,
+    suggestedEffort: null,
+    supportedReasoningLevels: [],
+    supportsFastMode: true,
+    autoCompactWindow: null,
+  }));
 }
 
 export function readCodexUserSettings() {
@@ -920,6 +945,7 @@ export function readCodexUserSettings() {
         description: 'config.toml 中的默认模型',
         suggestedEffort: normalizeCodexEffort(toml.effort),
         supportedReasoningLevels: [],
+        supportsFastMode: true,
         contextWindow: null,
         autoCompactWindow: null,
       });
@@ -932,11 +958,13 @@ export function readCodexUserSettings() {
     normalizeCodexEffort(toml.effort) ||
     normalizeCodexEffort(defaultEntry?.suggestedEffort) ||
     CODEX_DEFAULT_EFFORT;
+  const defaultFastMode = isFastServiceTier(toml.serviceTier);
 
   return {
     availableModels,
     defaultModel,
     defaultEffort,
+    defaultFastMode,
     settingsFound: Boolean(toml.found || catalog),
     codexHome,
   };
@@ -1566,7 +1594,15 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     }
   }
 
-  function buildArgs({ resolvedCwd, model, effort, permissionMode, resumeSessionId, attachments }) {
+  function buildArgs({
+    resolvedCwd,
+    model,
+    effort,
+    fastMode,
+    permissionMode,
+    resumeSessionId,
+    attachments,
+  }) {
     const args = resumeSessionId
       ? ['exec', 'resume', '--json', '--skip-git-repo-check']
       : ['exec', '--json', '--skip-git-repo-check', '-C', resolvedCwd];
@@ -1576,6 +1612,14 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     }
     if (effort) {
       args.push('-c', `model_reasoning_effort="${effort}"`);
+    }
+    if (fastMode === true) {
+      args.push('-c', 'service_tier="fast"');
+    } else if (fastMode === false) {
+      const toml = readCodexConfigToml(getCodexHome());
+      if (isFastServiceTier(toml.serviceTier)) {
+        args.push('-c', 'service_tier="default"');
+      }
     }
 
     if (resumeSessionId) {

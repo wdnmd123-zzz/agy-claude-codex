@@ -347,6 +347,11 @@ const TOOLS = [
           description:
             'Optional reasoning effort override. Omit to respect the user selection in the UI.',
         },
+        fastMode: {
+          type: 'boolean',
+          description:
+            'Optional Codex Fast mode (1.5x speed, service_tier="fast") override. Omit to respect the user toggle in the UI.',
+        },
         permissionMode: {
           type: 'string',
           enum: CODEX_MODE_ENUM,
@@ -391,7 +396,7 @@ const TOOLS = [
     name: 'codex_get_config',
     title: 'Get Codex Panel Config',
     description:
-      'Get the active Codex model, reasoning effort, sandbox permission mode, defaultCwd, waitTimeoutSec (task wait interval, 5-120s), and available models currently configured in the panel.',
+      'Get the active Codex model, reasoning effort, fastMode (1.5x speed), sandbox permission mode, defaultCwd, waitTimeoutSec (task wait interval, 5-120s), and available models currently configured in the panel.',
     inputSchema: {
       type: 'object',
       properties: {},
