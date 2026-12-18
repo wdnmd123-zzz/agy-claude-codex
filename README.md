@@ -19,7 +19,7 @@ Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件**
 - **Codex 引擎**：
   - 自动发现本机 Codex 可执行文件：支持 `AGY_CODEX_BIN` / `CODEX_BIN`、`PATH`、VS Code / Antigravity / Cursor / Windsurf 的 `openai.chatgpt-*` 扩展内置二进制，以及 npm 全局安装；
   - 自动读取 `~/.codex/config.toml` 与 `model_catalog_json` / `models_cache.json` 模型目录（**绝不读取或暴露任何密钥**）；
-  - 按模型动态生成推理强度档位（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra`），切换模型时自动同步可用档位并回落到推荐强度；
+  - 按模型动态生成推理强度档位（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `persistent`），切换模型时自动同步可用档位并回落到推荐强度；
   - 5 种 Codex 原生沙箱权限模式（`自动写入`、`自动审查`、`只读分析`、`完全访问`、`跳过权限`）。
 - **实时流式执行监控**：
   - Claude Code 基于 `claude -p --output-format stream-json --verbose --include-partial-messages`；Codex 基于 `codex exec --json`（逐行解析 `thread.started` / `turn.*` / `item.*`）；

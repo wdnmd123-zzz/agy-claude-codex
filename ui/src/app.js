@@ -6,8 +6,20 @@ import { createEffortSlider } from './effort-slider.js';
 // ---------------------------------------------------------------------------
 
 const CLAUDE_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const CODEX_DESKTOP_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
-const CODEX_DESKTOP_EFFORT_SET = new Set(CODEX_DESKTOP_EFFORT_IDS);
+const CODEX_EFFORT_IDS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+];
+const CODEX_FALLBACK_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
+const CODEX_FULL_ACCESS_MODES = new Set(['danger-full-access', 'bypass']);
+const CODEX_RESTRICTED_DEFAULT_MODE = 'workspace-write';
 
 const CLAUDE_EFFORT_LABELS = {
   low: 'Low',
@@ -17,17 +29,14 @@ const CLAUDE_EFFORT_LABELS = {
   max: 'Max',
 };
 
-// Match Codex Desktop's 4 standard reasoning tiers (低 / 中 / 高 / 极高).
+// Match Codex's full reasoning effort ladder (none / minimal / low / medium / high / xhigh / max / ultra / persistent).
 const CODEX_EFFORT_LABELS = {
+  none: '无',
+  minimal: '最低',
   low: '低',
   medium: '中',
   high: '高',
   xhigh: '极高',
-};
-
-const CODEX_LEGACY_EFFORT_LABELS = {
-  none: '无',
-  minimal: '最低',
   max: 'Max',
   ultra: 'Ultra',
   persistent: 'Persistent',
@@ -387,6 +396,10 @@ const els = {
   bootLoading: document.getElementById('bootLoading'),
   bootLoadingText: document.getElementById('bootLoadingText'),
   btnBootRetry: document.getElementById('btnBootRetry'),
+  ultraFullAccessModal: document.getElementById('ultraFullAccessModal'),
+  btnUltraModalClose: document.getElementById('btnUltraModalClose'),
+  btnUltraUseFullAccess: document.getElementById('btnUltraUseFullAccess'),
+  btnUltraContinue: document.getElementById('btnUltraContinue'),
 };
 
 function showToast(msg) {
@@ -505,20 +518,9 @@ function effortLabelsFor(provider = state.activeProvider) {
   return provider === 'codex' ? CODEX_EFFORT_LABELS : CLAUDE_EFFORT_LABELS;
 }
 
-function normalizeUiEffort(id, provider = state.activeProvider) {
-  if (provider !== 'codex') return id;
-  if (CODEX_DESKTOP_EFFORT_SET.has(id)) return id;
-  if (id === 'max' || id === 'ultra' || id === 'persistent') return 'xhigh';
-  if (id === 'none' || id === 'minimal') return 'low';
-  return id;
-}
-
 function effortLabel(id, provider = state.activeProvider) {
   const labels = effortLabelsFor(provider);
   if (labels[id]) return labels[id];
-  if (provider === 'codex' && CODEX_LEGACY_EFFORT_LABELS[id]) {
-    return CODEX_LEGACY_EFFORT_LABELS[id];
-  }
   return (
     CLAUDE_EFFORT_LABELS[id] ||
     CODEX_EFFORT_LABELS[id] ||
@@ -534,17 +536,18 @@ function modeInfo(id) {
 
 // Each engine uses its own native effort tiers:
 // - Claude Code: low / medium / high / xhigh / max (plus separate Ultracode toggle)
-// - Codex: matches Codex Desktop's 4 standard tiers (low / medium / high / xhigh -> 低 / 中 / 高 / 极高)
+// - Codex: per-model supportedReasoningLevels from models_cache.json / config.toml
+//   (none / minimal / low / medium / high / xhigh / max / ultra / persistent)
 function levelsForModel(modelInfo, provider = state.activeProvider) {
   const labels = effortLabelsFor(provider);
   if (provider === 'codex') {
     const rawSet = new Set(
       Array.isArray(modelInfo?.supportedReasoningLevels)
-        ? modelInfo.supportedReasoningLevels.filter((id) => CODEX_DESKTOP_EFFORT_SET.has(id))
+        ? modelInfo.supportedReasoningLevels.filter((id) => labels[id])
         : []
     );
-    const matched = CODEX_DESKTOP_EFFORT_IDS.filter((id) => rawSet.has(id));
-    const ids = matched.length >= 2 ? matched : CODEX_DESKTOP_EFFORT_IDS;
+    const matched = CODEX_EFFORT_IDS.filter((id) => rawSet.has(id));
+    const ids = matched.length >= 2 ? matched : CODEX_FALLBACK_EFFORT_IDS;
     return ids.map((id) => ({ id, label: labels[id] || id }));
   }
   const supported = Array.isArray(modelInfo?.supportedReasoningLevels)
@@ -584,8 +587,11 @@ function currentModelInfo() {
 
 function syncEffortLevels() {
   const info = currentModelInfo();
-  const desired = normalizeUiEffort(state.config.effort);
-  const chosen = effortSlider.setLevels(levelsForModel(info), desired, info?.suggestedEffort);
+  const chosen = effortSlider.setLevels(
+    levelsForModel(info),
+    state.config.effort,
+    info?.suggestedEffort
+  );
   if (chosen && chosen !== state.config.effort) {
     state.config.effort = chosen;
     updateConfig({ effort: chosen }).catch(() => {});
@@ -2325,8 +2331,11 @@ function renderControls() {
       ${item.model === cfg.model ? '<span class="check-mark">✓</span>' : ''}
     `;
     div.addEventListener('click', async () => {
-      const desired = normalizeUiEffort(state.config.effort);
-      const chosen = effortSlider.setLevels(levelsForModel(item), desired, item.suggestedEffort);
+      const chosen = effortSlider.setLevels(
+        levelsForModel(item),
+        state.config.effort,
+        item.suggestedEffort
+      );
       const patch = { model: item.model };
       if (chosen && chosen !== state.config.effort) {
         state.config.effort = chosen;
@@ -2359,6 +2368,21 @@ function renderControls() {
       ${mode.id === cfg.permissionMode ? '<span class="check-mark">✓</span>' : ''}
     `;
     div.addEventListener('click', async () => {
+      if (
+        state.activeProvider === 'codex' &&
+        state.config.effort === 'ultra' &&
+        CODEX_FULL_ACCESS_MODES.has(mode.id) &&
+        !CODEX_FULL_ACCESS_MODES.has(cfg.permissionMode)
+      ) {
+        openUltraFullAccessModal({
+          source: 'mode',
+          prevEffort: cfg.effort,
+          targetEffort: 'ultra',
+          prevMode: cfg.permissionMode,
+          targetMode: mode.id,
+        });
+        return;
+      }
       await updateConfig({ permissionMode: mode.id });
       closePopovers();
       showToast(`权限模式: ${mode.label}`);
@@ -4627,6 +4651,76 @@ async function updateConfig(patch) {
 }
 
 let suppressOutsideClickUntil = 0;
+let pendingUltraConfirm = null;
+
+function openUltraFullAccessModal(pending) {
+  pendingUltraConfirm = pending;
+  closePopovers();
+  if (!els.ultraFullAccessModal) return;
+  els.ultraFullAccessModal.classList.add('open');
+  els.ultraFullAccessModal.setAttribute('aria-hidden', 'false');
+}
+
+function closeUltraFullAccessModal({ revert = true } = {}) {
+  if (!pendingUltraConfirm) return;
+  const pending = pendingUltraConfirm;
+  pendingUltraConfirm = null;
+  if (els.ultraFullAccessModal) {
+    els.ultraFullAccessModal.classList.remove('open');
+    els.ultraFullAccessModal.setAttribute('aria-hidden', 'true');
+  }
+  if (revert && pending.source === 'effort') {
+    state.config.effort = pending.prevEffort;
+    effortSlider.update({ effortId: pending.prevEffort });
+    renderUltracodeState();
+  }
+}
+
+els.btnUltraModalClose?.addEventListener('click', () => {
+  closeUltraFullAccessModal({ revert: true });
+});
+
+els.ultraFullAccessModal?.addEventListener('click', (e) => {
+  if (e.target === els.ultraFullAccessModal) {
+    closeUltraFullAccessModal({ revert: true });
+  }
+});
+
+els.btnUltraUseFullAccess?.addEventListener('click', async () => {
+  const pending = pendingUltraConfirm;
+  if (!pending) return;
+  closeUltraFullAccessModal({ revert: false });
+  if (pending.source === 'effort') {
+    state.config.effort = pending.targetEffort;
+    renderUltracodeState();
+    await updateConfig({ effort: pending.targetEffort });
+    showToast('推理强度: Ultra（完整访问权限）');
+  } else {
+    await updateConfig({ permissionMode: pending.targetMode });
+    showToast(`权限模式: ${modeInfo(pending.targetMode).label}`);
+  }
+});
+
+els.btnUltraContinue?.addEventListener('click', async () => {
+  const pending = pendingUltraConfirm;
+  if (!pending) return;
+  closeUltraFullAccessModal({ revert: false });
+  if (pending.source === 'effort') {
+    state.config.effort = pending.targetEffort;
+    state.config.permissionMode = CODEX_RESTRICTED_DEFAULT_MODE;
+    renderUltracodeState();
+    await updateConfig({
+      effort: pending.targetEffort,
+      permissionMode: CODEX_RESTRICTED_DEFAULT_MODE,
+    });
+    showToast(
+      `已切换为 ${modeInfo(CODEX_RESTRICTED_DEFAULT_MODE).shortLabel} · 推理强度: Ultra`
+    );
+  } else {
+    const kept = modeInfo(pending.prevMode);
+    showToast(`保持受限权限: ${kept.shortLabel || kept.label}`);
+  }
+});
 
 const effortSlider = createEffortSlider({
   rowEl: els.effortRow,
@@ -4635,6 +4729,21 @@ const effortSlider = createEffortSlider({
   levels: CLAUDE_EFFORTS,
   theme: 'claude',
   onSelect: async (item) => {
+    if (
+      state.activeProvider === 'codex' &&
+      item.id === 'ultra' &&
+      state.config.effort !== 'ultra' &&
+      CODEX_FULL_ACCESS_MODES.has(state.config.permissionMode)
+    ) {
+      openUltraFullAccessModal({
+        source: 'effort',
+        prevEffort: state.config.effort,
+        targetEffort: 'ultra',
+        prevMode: state.config.permissionMode,
+        targetMode: state.config.permissionMode,
+      });
+      return;
+    }
     state.config.effort = item.id;
     renderUltracodeState();
     await updateConfig({ effort: item.id });
@@ -6045,6 +6154,11 @@ const uiAbort = new AbortController();
 document.addEventListener(
   'keydown',
   (e) => {
+    if (e.key === 'Escape' && pendingUltraConfirm) {
+      e.preventDefault();
+      closeUltraFullAccessModal({ revert: true });
+      return;
+    }
     if (e.key === 'Escape' && state.openPopover === 'usage') {
       e.preventDefault();
       closePopovers();
@@ -6054,6 +6168,9 @@ document.addEventListener(
 );
 
 function closeAllOverlays() {
+  if (pendingUltraConfirm) {
+    closeUltraFullAccessModal({ revert: true });
+  }
   if (state.openPopover) {
     closePopovers();
   }

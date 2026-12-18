@@ -48,6 +48,30 @@ const THEMES = Object.freeze({
   }),
 });
 
+// Official Codex Desktop / Extension tier accents:
+// - Ultra: blue (#0285ff) -> purple (--color-chart-purple: #924ff7 light / #ad7bf9 dark)
+// - Persistent: deep purple (#4b1dbc / #4525a0) -> lavender (#b48bff / #b28cff)
+const CODEX_TIER_PALETTES = Object.freeze({
+  ultra: Object.freeze({
+    stops: ['#0c3a6e', '#0285ff', '#7c4dff', '#ad7bf9'],
+    accent: '#924ff7',
+    accentTextDark: '#ad7bf9',
+    accentTextLight: '#924ff7',
+    core: [146, 79, 247],
+    glow: [224, 204, 255],
+    speedMul: 1.22,
+  }),
+  persistent: Object.freeze({
+    stops: ['#2e1875', '#4525a0', '#7c55d6', '#b28cff'],
+    accent: '#8b5cf6',
+    accentTextDark: '#b28cff',
+    accentTextLight: '#4b1dbc',
+    core: [139, 92, 246],
+    glow: [232, 220, 255],
+    speedMul: 1.3,
+  }),
+});
+
 function clamp01(v) {
   const n = Number(v);
   if (!Number.isFinite(n) || n <= 0) return 0;
@@ -248,7 +272,8 @@ export function createEffortSlider({
 }) {
   let levelsArr = Array.isArray(levels) ? levels.filter((l) => l && l.id).slice() : [];
   let count = levelsArr.length;
-  let palette = THEMES[theme] || THEMES.claude;
+  let themeKey = theme === 'codex' ? 'codex' : 'claude';
+  let palette = THEMES[themeKey] || THEMES.claude;
   const pctFor = (idx) => (count <= 1 ? 0 : Math.max(0, Math.min(count - 1, idx)) / (count - 1));
   const idxForPct = (pct) => (count <= 1 ? 0 : Math.max(0, Math.min(count - 1, Math.round(clamp01(pct) * (count - 1)))));
   const offsetCssFor = (pct) => `calc(${KNOB_RADIUS}px + (100% - ${KNOB_RADIUS * 2}px) * ${clamp01(pct)})`;
@@ -349,11 +374,17 @@ export function createEffortSlider({
     return officialIdx;
   }
 
-  function fillBgFor(p) {
-    const [r, g, b] = palette.core;
+  function activePaletteFor(idx) {
+    if (themeKey !== 'codex') return palette;
+    const id = levelsArr[Math.max(0, Math.min(count - 1, idx))]?.id;
+    return (id && CODEX_TIER_PALETTES[id]) || palette;
+  }
+
+  function fillBgFor(p, pal = palette) {
+    const [r, g, b] = pal.core;
     if (p <= 0.05) return `rgba(${r}, ${g}, ${b}, 0.22)`;
-    const cMid = palette.accent;
-    const cEnd = palette.stops[2];
+    const cMid = pal.accent;
+    const cEnd = pal.stops[2];
     const endHex = p <= 0.5 ? mixHex('#71717a', cMid, p / 0.5) : mixHex(cMid, cEnd, (p - 0.5) / 0.5);
     return `linear-gradient(90deg, rgba(${r}, ${g}, ${b}, 0.28) 0%, ${endHex} 100%)`;
   }
@@ -363,17 +394,22 @@ export function createEffortSlider({
   }
 
   function valueColorFor(idx) {
+    const safe = Math.max(0, Math.min(count - 1, idx));
     const light = isLightTheme();
+    if (themeKey === 'codex') {
+      const tierPal = CODEX_TIER_PALETTES[levelsArr[safe]?.id];
+      if (tierPal) return light ? tierPal.accentTextLight : tierPal.accentTextDark;
+    }
     const low = light ? palette.accentLowLight : palette.accentLow;
     const max = light ? palette.accentMaxLight : palette.accentMax;
-    if (idx >= count - 1) return max;
-    if (idx <= 0) return low;
-    return mixHex(low, max, idx / Math.max(1, count - 1));
+    if (safe >= count - 1) return max;
+    if (safe <= 0) return low;
+    return mixHex(low, max, safe / Math.max(1, count - 1));
   }
 
-  function triggerMaxBloom() {
+  function triggerMaxBloom(pal = activePaletteFor(shownIdx())) {
     if (prefersReducedMotion() || !valueEl) return;
-    const [r, g, b] = palette.core;
+    const [r, g, b] = pal.core;
     valueEl.style.setProperty('--ces-glow-color', `rgba(${r}, ${g}, ${b}, 0.92)`);
     replayAnim(valueEl, ['is-glowing'], ['ces-text-bloom', 'ces-glow-flash']);
     clearTimeout(valueEl._glowTimer);
@@ -385,11 +421,13 @@ export function createEffortSlider({
   function syncHeader(idx) {
     const safe = Math.max(0, Math.min(count - 1, idx));
     const item = levelsArr[safe];
-    const isMax = safe === count - 1;
-    const accentRgb = palette.core.join(', ');
+    const pal = activePaletteFor(safe);
+    const isSpecialTier = themeKey === 'codex' && Boolean(CODEX_TIER_PALETTES[item?.id]);
+    const isMax = safe === count - 1 || isSpecialTier;
+    const accentRgb = pal.core.join(', ');
 
-    if (lastShownMax !== null && isMax !== lastShownMax) {
-      if (isMax) triggerMaxBloom();
+    if (lastShownMax !== null && (isMax !== lastShownMax || isSpecialTier)) {
+      if (isMax) triggerMaxBloom(pal);
       else valueEl?.classList.remove('is-glowing');
     }
     lastShownMax = isMax;
@@ -435,9 +473,10 @@ export function createEffortSlider({
     const dt = canvasLastTs > 0 ? Math.min(0.05, Math.max(0, (now - canvasLastTs) / 1000)) : 0;
     canvasLastTs = now;
 
+    const pal = activePaletteFor(shownIdx());
     const speedNorm = Math.max(0.28, Math.min(1, currentEnergy));
     clockTime += dt * 1.2;
-    flowTime += dt * speedNorm * palette.speedMul * 1.25;
+    flowTime += dt * speedNorm * pal.speedMul * 1.25;
 
     if (!ro) {
       const rect = trackEl.getBoundingClientRect();
@@ -455,7 +494,7 @@ export function createEffortSlider({
     if (canvasEl.height !== pxH) canvasEl.height = pxH;
     ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    paintSpark(ctx2d, tw, trackHeight, progress, flowTime * 0.72, clockTime, currentEnergy, palette);
+    paintSpark(ctx2d, tw, trackHeight, progress, flowTime * 0.72, clockTime, currentEnergy, pal);
 
     if (!reduced && visible && currentEnergy > 0) {
       canvasRaf = requestAnimationFrame(stepCanvas);
@@ -477,12 +516,13 @@ export function createEffortSlider({
     const p = clamp01(pct);
     currentPct = p;
     const offset = offsetCssFor(p);
-    const accentRgb = palette.core.join(', ');
+    const pal = activePaletteFor(idx);
+    const accentRgb = pal.core.join(', ');
 
     rootEl.style.setProperty('--ces-accent-rgb', accentRgb);
     trackEl.style.setProperty('--ces-fill', offset);
     fillEl.style.width = offset;
-    fillEl.style.background = fillBgFor(p);
+    fillEl.style.background = fillBgFor(p, pal);
     knobEl.style.left = offset;
 
     currentEnergy = p;
@@ -757,7 +797,8 @@ export function createEffortSlider({
     // Swap the spark palette when the active engine changes. Repaints immediately so the
     // canvas fill and glow match the new engine before the user reopens the popover.
     setTheme(nextTheme) {
-      palette = THEMES[nextTheme] || THEMES.claude;
+      themeKey = nextTheme === 'codex' ? 'codex' : 'claude';
+      palette = THEMES[themeKey] || THEMES.claude;
       applyVisual(motion.x, shownIdx());
     },
     refreshColors() {

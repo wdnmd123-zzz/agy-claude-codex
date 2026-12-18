@@ -10,10 +10,20 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
-// Strictly align with Codex Desktop's 4 standard reasoning tiers (低 / 中 / 高 / 极高).
-// Advanced/special catalog entries (max / ultra / persistent) are not placed on the slider.
+// Full Codex reasoning effort ladder (matching models_cache.json / ~/.codex/config.toml).
+export const CODEX_EFFORT_ORDER = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+];
+export const CODEX_VALID_EFFORTS = new Set(CODEX_EFFORT_ORDER);
 export const CODEX_DEFAULT_EFFORT_IDS = ['low', 'medium', 'high', 'xhigh'];
-export const CODEX_VALID_EFFORTS = new Set(CODEX_DEFAULT_EFFORT_IDS);
 export const CODEX_VALID_MODES = new Set([
   'workspace-write',
   'approve-for-me',
@@ -26,11 +36,7 @@ export const CODEX_DEFAULT_MODE = 'workspace-write';
 
 export function normalizeCodexEffort(value) {
   const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
-  if (!raw) return null;
-  if (CODEX_VALID_EFFORTS.has(raw)) return raw;
-  if (raw === 'max' || raw === 'ultra' || raw === 'persistent') return 'xhigh';
-  if (raw === 'none' || raw === 'minimal') return 'low';
-  return null;
+  return raw && CODEX_VALID_EFFORTS.has(raw) ? raw : null;
 }
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
@@ -862,11 +868,11 @@ function normalizeCatalogEntry(entry) {
   const rawSupported = new Set(
     Array.isArray(entry.supported_reasoning_levels)
       ? entry.supported_reasoning_levels
-          .map((level) => (typeof level === 'string' ? level : level?.effort))
-          .filter((level) => typeof level === 'string' && CODEX_VALID_EFFORTS.has(level))
+          .map((level) => normalizeCodexEffort(typeof level === 'string' ? level : level?.effort))
+          .filter(Boolean)
       : []
   );
-  const supported = CODEX_DEFAULT_EFFORT_IDS.filter((id) => rawSupported.has(id));
+  const supported = CODEX_EFFORT_ORDER.filter((id) => rawSupported.has(id));
   const suggested = normalizeCodexEffort(entry.default_reasoning_level);
 
   return {
