@@ -1527,8 +1527,10 @@ const CLI_SOURCE_LABELS = {
   env: '环境变量',
   native: '原生安装',
   path: 'PATH',
+  desktop: 'Codex Desktop',
   npm: 'npm 全局',
   extension: '编辑器扩展',
+  broken: '安装残缺',
   'not-found': '未找到',
 };
 
@@ -1572,6 +1574,8 @@ function renderCliStatus() {
     } else if (info.installed) {
       const src = info.source ? `（${cliSourceLabel(info.source)}）` : '';
       btn.title = `已安装${src}${info.executablePath ? `：${info.executablePath}` : ''}`;
+    } else if (info.source === 'broken') {
+      btn.title = `安装残缺（${info.brokenReason || '缺少平台二进制'}）· 重装命令：${info.installCommand || ''}@latest`;
     } else {
       btn.title = `未安装 · 安装命令：${info.installCommand || ''}`;
     }
@@ -1590,6 +1594,10 @@ function renderCliStatus() {
       els.cliStatusText.textContent = `本机 CLI：已安装${src}${current.executablePath ? ` · ${current.executablePath}` : ''}`;
       els.cliStatusText.classList.remove('is-missing');
       els.cliStatusText.title = current.executablePath || '';
+    } else if (current.source === 'broken') {
+      els.cliStatusText.textContent = `本机 CLI：${def.label} 安装残缺（${current.brokenReason || '缺少平台二进制'}）`;
+      els.cliStatusText.classList.add('is-missing');
+      els.cliStatusText.title = `${current.installCommand || ''}@latest`;
     } else {
       els.cliStatusText.textContent = other?.installed
         ? `本机 CLI：未检测到 ${def.label}（可切换至 ${providerLabel(otherId)}）`
@@ -1610,19 +1618,25 @@ function renderCliStatus() {
   banner.style.display = 'flex';
   const bothMissing = Boolean(other && !other.installed);
 
+  const isBroken = current.source === 'broken';
   if (els.cliMissingTitle) {
     els.cliMissingTitle.textContent = bothMissing
       ? '未检测到 Claude Code / Codex CLI'
-      : `未检测到 ${def.label} CLI`;
+      : isBroken
+        ? `${def.label} CLI 安装残缺`
+        : `未检测到 ${def.label} CLI`;
   }
   if (els.cliMissingDesc) {
-    els.cliMissingDesc.textContent =
-      active === 'codex'
-        ? '请先安装 Codex CLI，也支持使用 VS Code / Antigravity / Cursor 中的 Codex 扩展，或通过 CODEX_BIN 环境变量指定可执行文件。安装后点击「重新检测」。'
+    els.cliMissingDesc.textContent = isBroken
+      ? `检测到本机 ${def.label} CLI 缺少平台原生二进制（${current.brokenReason || 'Missing optional dependency'}），且未发现可用的 Codex Desktop 或编辑器扩展备用程序。请运行下方命令重新安装后点击「重新检测」。`
+      : active === 'codex'
+        ? '请先安装 Codex CLI，也支持使用 Codex Desktop、VS Code / Antigravity / Cursor 中的 Codex 扩展，或通过 CODEX_BIN 环境变量指定可执行文件。安装后点击「重新检测」。'
         : '请先安装 Claude Code CLI（需要 Node.js 18+）。安装完成后点击「重新检测」，无需重启面板。';
   }
   if (els.cliMissingCommand) {
-    els.cliMissingCommand.textContent = current.installCommand || '';
+    els.cliMissingCommand.textContent = isBroken
+      ? `${current.installCommand || ''}@latest`
+      : current.installCommand || '';
   }
   if (els.btnSwitchOtherEngine) {
     const canSwitch = Boolean(other?.installed);

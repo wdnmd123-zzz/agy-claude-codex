@@ -481,17 +481,16 @@ function unwrapCodexNodeWrapper(scriptPath) {
   const realScript = safeRealpath(scriptPath);
   const codexPackageRoot = path.resolve(path.dirname(realScript), '..');
 
-  let isCodexPkg = path.basename(realScript).toLowerCase() === 'codex.js';
-  if (!isCodexPkg) {
-    try {
-      const pkgJson = JSON.parse(
-        fs.readFileSync(path.join(codexPackageRoot, 'package.json'), 'utf8')
-      );
-      if (pkgJson?.name === '@openai/codex') isCodexPkg = true;
-    } catch {
-      // not a codex package wrapper
-    }
+  let pkgJson = null;
+  try {
+    pkgJson = JSON.parse(
+      fs.readFileSync(path.join(codexPackageRoot, 'package.json'), 'utf8')
+    );
+  } catch {
+    // not a codex package wrapper or unreadable package.json
   }
+  const isOfficialCodexPkg = pkgJson?.name === '@openai/codex';
+  const isCodexPkg = isOfficialCodexPkg || path.basename(realScript).toLowerCase() === 'codex.js';
   if (!isCodexPkg) return null;
 
   const target = CODEX_PLATFORM_TARGETS[process.platform]?.[process.arch];
@@ -561,6 +560,28 @@ function unwrapCodexNodeWrapper(scriptPath) {
         resolvedBinaryPath: binaryPath,
       };
     }
+  }
+  const expectsPlatformPkg = Boolean(
+    isOfficialCodexPkg &&
+      pkgJson?.optionalDependencies &&
+      Object.prototype.hasOwnProperty.call(pkgJson.optionalDependencies, target.pkg)
+  );
+  let mentionsPlatformTarget = false;
+  if (isOfficialCodexPkg && !expectsPlatformPkg) {
+    try {
+      const src = fs.readFileSync(realScript, 'utf8');
+      mentionsPlatformTarget = src.includes(target.pkg) || src.includes(target.triple);
+    } catch {
+      // ignore unreadable script
+    }
+  }
+  if (expectsPlatformPkg || mentionsPlatformTarget) {
+    return {
+      broken: true,
+      brokenReason: `Missing optional dependency ${target.pkg}`,
+      missingPackage: target.pkg,
+      executablePath: realScript,
+    };
   }
   return null;
 }
@@ -651,6 +672,15 @@ function stripPathQuotes(value) {
 
 function codexExecutableFor(filePath, source) {
   const exec = executableFor(filePath);
+  if (exec?.broken) {
+    return {
+      ...exec,
+      found: false,
+      broken: true,
+      executablePath: filePath,
+      source,
+    };
+  }
   return {
     ...exec,
     found: true,
@@ -659,22 +689,25 @@ function codexExecutableFor(filePath, source) {
   };
 }
 
-function findCodexInPath() {
+function findCodexInPathCandidates() {
   const dirs = String(process.env.PATH || '')
     .split(path.delimiter)
     .map((dir) => stripPathQuotes(dir))
     .filter(Boolean);
+  // Omit extensionless `codex` on Windows so a broken `codex.cmd` never falls through
+  // to npm's POSIX `#!/bin/sh` shim.
   const names =
     process.platform === 'win32'
-      ? ['codex.exe', 'codex.cmd', 'codex.bat', 'codex']
+      ? ['codex.exe', 'codex.cmd', 'codex.bat']
       : ['codex'];
+  const out = [];
   for (const dir of dirs) {
     for (const name of names) {
       const full = path.join(dir, name);
-      if (isFile(full)) return full;
+      if (isFile(full)) out.push(full);
     }
   }
-  return null;
+  return out;
 }
 
 function versionParts(name) {
@@ -735,6 +768,87 @@ function extensionCodexCandidates(extRoots) {
   return out;
 }
 
+function readCodexConfigCliPath(codexHome) {
+  const configPath = path.join(codexHome, 'config.toml');
+  let raw;
+  try {
+    if (!isFile(configPath)) return null;
+    raw = fs.readFileSync(configPath, 'utf8');
+  } catch {
+    return null;
+  }
+  const expectedBase = process.platform === 'win32' ? 'codex.exe' : 'codex';
+  for (const line of raw.split(/\r?\n/)) {
+    const match = line.match(/^\s*CODEX_CLI_PATH\s*=\s*(.+)$/);
+    if (!match) continue;
+    const val = parseTomlScalar(match[1]);
+    if (
+      val &&
+      path.isAbsolute(val) &&
+      path.basename(val).toLowerCase() === expectedBase &&
+      isFile(val)
+    ) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function collectBinDirCandidates(binDir, binName) {
+  const hits = [];
+  const pushIfFile = (file) => {
+    try {
+      const st = fs.statSync(file);
+      if (st.isFile()) hits.push({ file, mtimeMs: st.mtimeMs || 0 });
+    } catch {
+      // ignore missing/unreadable candidate
+    }
+  };
+
+  pushIfFile(path.join(binDir, binName));
+  try {
+    const entries = fs.readdirSync(binDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        pushIfFile(path.join(binDir, entry.name, binName));
+      }
+    }
+  } catch {
+    // ignore missing/unreadable bin dir
+  }
+
+  hits.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return hits.map((h) => h.file);
+}
+
+function desktopCodexCandidates() {
+  const out = [];
+  const fromConfig = readCodexConfigCliPath(getCodexHome());
+  if (fromConfig) out.push(fromConfig);
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    out.push(...collectBinDirCandidates(path.join(localAppData, 'OpenAI', 'Codex', 'bin'), 'codex.exe'));
+  } else if (process.platform === 'darwin') {
+    out.push('/Applications/Codex.app/Contents/Resources/codex');
+    out.push(path.join(os.homedir(), 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'));
+    out.push(
+      ...collectBinDirCandidates(
+        path.join(os.homedir(), 'Library', 'Application Support', 'OpenAI', 'Codex', 'bin'),
+        'codex'
+      )
+    );
+  } else {
+    out.push(
+      ...collectBinDirCandidates(
+        path.join(os.homedir(), '.local', 'share', 'OpenAI', 'Codex', 'bin'),
+        'codex'
+      )
+    );
+  }
+  return out;
+}
+
 function npmGlobalCandidates() {
   const out = [];
   const nodeDir = path.dirname(process.execPath);
@@ -763,16 +877,44 @@ function npmGlobalCandidates() {
 }
 
 export function findCodexExecutable() {
+  const seen = new Set();
+  let firstBroken = null;
+
+  const tryCandidate = (filePath, source) => {
+    if (!filePath || !isFile(filePath)) return null;
+    const real = safeRealpath(filePath);
+    const key = process.platform === 'win32' ? real.toLowerCase() : real;
+    if (seen.has(key)) return null;
+    seen.add(key);
+
+    const resolved = codexExecutableFor(filePath, source);
+    if (resolved.broken) {
+      if (!firstBroken) firstBroken = resolved;
+      return null;
+    }
+    if (firstBroken) {
+      resolved.skippedBroken = firstBroken.executablePath;
+    }
+    return resolved;
+  };
+
   for (const envName of ['AGY_CODEX_BIN', 'CODEX_BIN']) {
     const raw = process.env[envName];
     if (raw && raw.trim()) {
-      const resolved = path.resolve(stripPathQuotes(raw));
-      if (isFile(resolved)) return codexExecutableFor(resolved, 'env');
+      const resolved = tryCandidate(path.resolve(stripPathQuotes(raw)), 'env');
+      if (resolved) return resolved;
     }
   }
 
-  const pathHit = findCodexInPath();
-  if (pathHit) return codexExecutableFor(pathHit, 'path');
+  for (const candidate of findCodexInPathCandidates()) {
+    const resolved = tryCandidate(candidate, 'path');
+    if (resolved) return resolved;
+  }
+
+  for (const candidate of desktopCodexCandidates()) {
+    const resolved = tryCandidate(candidate, 'desktop');
+    if (resolved) return resolved;
+  }
 
   const extRoots = [
     path.join(os.homedir(), '.vscode', 'extensions'),
@@ -781,11 +923,25 @@ export function findCodexExecutable() {
     path.join(os.homedir(), '.windsurf', 'extensions'),
   ];
   for (const candidate of extensionCodexCandidates(extRoots)) {
-    if (isFile(candidate)) return codexExecutableFor(candidate, 'extension');
+    const resolved = tryCandidate(candidate, 'extension');
+    if (resolved) return resolved;
   }
 
   for (const candidate of npmGlobalCandidates()) {
-    if (candidate && isFile(candidate)) return codexExecutableFor(candidate, 'npm');
+    const resolved = tryCandidate(candidate, 'npm');
+    if (resolved) return resolved;
+  }
+
+  if (firstBroken) {
+    return {
+      command: 'codex',
+      useShell: process.platform === 'win32',
+      found: false,
+      executablePath: firstBroken.executablePath || null,
+      source: 'broken',
+      brokenReason: firstBroken.brokenReason || 'Codex CLI 安装残缺',
+      missingPackage: firstBroken.missingPackage || null,
+    };
   }
 
   return {

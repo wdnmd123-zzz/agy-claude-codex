@@ -354,6 +354,7 @@ export function createRunnerEngine(options = {}) {
       executablePath: cli?.executablePath || null,
       source: cli?.source || 'not-found',
       installCommand: meta.installCommand,
+      brokenReason: cli?.brokenReason || null,
     };
   }
 
@@ -369,8 +370,14 @@ export function createRunnerEngine(options = {}) {
     return data;
   }
 
-  function missingCliMessage(providerId) {
+  function missingCliMessage(providerId, cliInfo = null) {
     const meta = PROVIDER_META[providerId];
+    if (cliInfo?.source === 'broken' || cliInfo?.brokenReason) {
+      if (providerId === 'codex') {
+        return `检测到 ${meta.label} 本机 CLI 安装残缺（${cliInfo.brokenReason || '缺少平台原生二进制'}），且未找到可用的 Codex Desktop / 编辑器扩展备用程序。请重新安装：${meta.installCommand}@latest，安装后在面板点击「重新检测」再试。`;
+      }
+      return `检测到 ${meta.label} 本机 CLI 安装残缺（${cliInfo.brokenReason || '缺少原生二进制'}）。请重新安装：${meta.installCommand}@latest，安装后在面板点击「重新检测」再试。`;
+    }
     return `未检测到 ${meta.label} 本机 CLI，任务未启动。请先安装：${meta.installCommand}，安装后在面板点击「重新检测」再试。`;
   }
 
@@ -1300,8 +1307,9 @@ export function createRunnerEngine(options = {}) {
     if (!cli.found) {
       run.status = 'failed';
       run.isError = true;
-      run.error = missingCliMessage(providerId);
-      run.liveStatus = '启动失败：未检测到本机 CLI';
+      run.error = missingCliMessage(providerId, cli);
+      run.liveStatus =
+        cli.source === 'broken' ? '启动失败：本机 CLI 安装残缺' : '启动失败：未检测到本机 CLI';
       run.finishedAt = Date.now();
       run.durationMs = run.finishedAt - run.startedAt;
       pushEvent(run, { kind: 'stderr', text: run.error });
@@ -2054,10 +2062,11 @@ export function createRunnerEngine(options = {}) {
     }
     // Real-time installation check before creating any run, so a missing CLI never
     // leaves behind an empty failed task or clears the panel's composer input.
-    if (!getCliStatus(true)[provider].installed) {
+    const activeCliStatus = getCliStatus(true)[provider];
+    if (!activeCliStatus.installed) {
       return {
         isError: true,
-        content: [{ type: 'text', text: missingCliMessage(provider) }],
+        content: [{ type: 'text', text: missingCliMessage(provider, activeCliStatus) }],
       };
     }
     if (args.cwd && convId) {
@@ -2359,10 +2368,11 @@ export function createRunnerEngine(options = {}) {
       }
       // Refuse to start when the engine's local CLI is missing. Returning before
       // saveConfig/startRun keeps the user's composer input and creates no failed run.
-      if (!getCliStatus(true)[provider].installed) {
+      const activeCliStatus = getCliStatus(true)[provider];
+      if (!activeCliStatus.installed) {
         return {
           isError: true,
-          content: [{ type: 'text', text: missingCliMessage(provider) }],
+          content: [{ type: 'text', text: missingCliMessage(provider, activeCliStatus) }],
         };
       }
       if (provider !== currentConfig.activeProvider) {
