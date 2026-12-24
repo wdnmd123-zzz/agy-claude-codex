@@ -1274,6 +1274,139 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     return true;
   }
 
+  function upsertDiagnosticNotice(run, key, text) {
+    if (!(run._diagnosticNotices instanceof Map)) run._diagnosticNotices = new Map();
+    let entry = run._diagnosticNotices.get(key);
+    if (!entry) {
+      const ev = pushEvent(run, { kind: 'system', text });
+      entry = { ev, count: 1 };
+      run._diagnosticNotices.set(key, entry);
+      return entry;
+    }
+    entry.count += 1;
+    if (entry.ev.text !== text) {
+      entry.ev.text = text;
+      bumpRevision(run);
+      schedulePersistRun(run);
+    }
+    return entry;
+  }
+
+  function extractReconnectReason(raw) {
+    const cleaned = String(raw || '')
+      .replace(/^stream disconnected before completion:\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned) return '';
+    return cleaned.length > 80 ? `${cleaned.slice(0, 79)}…` : cleaned;
+  }
+
+  function ensureDiagnosticState(run) {
+    if (!run._diagnosticState || typeof run._diagnosticState !== 'object') {
+      run._diagnosticState = {
+        modelsRefreshCount: 0,
+        modelsCacheCount: 0,
+        transport: {
+          wsFailures: 0,
+          retries: 0,
+          lastStep: '',
+          lastReason: '',
+          fellBackToHttps: false,
+        },
+      };
+    }
+    return run._diagnosticState;
+  }
+
+  function handleNonFatalDiagnostic(run, rawText) {
+    const message = String(rawText || '').trim();
+    if (!message) return false;
+
+    if (isNonFatalConfigWarning(message)) {
+      noteConfigWarning(run, message);
+      return true;
+    }
+
+    if (/codex_models_manager::manager:\s*failed to refresh available models\b/i.test(message)) {
+      const state = ensureDiagnosticState(run);
+      state.modelsRefreshCount += 1;
+      const text =
+        state.modelsRefreshCount > 1
+          ? `Codex 后台刷新模型列表超时/失败（继续使用本地缓存，不影响执行 · 共 ${state.modelsRefreshCount} 次）`
+          : 'Codex 后台刷新模型列表超时/失败（继续使用本地缓存，不影响执行）';
+      upsertDiagnosticNotice(run, 'models_refresh', text);
+      return true;
+    }
+
+    if (/codex_models_manager::manager:\s*failed to load models cache\b/i.test(message)) {
+      const state = ensureDiagnosticState(run);
+      state.modelsCacheCount += 1;
+      const text =
+        state.modelsCacheCount > 1
+          ? `Codex 模型缓存读取异常（已自动重新获取，不影响执行 · 共 ${state.modelsCacheCount} 次）`
+          : 'Codex 模型缓存读取异常（已自动重新获取，不影响执行）';
+      upsertDiagnosticNotice(run, 'models_cache', text);
+      return true;
+    }
+
+    if (
+      /codex_api::endpoint::responses_websocket:\s*failed to connect to Responses WebSocket\b/i.test(
+        message
+      )
+    ) {
+      const state = ensureDiagnosticState(run);
+      const t = state.transport;
+      t.wsFailures += 1;
+      if (!t.fellBackToHttps) {
+        const text = t.lastStep
+          ? `Codex 网络波动：WebSocket 连接失败，正在重连 (${t.lastStep}${t.lastReason ? ` · ${t.lastReason}` : ''})…`
+          : `Codex 网络波动：WebSocket 连接失败，正在重试${t.wsFailures > 1 ? `（第 ${t.wsFailures} 次）` : ''}…`;
+        upsertDiagnosticNotice(run, 'transport_retry', text);
+        if (run.status === 'running') {
+          run.liveStatus = '网络波动，正在重连 Codex...';
+        }
+      }
+      return true;
+    }
+
+    const reconnectMatch = message.match(
+      /^(?:(?:\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+)?(?:WARN|ERROR|INFO)\s+\S+:\s*)?Reconnecting\.\.\.\s*(\d+\/\d+)(?:\s*\((.+)\))?/i
+    );
+    if (reconnectMatch) {
+      const state = ensureDiagnosticState(run);
+      const t = state.transport;
+      const step = reconnectMatch[1];
+      const reason = reconnectMatch[2] ? extractReconnectReason(reconnectMatch[2]) : '';
+      t.retries += 1;
+      t.lastStep = step;
+      if (reason) t.lastReason = reason;
+      if (!t.fellBackToHttps) {
+        const text = `Codex 网络波动：正在重连 (${step}${reason ? ` · ${reason}` : ''})…`;
+        upsertDiagnosticNotice(run, 'transport_retry', text);
+        if (run.status === 'running') {
+          run.liveStatus = `网络波动，正在重连 Codex (${step})...`;
+        }
+      }
+      return true;
+    }
+
+    if (/Falling back from WebSockets to HTTPS transport/i.test(message)) {
+      const state = ensureDiagnosticState(run);
+      const t = state.transport;
+      t.fellBackToHttps = true;
+      const attempts = Math.max(t.retries, t.wsFailures);
+      const detail = attempts > 0 ? `（重试 ${attempts} 次后切换）` : '';
+      const text = `Codex 网络波动：WebSocket 握手不稳定，已自动回退至 HTTPS 传输${detail}`;
+      upsertDiagnosticNotice(run, 'transport_retry', text);
+      if (run.status === 'running') {
+        run.liveStatus = '已自动回退至 HTTPS 传输，继续执行...';
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   function extractMcpOutput(item) {
     const raw = item?.result ?? item?.output ?? item?.error;
     if (raw == null) return '';
@@ -1475,12 +1608,13 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
 
     if (obj.type === 'error') {
       const message = obj.message || obj.error?.message || 'Codex error';
-      if (isNonFatalConfigWarning(message)) {
-        noteConfigWarning(run, message);
+      const isFatal =
+        obj.fatal === true || obj.level === 'fatal' || /\bfatal\b/i.test(String(message));
+      if (!isFatal && handleNonFatalDiagnostic(run, message)) {
         return;
       }
       pushEvent(run, { kind: 'stderr', text: truncateText(String(message), 1200) });
-      if (obj.fatal === true || obj.level === 'fatal' || /\bfatal\b/i.test(String(message))) {
+      if (isFatal) {
         run.isError = true;
         run.error = String(message);
       }
@@ -1738,11 +1872,10 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
 
       if (kind === 'error') {
         const message = item.message || item.text || 'Codex item error';
-        if (isNonFatalConfigWarning(message)) {
-          noteConfigWarning(run, message);
-        } else {
-          pushEvent(run, { kind: 'stderr', text: truncateText(String(message), 1200) });
+        if (handleNonFatalDiagnostic(run, message)) {
+          return;
         }
+        pushEvent(run, { kind: 'stderr', text: truncateText(String(message), 1200) });
         return;
       }
 
@@ -1850,8 +1983,7 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
 
   // Returns true when the line was consumed (turned into a system note) and should not be stderr.
   function handleStderrLine(run, line) {
-    if (isNonFatalConfigWarning(line)) {
-      noteConfigWarning(run, line);
+    if (handleNonFatalDiagnostic(run, line)) {
       return true;
     }
     pushEvent(run, { kind: 'stderr', text: truncateText(line, 1200) });

@@ -3785,12 +3785,15 @@ function renderEventStream({
 
     if (ev.kind === 'system') {
       const nodeKey = `${idPrefix}:system:${ev.seq}`;
+      const label = `${formatTime(ev.ts)} · ${ev.text}`;
       let div = nodes.get(nodeKey);
       if (!div) {
         div = document.createElement('div');
         div.className = 'ev-system';
-        div.textContent = `${formatTime(ev.ts)} · ${ev.text}`;
         appendNode(div);
+      }
+      if (div.textContent !== label) {
+        div.textContent = label;
       }
       registerNode(nodeKey, div);
       continue;
