@@ -1126,7 +1126,19 @@ export function readCodexUserSettings() {
   };
 }
 
-export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRun }) {
+function useAppServerTransport() {
+  return String(process.env.AGY_CODEX_TRANSPORT || '').trim().toLowerCase() !== 'exec';
+}
+
+export function createCodexProvider({
+  pushEvent,
+  bumpRevision,
+  schedulePersistRun,
+  notifyWaiters,
+  writeRunStdin,
+  closeRunStdin,
+  finishRun,
+}) {
   function scanCodexSkillsDir(dirPath, source, seen, out) {
     if (!dirPath || !fs.existsSync(dirPath)) return;
     let entries;
@@ -1425,23 +1437,52 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
   }
 
   function changeKind(change) {
-    const kind = String(change?.kind || change?.type || 'update').toLowerCase();
+    const rawKind =
+      change?.kind && typeof change.kind === 'object' ? change.kind.type : change?.kind;
+    const kind = String(rawKind || change?.type || 'update').toLowerCase();
     if (kind === 'add' || kind === 'create' || kind === 'created') return 'add';
     if (kind === 'delete' || kind === 'remove' || kind === 'deleted') return 'delete';
     return 'update';
   }
 
+  function computeFallbackTps(us, outputTokens, now, explicitStartMs = 0) {
+    if (!(outputTokens > 0)) return null;
+    if (explicitStartMs > 0 && now - explicitStartMs >= 350) {
+      const elapsed = Math.max(0.5, (now - explicitStartMs) / 1000);
+      return Math.round((outputTokens / elapsed) * 10) / 10;
+    }
+    const firstDeltaUsable =
+      us.firstDeltaAt > 0 && (now - us.firstDeltaAt >= 1000 || us.postFirstEstTokens > 0);
+    const start = firstDeltaUsable ? us.firstDeltaAt : us.turnStartedAt || now;
+    const elapsed = Math.max(1.0, (now - start) / 1000);
+    return Math.round((outputTokens / elapsed) * 10) / 10;
+  }
+
+  function appendCappedOutput(entry, delta, maxKeep = 16384) {
+    const prev = typeof entry.rawOutput === 'string' ? entry.rawOutput : '';
+    const next = prev + delta;
+    entry.rawOutput = next.length > maxKeep ? next.slice(next.length - maxKeep) : next;
+    return entry.rawOutput;
+  }
+
   // Track active model generation time per reasoning / agent_message item only
   // (never counting shell/tool execution pauses) and skip first-chunk burst skew.
-  function updateStreamingEstimate(run, id, text, completed = false) {
+  function updateStreamingEstimate(run, id, text, completed = false, timing = null) {
     const us = run._usageState || resetUsageState(run);
     const now = Date.now();
     const full = typeof text === 'string' ? text : '';
     const prevLen = us.itemLens.get(id) || 0;
     let span = us.activeGenItems.get(id);
     if (!span) {
-      span = { startedAt: now, firstAt: 0, lastAt: now };
+      span = {
+        startedAt:
+          timing && Number(timing.startedAtMs) > 0 ? Number(timing.startedAtMs) : now,
+        firstAt: 0,
+        lastAt: now,
+      };
       us.activeGenItems.set(id, span);
+    } else if (timing && Number(timing.startedAtMs) > 0 && span.startedAt > Number(timing.startedAtMs)) {
+      span.startedAt = Number(timing.startedAtMs);
     }
 
     if (full.length > prevLen) {
@@ -1450,10 +1491,11 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
       if (!span.firstAt) {
         span.firstAt = now;
         if (!us.firstDeltaAt) us.firstDeltaAt = now;
-        // If Codex emitted `item.started` (empty) earlier and delivered the full item
-        // on `item.completed`, the interval `now - span.startedAt` IS its generation time.
-        const itemElapsed = now - span.startedAt;
-        if (completed && itemElapsed >= 350 && itemElapsed < 60000) {
+        const endTs =
+          timing && Number(timing.completedAtMs) > 0 ? Number(timing.completedAtMs) : now;
+        // If Codex delivered the full item on `item.completed`, use its recorded span when valid.
+        const itemElapsed = endTs - span.startedAt;
+        if (completed && itemElapsed >= 350 && itemElapsed < 600000) {
           us.activeGenMs += itemElapsed;
           us.postFirstEstTokens += est;
         } else {
@@ -1492,6 +1534,1056 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     }
   }
 
+  function sendRpc(run, payload) {
+    if (typeof writeRunStdin !== 'function') return false;
+    return Boolean(writeRunStdin(run, JSON.stringify(payload) + '\n'));
+  }
+
+  function resolveServiceTier(fastMode) {
+    if (fastMode === true) return 'fast';
+    if (fastMode === false) {
+      const toml = readCodexConfigToml(getCodexHome());
+      if (isFastServiceTier(toml.serviceTier)) return 'default';
+    }
+    return undefined;
+  }
+
+  function resolveThreadAuthParams(permissionMode) {
+    switch (permissionMode) {
+      case 'read-only':
+        return { sandbox: 'read-only', approvalPolicy: 'never' };
+      case 'danger-full-access':
+      case 'bypass':
+        return { sandbox: 'danger-full-access', approvalPolicy: 'never' };
+      case 'approve-for-me':
+        return {
+          sandbox: 'workspace-write',
+          approvalPolicy: 'on-request',
+          approvalsReviewer: 'auto_review',
+        };
+      case 'workspace-write':
+      default:
+        return { sandbox: 'workspace-write', approvalPolicy: 'never' };
+    }
+  }
+
+  function collectExtraAttachmentDirs(resolvedCwd, attachments) {
+    const extraDirs = new Set();
+    for (const att of attachments || []) {
+      const dir = att.isDir ? att.path : path.dirname(att.path);
+      const normDir = path.resolve(dir);
+      if (normDir !== resolvedCwd && !normDir.startsWith(resolvedCwd + path.sep)) {
+        extraDirs.add(normDir);
+      }
+    }
+    return Array.from(extraDirs);
+  }
+
+  function resolveTurnSandboxPolicy(permissionMode, resolvedCwd, attachments) {
+    if (permissionMode !== 'workspace-write' && permissionMode !== 'approve-for-me') {
+      return undefined;
+    }
+    const extraDirs = collectExtraAttachmentDirs(resolvedCwd, attachments);
+    if (!extraDirs.length) return undefined;
+    return {
+      type: 'workspaceWrite',
+      writableRoots: [resolvedCwd, ...extraDirs],
+      networkAccess: false,
+      excludeTmpdirEnvVar: false,
+      excludeSlashTmp: false,
+    };
+  }
+
+  function buildTurnInput(effectivePrompt, attachments) {
+    const input = [{ type: 'text', text: String(effectivePrompt ?? ''), text_elements: [] }];
+    for (const att of attachments || []) {
+      if (isRasterImage(att)) {
+        input.push({ type: 'localImage', path: att.path });
+      }
+    }
+    return input;
+  }
+
+  function announceCodexSession(run) {
+    if (run._appServer?.sessionAnnounced) return;
+    if (run._appServer) run._appServer.sessionAnnounced = true;
+    pushEvent(run, {
+      kind: 'system',
+      text: `已启动 Codex 会话${run.sessionId ? ` (${run.sessionId})` : ''} · 目录 ${run.cwd}`,
+    });
+  }
+
+  function onChildStarted(run, launchCtx) {
+    if (!useAppServerTransport() || launchCtx?.useFallback) {
+      run._transport = 'exec';
+      return false;
+    }
+    run._transport = 'app-server';
+    const st = {
+      nextId: 1,
+      initialized: false,
+      sawStdout: false,
+      sessionAnnounced: false,
+      threadId: launchCtx.resumeSessionId || null,
+      turnId: null,
+      launchCtx,
+      pendingRequests: new Map(),
+      startStderr: [],
+      completed: false,
+    };
+    run._appServer = st;
+    run.liveStatus = '正在初始化 Codex 服务...';
+    bumpRevision(run);
+
+    const initId = st.nextId++;
+    st.pendingRequests.set(initId, 'initialize');
+    sendRpc(run, {
+      jsonrpc: '2.0',
+      id: initId,
+      method: 'initialize',
+      params: {
+        clientInfo: { name: 'agy-claude-codex', version: '1.0.15' },
+        capabilities: { experimentalApi: false },
+      },
+    });
+    return true;
+  }
+
+  function shouldFallbackToExec(run, exitCode) {
+    if (run._transport !== 'app-server') return false;
+    const st = run._appServer;
+    if (!st || st.initialized) return false;
+    if (exitCode === 0) return false;
+    const joined = (st.startStderr || []).join('\n');
+    if (
+      /unrecognized subcommand|unknown (?:sub)?command|unexpected argument|no such subcommand/i.test(
+        joined
+      )
+    ) {
+      return true;
+    }
+    return exitCode === 2 && !st.sawStdout;
+  }
+
+  function resetForExecFallback(run) {
+    run._transport = 'exec';
+    delete run._appServer;
+    if (run._streamBlocks instanceof Map) run._streamBlocks.clear();
+    run.liveStatus = '已回退至 Codex exec 模式，正在启动...';
+    bumpRevision(run);
+  }
+
+  function onStopRun(run) {
+    const st = run?._appServer;
+    if (run?._transport === 'app-server' && st && st.threadId && st.turnId && !st.completed) {
+      sendRpc(run, {
+        jsonrpc: '2.0',
+        id: st.nextId++,
+        method: 'turn/interrupt',
+        params: { threadId: st.threadId, turnId: st.turnId },
+      });
+    }
+  }
+
+  function buildControlResponse(interaction, decision = {}) {
+    const rpcId = interaction?.rpcId ?? interaction?.requestId;
+    const method = interaction?.rpcMethod || '';
+    const allow = decision?.action === 'allow';
+    const isLegacy = method === 'execCommandApproval' || method === 'applyPatchApproval';
+    const decisionValue = isLegacy
+      ? allow
+        ? 'approved'
+        : 'denied'
+      : allow
+      ? 'accept'
+      : 'decline';
+    return (
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: { decision: decisionValue },
+      }) + '\n'
+    );
+  }
+
+  function applyAppServerUsage(run, tokenUsage) {
+    if (!tokenUsage || typeof tokenUsage !== 'object') return;
+    const last = tokenUsage.last || tokenUsage.total;
+    if (!last || typeof last !== 'object') return;
+    const total = tokenUsage.total || {};
+    const us = run._usageState || resetUsageState(run);
+    const cu = ensureContextUsage(run);
+    const meta = run._contextMeta || {};
+    const now = Date.now();
+
+    const usedTokens = toTokenCount(last.inputTokens);
+    const cacheReadTokens = Math.min(usedTokens, toTokenCount(last.cachedInputTokens));
+    const cacheCreationTokens = toTokenCount(last.cacheWriteInputTokens);
+    const lastOutput = toTokenCount(last.outputTokens);
+    const totalOutput = toTokenCount(total.outputTokens);
+    const reportedWindow = toPositiveInt(tokenUsage.modelContextWindow);
+
+    if (usedTokens > 0) {
+      cu.usedTokens = usedTokens;
+      cu.inputTokens = Math.max(0, usedTokens - cacheReadTokens);
+      cu.cacheReadTokens = cacheReadTokens;
+      cu.cacheCreationTokens = cacheCreationTokens;
+    }
+    if (lastOutput > 0) cu.outputTokens = lastOutput;
+    if (totalOutput > 0) {
+      cu.totalOutputTokens = Math.max(cu.totalOutputTokens || 0, totalOutput);
+    }
+    cu.contextWindow =
+      reportedWindow ||
+      toPositiveInt(meta.contextWindow) ||
+      cu.contextWindow ||
+      CODEX_DEFAULT_CONTEXT_WINDOW;
+    if (!cu.autoCompactWindow) {
+      cu.autoCompactWindow = toPositiveInt(meta.autoCompactWindow);
+    }
+    if (run.model) cu.model = run.model;
+
+    run.usage = {
+      input_tokens: toTokenCount(total.inputTokens || last.inputTokens),
+      cached_input_tokens: toTokenCount(total.cachedInputTokens || last.cachedInputTokens),
+      cache_write_input_tokens: toTokenCount(
+        total.cacheWriteInputTokens || last.cacheWriteInputTokens
+      ),
+      output_tokens: totalOutput || lastOutput,
+      reasoning_output_tokens: toTokenCount(
+        total.reasoningOutputTokens || last.reasoningOutputTokens
+      ),
+    };
+
+    if (lastOutput >= 30 && us.estOutputTokens >= 20) {
+      const sampleScale = Math.min(2.0, Math.max(0.5, lastOutput / us.estOutputTokens));
+      us.estScale = (us.estScale || 1) * 0.7 + sampleScale * 0.3;
+    }
+
+    const activeSec = (us.activeGenMs || 0) / 1000;
+    let computedTps = null;
+    if (lastOutput > 0) {
+      if (activeSec >= 0.35 && lastOutput >= 15 && us.postFirstEstTokens > 0) {
+        const totalEst = us.estOutputTokens || 0;
+        const firstFrac =
+          totalEst > 0 ? Math.min(0.85, Math.max(0, us.firstChunkEstTokens / totalEst)) : 0;
+        const streamedTokens = lastOutput * (1 - firstFrac);
+        if (streamedTokens >= 5) {
+          computedTps = Math.round((streamedTokens / activeSec) * 10) / 10;
+        }
+      } else if (cu.tokensPerSec == null) {
+        computedTps = computeFallbackTps(us, lastOutput, now);
+      }
+    }
+    if (computedTps !== null && Number.isFinite(computedTps) && computedTps > 0) {
+      cu.tokensPerSec = computedTps;
+      cu.rateEstimated = false;
+    }
+    cu.updatedAt = now;
+    us.hasLiveTokenUsage = true;
+    bumpRevision(run);
+    schedulePersistRun(run);
+  }
+
+  function extractReasoningText(item) {
+    if (!item || typeof item !== 'object') return '';
+    if (Array.isArray(item.summary) && item.summary.some((s) => typeof s === 'string' && s.trim())) {
+      return item.summary.filter((s) => typeof s === 'string').join('\n\n').trim();
+    }
+    if (Array.isArray(item.content) && item.content.some((s) => typeof s === 'string' && s.trim())) {
+      return item.content.filter((s) => typeof s === 'string').join('\n\n').trim();
+    }
+    if (typeof item.text === 'string' && item.text.trim()) {
+      return item.text.trim();
+    }
+    return '';
+  }
+
+  function handleAppServerResponse(run, obj) {
+    const st = run._appServer;
+    if (!st) return;
+    const reqKind = st.pendingRequests.get(obj.id);
+    st.pendingRequests.delete(obj.id);
+    if (!reqKind) return;
+
+    const fail = (fallbackMsg) => {
+      const msg = obj.error?.message || fallbackMsg;
+      run.isError = true;
+      run.error = msg;
+      pushEvent(run, { kind: 'stderr', text: truncateText(String(msg), 1200) });
+      if (typeof finishRun === 'function') {
+        finishRun(run, { status: 'failed', error: msg, closeGraceMs: 1500 });
+      }
+    };
+
+    if (reqKind === 'initialize') {
+      if (obj.error) {
+        fail('Codex app-server 初始化失败');
+        return;
+      }
+      st.initialized = true;
+      sendRpc(run, { method: 'initialized' });
+      const ctx = st.launchCtx;
+      const auth = resolveThreadAuthParams(ctx.permissionMode);
+      const serviceTier = resolveServiceTier(ctx.fastMode);
+      const isResume = Boolean(ctx.resumeSessionId);
+      const params = {
+        cwd: ctx.resolvedCwd,
+        ...auth,
+      };
+      if (ctx.model && ctx.model !== 'default') params.model = ctx.model;
+      if (serviceTier) params.serviceTier = serviceTier;
+      if (isResume) {
+        params.threadId = ctx.resumeSessionId;
+        params.excludeTurns = true;
+      }
+      const nextId = st.nextId++;
+      st.pendingRequests.set(nextId, isResume ? 'thread/resume' : 'thread/start');
+      run.liveStatus = isResume ? '正在恢复 Codex 会话...' : '正在创建 Codex 会话...';
+      bumpRevision(run);
+      sendRpc(run, {
+        jsonrpc: '2.0',
+        id: nextId,
+        method: isResume ? 'thread/resume' : 'thread/start',
+        params,
+      });
+      return;
+    }
+
+    if (reqKind === 'thread/start' || reqKind === 'thread/resume') {
+      if (obj.error) {
+        fail(reqKind === 'thread/resume' ? 'Codex 恢复会话失败' : 'Codex 创建会话失败');
+        return;
+      }
+      const ctx = st.launchCtx;
+      const threadId = obj.result?.thread?.id || ctx.resumeSessionId;
+      if (threadId) {
+        st.threadId = threadId;
+        run.sessionId = threadId;
+      }
+      announceCodexSession(run);
+      const auth = resolveThreadAuthParams(ctx.permissionMode);
+      const serviceTier = resolveServiceTier(ctx.fastMode);
+      const sandboxPolicy = resolveTurnSandboxPolicy(
+        ctx.permissionMode,
+        ctx.resolvedCwd,
+        ctx.attachments
+      );
+      const params = {
+        threadId: st.threadId,
+        input: buildTurnInput(ctx.effectivePrompt, ctx.attachments),
+        cwd: ctx.resolvedCwd,
+        ...auth,
+      };
+      if (ctx.model && ctx.model !== 'default') params.model = ctx.model;
+      if (ctx.effort) params.effort = ctx.effort;
+      if (serviceTier) params.serviceTier = serviceTier;
+      if (sandboxPolicy) params.sandboxPolicy = sandboxPolicy;
+      const nextId = st.nextId++;
+      st.pendingRequests.set(nextId, 'turn/start');
+      run.liveStatus = '正在发送任务给 Codex...';
+      bumpRevision(run);
+      sendRpc(run, {
+        jsonrpc: '2.0',
+        id: nextId,
+        method: 'turn/start',
+        params,
+      });
+      return;
+    }
+
+    if (reqKind === 'turn/start') {
+      if (obj.error) {
+        fail('Codex 启动轮次失败');
+        return;
+      }
+      if (obj.result?.turn?.id) {
+        st.turnId = obj.result.turn.id;
+      }
+    }
+  }
+
+  function handleAppServerRequest(run, obj) {
+    const method = obj.method;
+    const params = obj.params && typeof obj.params === 'object' ? obj.params : {};
+    const rpcId = obj.id;
+
+    if (
+      method === 'item/commandExecution/requestApproval' ||
+      method === 'execCommandApproval' ||
+      method === 'item/fileChange/requestApproval' ||
+      method === 'applyPatchApproval'
+    ) {
+      const isFile =
+        method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval';
+      const displayName = isFile ? '文件修改' : 'Shell 命令';
+      const interaction = {
+        requestId: String(rpcId),
+        rpcId,
+        rpcMethod: method,
+        kind: 'permission',
+        toolName: isFile ? 'FileChange' : 'Shell',
+        displayName,
+        toolUseId: params.itemId || params.callId || '',
+        input: params,
+        decisionReason: params.reason || '',
+        createdAt: Date.now(),
+      };
+      if (!Array.isArray(run.pendingInteractions)) run.pendingInteractions = [];
+      run.pendingInteractions.push(interaction);
+      run.liveStatus = `等待权限确认: ${displayName}`;
+      bumpRevision(run);
+      schedulePersistRun(run);
+      notifyWaiters?.(run.id);
+      return;
+    }
+
+    if (method === 'mcpServer/elicitation/request') {
+      sendRpc(run, {
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: { action: 'decline', content: null, _meta: null },
+      });
+      return;
+    }
+
+    if (method === 'item/permissions/requestApproval') {
+      sendRpc(run, {
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: { permissions: {}, scope: 'turn' },
+      });
+      return;
+    }
+
+    if (method === 'item/tool/requestUserInput') {
+      sendRpc(run, {
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: { answers: {} },
+      });
+      return;
+    }
+
+    sendRpc(run, {
+      jsonrpc: '2.0',
+      id: rpcId,
+      error: { code: -32601, message: `Unsupported client request method: ${method}` },
+    });
+  }
+
+  function handleAppServerItemEvent(run, item, completed) {
+    if (!item || typeof item !== 'object') return;
+    const id = String(item.id || '');
+    if (!id) return;
+    const kind = item.type;
+    if (kind === 'userMessage' || kind === 'hookPrompt') return;
+    const entry = streamEntry(run, id);
+    const timing = {
+      startedAtMs: item.startedAtMs || 0,
+      completedAtMs: item.completedAtMs || 0,
+    };
+
+    if (kind === 'reasoning') {
+      const us = run._usageState || resetUsageState(run);
+      if (!us.activeGenItems.has(id)) {
+        us.activeGenItems.set(id, {
+          startedAt: timing.startedAtMs > 0 ? timing.startedAtMs : Date.now(),
+          firstAt: 0,
+          lastAt: Date.now(),
+        });
+      }
+      const extracted = extractReasoningText(item);
+      if (extracted) {
+        updateStreamingEstimate(run, id, extracted, completed, timing);
+        const ev =
+          entry.use ||
+          (entry.use = pushEvent(run, { kind: 'thinking', blockKey: id, text: '', done: false }));
+        if (extracted.length >= (ev.text || '').length) ev.text = extracted;
+        ev.done = completed;
+      } else if (entry.use) {
+        entry.use.done = completed;
+      }
+      run.liveStatus = completed
+        ? `第 ${run.numTurns || 1} 轮 · 思考完成，继续处理中...`
+        : `第 ${run.numTurns || 1} 轮 · 深度思考中...`;
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (kind === 'agentMessage') {
+      const ev =
+        entry.use ||
+        (entry.use = pushEvent(run, { kind: 'text', blockKey: id, text: '', done: false }));
+      if (completed) {
+        if (typeof item.text === 'string' && item.text.length > 0) {
+          ev.text = item.text;
+        }
+        ev.done = true;
+        updateStreamingEstimate(run, id, ev.text, true, timing);
+        if (ev.text && ev.text.trim()) {
+          run.resultText = ev.text.trim();
+        }
+        run.liveStatus = `第 ${run.numTurns || 1} 轮 · 回复输出完成，继续处理...`;
+      } else {
+        const us = run._usageState || resetUsageState(run);
+        if (!us.activeGenItems.has(id)) {
+          us.activeGenItems.set(id, {
+            startedAt: timing.startedAtMs > 0 ? timing.startedAtMs : Date.now(),
+            firstAt: 0,
+            lastAt: Date.now(),
+          });
+        }
+        if (typeof item.text === 'string' && item.text.length > (ev.text || '').length) {
+          ev.text = item.text;
+          updateStreamingEstimate(run, id, ev.text, false, timing);
+        }
+        run.liveStatus = `第 ${run.numTurns || 1} 轮 · 输出回复中...`;
+      }
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (kind === 'commandExecution') {
+      const prevCommand = entry.use?.input?.command;
+      const command =
+        typeof item.command === 'string'
+          ? item.command
+          : typeof prevCommand === 'string'
+          ? prevCommand
+          : '';
+      const summary = truncateText(cleanShellCommand(command), 160) || 'Shell';
+      const ev =
+        entry.use ||
+        (entry.use = pushEvent(run, {
+          kind: 'tool_use',
+          blockKey: id,
+          toolUseId: id,
+          name: 'Shell',
+          summary,
+          input: { command },
+          done: false,
+        }));
+      ev.input = { command };
+      ev.summary = summary;
+      ev.done = completed;
+      run.liveStatus = completed
+        ? 'Shell 执行完毕，模型继续推理中...'
+        : `执行 Shell: ${truncateText(summary, 60)}`;
+
+      const output =
+        typeof item.aggregatedOutput === 'string'
+          ? item.aggregatedOutput
+          : typeof entry.rawOutput === 'string'
+          ? entry.rawOutput
+          : '';
+      const hasFailed =
+        item.status === 'failed' ||
+        item.status === 'declined' ||
+        (typeof item.exitCode === 'number' && item.exitCode !== 0);
+      if (output || completed) {
+        const truncated = truncateText(output, 4000);
+        if (!entry.result) {
+          entry.result = pushEvent(run, {
+            kind: 'tool_result',
+            toolUseId: id,
+            output: truncated,
+            isError: hasFailed,
+          });
+        } else {
+          entry.result.output = truncated;
+          entry.result.isError = hasFailed;
+        }
+      }
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (kind === 'fileChange') {
+      const prevChanges = entry.use?.input?.changes;
+      const changes = Array.isArray(item.changes)
+        ? item.changes
+        : Array.isArray(prevChanges)
+        ? prevChanges
+        : [];
+      const resolvedChanges = changes.map((change) => ({
+        kind: changeKind(change),
+        path: resolveRunPath(run, change?.path),
+      }));
+      const paths = resolvedChanges.map((c) => c.path).filter(Boolean);
+      for (const p of paths) recordModifiedFile(run, p);
+      const summary = paths.length
+        ? truncateText(paths.map((p) => baseName(p)).join(', '), 160)
+        : '文件变更';
+      const ev =
+        entry.use ||
+        (entry.use = pushEvent(run, {
+          kind: 'tool_use',
+          blockKey: id,
+          toolUseId: id,
+          name: 'FileChange',
+          summary,
+          input: { changes },
+          filePath: paths[0] || null,
+          done: false,
+        }));
+      ev.summary = summary;
+      ev.input = { changes };
+      ev.filePath = paths[0] || ev.filePath || null;
+      ev.done = completed;
+      run.liveStatus = completed
+        ? '文件修改完成，模型继续推理中...'
+        : `修改文件: ${truncateText(summary, 60)}`;
+
+      if (completed) {
+        const text =
+          resolvedChanges
+            .filter((c) => c.path)
+            .map((c) => `${c.kind} ${c.path}`)
+            .join('\n') ||
+          (typeof entry.rawOutput === 'string' ? truncateText(entry.rawOutput, 4000) : '');
+        const failed = item.status === 'failed' || item.status === 'declined';
+        if (!entry.result) {
+          entry.result = pushEvent(run, {
+            kind: 'tool_result',
+            toolUseId: id,
+            output: text || '(无文件变更)',
+            isError: failed,
+          });
+        } else {
+          entry.result.output = text || '(无文件变更)';
+          entry.result.isError = failed;
+        }
+      }
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (kind === 'mcpToolCall') {
+      const toolName = item.server ? `MCP:${item.server}/${item.tool || 'tool'}` : item.tool || 'MCP';
+      const prevInput = entry.use?.input;
+      const input =
+        item.arguments && typeof item.arguments === 'object'
+          ? item.arguments
+          : prevInput && typeof prevInput === 'object'
+          ? prevInput
+          : {};
+      const summary = truncateText(JSON.stringify(input || {}), 140);
+      const ev =
+        entry.use ||
+        (entry.use = pushEvent(run, {
+          kind: 'tool_use',
+          blockKey: id,
+          toolUseId: id,
+          name: toolName,
+          summary,
+          input,
+          done: false,
+        }));
+      ev.name = toolName;
+      ev.input = input;
+      ev.summary = summary;
+      ev.done = completed;
+      run.liveStatus = completed
+        ? `${toolName} 执行完毕，模型继续推理中...`
+        : `调用 ${toolName}...`;
+
+      if (completed) {
+        const output = truncateText(
+          item.error?.message ? String(item.error.message) : extractMcpOutput(item),
+          4000
+        );
+        const failed = Boolean(item.error) || item.status === 'failed';
+        if (!entry.result) {
+          entry.result = pushEvent(run, {
+            kind: 'tool_result',
+            toolUseId: id,
+            output,
+            isError: failed,
+          });
+        } else {
+          entry.result.output = output;
+          entry.result.isError = failed;
+        }
+      }
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (kind === 'webSearch') {
+      const prevQuery = entry.use?.input?.query;
+      const query =
+        typeof item.query === 'string'
+          ? item.query
+          : typeof prevQuery === 'string'
+          ? prevQuery
+          : '';
+      const ev =
+        entry.use ||
+        (entry.use = pushEvent(run, {
+          kind: 'tool_use',
+          blockKey: id,
+          toolUseId: id,
+          name: 'WebSearch',
+          summary: query,
+          input: { query },
+          done: false,
+        }));
+      ev.summary = query;
+      ev.input = { query };
+      ev.done = completed;
+      run.liveStatus = completed
+        ? '搜索完成，模型继续推理中...'
+        : `联网搜索: ${truncateText(query, 60)}`;
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (kind === 'plan') {
+      const planText = typeof item.text === 'string' ? item.text : '';
+      const ev =
+        entry.use ||
+        (entry.use = pushEvent(run, {
+          kind: 'tool_use',
+          blockKey: id,
+          toolUseId: id,
+          name: 'Plan',
+          summary: '更新执行计划',
+          input: { text: '' },
+          done: false,
+        }));
+      if (planText) {
+        ev.input = { text: planText };
+        ev.summary = truncateText(planText.split(/\r?\n/).find((l) => l.trim()) || '更新执行计划', 120);
+      }
+      ev.done = completed;
+      run.liveStatus = completed ? '计划更新完成，继续执行...' : '正在更新执行计划...';
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (kind === 'contextCompaction') {
+      if (completed) {
+        pushEvent(run, { kind: 'system', text: 'Codex 已自动压缩上下文以继续执行' });
+        run.liveStatus = '上下文压缩完成，继续推理中...';
+      } else {
+        run.liveStatus = '正在自动压缩上下文...';
+      }
+      bumpRevision(run);
+      schedulePersistRun(run);
+    }
+  }
+
+  function handleAppServerMessage(run, obj) {
+    if (run._appServer) run._appServer.sawStdout = true;
+
+    // 1. JSON-RPC responses to our requests
+    if (obj.id !== undefined && !obj.method) {
+      handleAppServerResponse(run, obj);
+      return;
+    }
+
+    // 2. Server-initiated requests expecting a client response
+    if (obj.id !== undefined && typeof obj.method === 'string') {
+      handleAppServerRequest(run, obj);
+      return;
+    }
+
+    const method = obj.method;
+    const params = obj.params && typeof obj.params === 'object' ? obj.params : {};
+    if (!method) return;
+
+    if (method === 'serverRequest/resolved') {
+      const reqId = String(params.requestId ?? '');
+      if (reqId && Array.isArray(run.pendingInteractions)) {
+        const idx = run.pendingInteractions.findIndex((p) => p.requestId === reqId);
+        if (idx >= 0) {
+          run.pendingInteractions.splice(idx, 1);
+          if (!run.pendingInteractions.length && run.status === 'running') {
+            run.liveStatus = '权限请求已处理，继续执行...';
+          }
+          bumpRevision(run);
+          schedulePersistRun(run);
+        }
+      }
+      return;
+    }
+
+    if (method === 'mcpServer/startupStatus/updated') {
+      const name = params.name || 'MCP';
+      if (params.status === 'starting' && !run.numTurns) {
+        run.liveStatus = `正在启动 MCP 服务 (${name})...`;
+        bumpRevision(run);
+      } else if (params.status === 'failed' && params.error) {
+        upsertDiagnosticNotice(
+          run,
+          `mcp_${name}`,
+          `MCP 服务 ${name} 启动失败（已忽略，继续执行）: ${truncateText(String(params.error), 200)}`
+        );
+      }
+      return;
+    }
+
+    if (method === 'thread/started') {
+      const tid = params.thread?.id;
+      if (typeof tid === 'string' && tid.trim() && !run.sessionId) {
+        run.sessionId = tid.trim();
+        if (run._appServer) run._appServer.threadId = run.sessionId;
+      }
+      announceCodexSession(run);
+      return;
+    }
+
+    if (method === 'turn/started') {
+      run.numTurns = (run.numTurns || 0) + 1;
+      if (run._appServer && params.turn?.id) run._appServer.turnId = params.turn.id;
+      run.liveStatus = `第 ${run.numTurns} 轮推理中...`;
+      resetUsageState(run);
+      bumpRevision(run);
+      return;
+    }
+
+    if (method === 'item/agentMessage/delta') {
+      const itemId = String(params.itemId || '');
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      if (!itemId || !delta) return;
+      const entry = streamEntry(run, itemId);
+      const ev =
+        entry.use ||
+        (entry.use = pushEvent(run, { kind: 'text', blockKey: itemId, text: '', done: false }));
+      ev.text = (ev.text || '') + delta;
+      updateStreamingEstimate(run, itemId, ev.text, false);
+      run.liveStatus = `第 ${run.numTurns || 1} 轮 · 输出回复中...`;
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (method === 'item/reasoning/summaryPartAdded') {
+      const itemId = String(params.itemId || '');
+      if (!itemId) return;
+      const entry = streamEntry(run, itemId);
+      if (entry.use && entry.use.text && !entry.use.text.endsWith('\n\n')) {
+        entry.use.text += '\n\n';
+        bumpRevision(run);
+      }
+      return;
+    }
+
+    if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+      const itemId = String(params.itemId || '');
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      if (!itemId || !delta) return;
+      const entry = streamEntry(run, itemId);
+      const ev =
+        entry.use ||
+        (entry.use = pushEvent(run, { kind: 'thinking', blockKey: itemId, text: '', done: false }));
+      ev.text = (ev.text || '') + delta;
+      updateStreamingEstimate(run, itemId, ev.text, false);
+      run.liveStatus = `第 ${run.numTurns || 1} 轮 · 深度思考中...`;
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (method === 'item/commandExecution/outputDelta') {
+      const itemId = String(params.itemId || '');
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      if (!itemId || !delta) return;
+      const entry = streamEntry(run, itemId);
+      const combined = appendCappedOutput(entry, delta);
+      const truncated = truncateText(combined, 4000);
+      if (!entry.result) {
+        entry.result = pushEvent(run, {
+          kind: 'tool_result',
+          toolUseId: itemId,
+          output: truncated,
+          isError: false,
+        });
+      } else {
+        entry.result.output = truncated;
+      }
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (method === 'item/fileChange/outputDelta') {
+      const itemId = String(params.itemId || '');
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      if (!itemId || !delta) return;
+      const entry = streamEntry(run, itemId);
+      const combined = appendCappedOutput(entry, delta);
+      const truncated = truncateText(combined, 4000);
+      if (!entry.result) {
+        entry.result = pushEvent(run, {
+          kind: 'tool_result',
+          toolUseId: itemId,
+          output: truncated,
+          isError: false,
+        });
+      } else {
+        entry.result.output = truncated;
+      }
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (method === 'item/plan/delta') {
+      const itemId = String(params.itemId || '');
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      if (!itemId || !delta) return;
+      const entry = streamEntry(run, itemId);
+      const ev =
+        entry.use ||
+        (entry.use = pushEvent(run, {
+          kind: 'tool_use',
+          blockKey: itemId,
+          toolUseId: itemId,
+          name: 'Plan',
+          summary: '正在更新执行计划...',
+          input: { text: '' },
+          done: false,
+        }));
+      const nextText = (ev.input?.text || '') + delta;
+      ev.input = { text: nextText };
+      const firstLine = nextText.split(/\r?\n/).find((l) => l.trim());
+      if (firstLine) ev.summary = truncateText(firstLine, 120);
+      run.liveStatus = '正在更新执行计划...';
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (method === 'turn/plan/updated') {
+      const steps = Array.isArray(params.plan) ? params.plan : [];
+      const key = `plan_${params.turnId || run.numTurns || 1}`;
+      const entry = streamEntry(run, key);
+      const doneCount = steps.filter(
+        (t) => t && (t.status === 'completed' || t.completed === true || t.done === true)
+      ).length;
+      const summary = steps.length ? `计划 ${doneCount}/${steps.length} 已完成` : '更新任务计划';
+      const ev =
+        entry.use ||
+        (entry.use = pushEvent(run, {
+          kind: 'tool_use',
+          blockKey: key,
+          toolUseId: key,
+          name: 'Plan',
+          summary,
+          input: { items: steps },
+          done: false,
+        }));
+      ev.summary = summary;
+      ev.input = { items: steps };
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (method === 'item/mcpToolCall/progress') {
+      const msg = typeof params.message === 'string' ? params.message.trim() : '';
+      if (msg && run.status === 'running') {
+        run.liveStatus = `MCP 进度: ${truncateText(msg, 60)}`;
+        bumpRevision(run);
+      }
+      return;
+    }
+
+    if (method === 'item/started' || method === 'item/completed') {
+      handleAppServerItemEvent(run, params.item, method === 'item/completed');
+      return;
+    }
+
+    if (method === 'thread/tokenUsage/updated') {
+      applyAppServerUsage(run, params.tokenUsage);
+      return;
+    }
+
+    if (method === 'thread/compacted') {
+      pushEvent(run, { kind: 'system', text: 'Codex 已自动压缩上下文以继续执行' });
+      run.liveStatus = '上下文压缩完成，继续推理中...';
+      bumpRevision(run);
+      schedulePersistRun(run);
+      return;
+    }
+
+    if (method === 'configWarning') {
+      const text = [params.summary, params.details].filter(Boolean).join(' — ');
+      if (text) noteConfigWarning(run, text);
+      return;
+    }
+
+    if (method === 'warning') {
+      const text = String(params.message || '').trim();
+      if (text && !handleNonFatalDiagnostic(run, text)) {
+        upsertDiagnosticNotice(run, 'codex_warning', `Codex 提示: ${truncateText(text, 240)}`);
+      }
+      return;
+    }
+
+    if (method === 'error') {
+      const msg = String(params.error?.message || params.message || 'Codex error').trim();
+      if (params.willRetry === true) {
+        if (!handleNonFatalDiagnostic(run, msg)) {
+          upsertDiagnosticNotice(
+            run,
+            'transport_retry',
+            `Codex 网络/服务端波动，正在自动重试：${truncateText(msg, 120)}`
+          );
+          if (run.status === 'running') {
+            run.liveStatus = '网络波动，正在自动重试 Codex...';
+          }
+        }
+        return;
+      }
+      pushEvent(run, { kind: 'stderr', text: truncateText(msg, 1200) });
+      return;
+    }
+
+    if (method === 'turn/completed') {
+      const st = run._appServer;
+      if (st?.completed) return;
+      if (st) st.completed = true;
+      const turn = params.turn && typeof params.turn === 'object' ? params.turn : {};
+      const turnStatus = turn.status || 'completed';
+
+      if (!run.resultText && Array.isArray(turn.items)) {
+        for (let i = turn.items.length - 1; i >= 0; i--) {
+          const it = turn.items[i];
+          if (it && it.type === 'agentMessage' && typeof it.text === 'string' && it.text.trim()) {
+            run.resultText = it.text.trim();
+            break;
+          }
+        }
+      }
+
+      if (turnStatus === 'failed') {
+        const errMsg = turn.error?.message || run.error || 'Codex turn failed';
+        run.isError = true;
+        run.error = errMsg;
+        pushEvent(run, { kind: 'stderr', text: truncateText(String(errMsg), 1200) });
+        finishRun?.(run, { status: 'failed', error: errMsg, closeGraceMs: 1500 });
+      } else if (turnStatus === 'interrupted') {
+        finishRun?.(run, {
+          status: 'stopped',
+          error: turn.error?.message || null,
+          closeGraceMs: 1500,
+        });
+      } else {
+        finishRun?.(run, { status: 'completed', closeGraceMs: 1500 });
+      }
+    }
+  }
+
   function handleStreamLine(run, line) {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -1503,7 +2595,17 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     }
     if (!obj || typeof obj !== 'object') return;
 
-    // 1. Thread / turn lifecycle
+    if (
+      run._transport === 'app-server' ||
+      obj.jsonrpc === '2.0' ||
+      typeof obj.method === 'string' ||
+      obj.id !== undefined
+    ) {
+      handleAppServerMessage(run, obj);
+      return;
+    }
+
+    // 1. Thread / turn lifecycle (legacy `codex exec --json`)
     if (obj.type === 'thread.started') {
       if (typeof obj.thread_id === 'string' && obj.thread_id.trim()) {
         run.sessionId = obj.thread_id.trim();
@@ -1576,10 +2678,7 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
               computedTps = Math.round((streamedTokens / activeSec) * 10) / 10;
             }
           } else if (cu.tokensPerSec == null) {
-            // Only fall back to whole-turn wall clock when no active streaming span and no prior rate.
-            const start = us.firstDeltaAt || us.turnStartedAt || now;
-            const elapsed = Math.max(0.25, (now - start) / 1000);
-            computedTps = Math.round((outputTokens / elapsed) * 10) / 10;
+            computedTps = computeFallbackTps(us, outputTokens, now);
           }
         }
         if (computedTps !== null && Number.isFinite(computedTps) && computedTps > 0) {
@@ -1685,7 +2784,9 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
         ev.input = { command };
         ev.summary = summary;
         ev.done = completed;
-        if (!completed) run.liveStatus = `执行 Shell: ${truncateText(summary, 60)}`;
+        run.liveStatus = completed
+          ? 'Shell 执行完毕，模型继续推理中（exec 模式生成期间无增量回显）...'
+          : `执行 Shell: ${truncateText(summary, 60)}`;
 
         const output = typeof item.aggregated_output === 'string' ? item.aggregated_output : '';
         const hasFailed =
@@ -1741,7 +2842,9 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
         ev.input = { changes };
         ev.filePath = paths[0] || ev.filePath || null;
         ev.done = completed;
-        if (!completed) run.liveStatus = `修改文件: ${truncateText(summary, 60)}`;
+        run.liveStatus = completed
+          ? '文件修改完成，模型继续推理中...'
+          : `修改文件: ${truncateText(summary, 60)}`;
 
         if (completed) {
           const text = resolvedChanges
@@ -1790,7 +2893,9 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
         ev.input = input;
         ev.summary = summary;
         ev.done = completed;
-        if (!completed) run.liveStatus = `调用 ${toolName}...`;
+        run.liveStatus = completed
+          ? `${toolName} 执行完毕，模型继续推理中...`
+          : `调用 ${toolName}...`;
 
         if (completed) {
           const output = truncateText(extractMcpOutput(item), 4000);
@@ -1834,7 +2939,9 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
         ev.summary = query;
         ev.input = { query };
         ev.done = completed;
-        if (!completed) run.liveStatus = `联网搜索: ${truncateText(query, 60)}`;
+        run.liveStatus = completed
+          ? '搜索完成，模型继续推理中...'
+          : `联网搜索: ${truncateText(query, 60)}`;
         bumpRevision(run);
         schedulePersistRun(run);
         return;
@@ -1883,7 +2990,7 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     }
   }
 
-  function buildArgs({
+  function buildExecArgs({
     resolvedCwd,
     model,
     effort,
@@ -1981,8 +3088,18 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     return args;
   }
 
+  function buildArgs(params) {
+    if (!useAppServerTransport()) {
+      return buildExecArgs(params);
+    }
+    return ['app-server', '--stdio'];
+  }
+
   // Returns true when the line was consumed (turned into a system note) and should not be stderr.
   function handleStderrLine(run, line) {
+    if (run._appServer && !run._appServer.initialized && run._appServer.startStderr.length < 20) {
+      run._appServer.startStderr.push(String(line || ''));
+    }
     if (handleNonFatalDiagnostic(run, line)) {
       return true;
     }
@@ -1997,6 +3114,12 @@ export function createCodexProvider({ pushEvent, bumpRevision, schedulePersistRu
     readUserSettings: readCodexUserSettings,
     discoverSkills,
     buildArgs,
+    buildFallbackArgs: buildExecArgs,
+    onChildStarted,
+    shouldFallbackToExec,
+    resetForExecFallback,
+    onStopRun,
+    buildControlResponse,
     handleStreamLine,
     handleStderrLine,
     defaultEffort: CODEX_DEFAULT_EFFORT,

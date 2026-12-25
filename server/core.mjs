@@ -206,10 +206,37 @@ export function createRunnerEngine(options = {}) {
   const runs = new Map();
   /** @type {Map<string, import('node:child_process').ChildProcess>} */
   const activeChildren = new Map();
+  /** @type {Map<string, NodeJS.Timeout>} */
+  const graceKillTimers = new Map();
   /** @type {Map<string, Set<Function>>} */
   const finishWaiters = new Map();
   /** @type {Map<string, NodeJS.Timeout>} */
   const saveTimers = new Map();
+
+  function clearGraceKillTimer(runId) {
+    const t = graceKillTimers.get(runId);
+    if (t) {
+      clearTimeout(t);
+      graceKillTimers.delete(runId);
+    }
+  }
+
+  function killChildProcessTree(child) {
+    if (!child) return;
+    try {
+      if (process.platform === 'win32' && child.pid) {
+        spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+      } else {
+        child.kill('SIGTERM');
+      }
+    } catch {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   let globalRevision = 1;
   let latestRunId = null;
@@ -308,6 +335,91 @@ export function createRunnerEngine(options = {}) {
     }
   }
 
+  function closeAndGraceKillRun(run, graceMs = 1500) {
+    if (!run) return;
+    const child = activeChildren.get(run.id);
+    if (!child) return;
+    closeRunStdin(run);
+    clearGraceKillTimer(run.id);
+    const timer = setTimeout(() => {
+      graceKillTimers.delete(run.id);
+      if (activeChildren.get(run.id) !== child) return;
+      activeChildren.delete(run.id);
+      killChildProcessTree(child);
+    }, Math.max(100, Number(graceMs) || 1500));
+    timer.unref?.();
+    graceKillTimers.set(run.id, timer);
+  }
+
+  function finalizeRun(run, { status = 'completed', error = null, exitCode = null, closeGraceMs = 1500 } = {}) {
+    if (!run) return;
+    const meta = providerMeta(run.provider);
+    const providerImpl = providerFor(run.provider);
+
+    // Mark any open streaming blocks as done
+    for (const ev of run.events) {
+      if (ev.done === false) ev.done = true;
+    }
+    // Extract fallback resultText from last text event
+    if (!run.resultText) {
+      for (let i = run.events.length - 1; i >= 0; i--) {
+        if (run.events[i].kind === 'text' && run.events[i].text?.trim()) {
+          run.resultText = run.events[i].text.trim();
+          break;
+        }
+      }
+    }
+
+    if (run.status === 'running') {
+      run.finishedAt = Date.now();
+      run.durationMs = run.durationMs || run.finishedAt - run.startedAt;
+      if (exitCode !== null && exitCode !== undefined) {
+        run.exitCode = exitCode;
+      }
+      if (status === 'completed' && !run.isError) {
+        run.status = 'completed';
+        run.liveStatus = '已完成';
+      } else if (status === 'stopped') {
+        run.status = 'stopped';
+        run.liveStatus = '已手动停止';
+        if (error) run.error = error;
+      } else {
+        run.status = 'failed';
+        run.isError = true;
+        run.error =
+          error ||
+          run.error ||
+          (exitCode !== null && exitCode !== undefined
+            ? `${meta.label} 退出码 ${exitCode}`
+            : `${meta.label} 执行失败`);
+        run.liveStatus =
+          exitCode !== null && exitCode !== undefined
+            ? `执行失败 (exit ${exitCode})`
+            : '执行失败';
+      }
+      pushEvent(run, {
+        kind: 'result',
+        isError: run.status !== 'completed',
+        numTurns: run.numTurns,
+        durationMs: run.durationMs,
+        text: run.status === 'completed' ? '任务执行完成' : run.error,
+      });
+    }
+
+    // Final watcher flush + converge unfinished subagents and clear pending interactions.
+    providerImpl.cleanupRunWatchers?.(run, { flush: true });
+    run.pendingInteractions = [];
+    // Flush any final usage event before settling the streaming-rate flag.
+    settleContextUsage(run);
+    bumpRevision(run);
+    persistRunNow(run);
+    notifyFinishWaiters(run.id);
+
+    if (closeGraceMs > 0 && activeChildren.has(run.id)) {
+      closeAndGraceKillRun(run, closeGraceMs);
+    }
+  }
+
   const providerInstances = {
     claude: createClaudeProvider({
       pushEvent,
@@ -322,6 +434,10 @@ export function createRunnerEngine(options = {}) {
       pushEvent,
       bumpRevision,
       schedulePersistRun,
+      notifyWaiters: (runId) => notifyFinishWaiters(runId),
+      writeRunStdin,
+      closeRunStdin,
+      finishRun: (run, opts) => finalizeRun(run, opts),
     }),
   };
 
@@ -1318,7 +1434,7 @@ export function createRunnerEngine(options = {}) {
       return run;
     }
     const resolvedCwd = path.resolve(fs.existsSync(effCwd) ? effCwd : process.cwd());
-    const args = providerImpl.buildArgs({
+    const launchCtx = {
       resolvedCwd,
       model: effModel,
       effort: effEffort,
@@ -1327,8 +1443,9 @@ export function createRunnerEngine(options = {}) {
       permissionMode: effMode,
       resumeSessionId,
       attachments: cleanAttachments,
-    });
-    const finalArgs = [...(Array.isArray(cli.argsPrefix) ? cli.argsPrefix : []), ...args];
+      effectivePrompt,
+      useFallback: false,
+    };
 
     const quoteWinCmdToken = (token, isCommand = false) => {
       const str = String(token ?? '');
@@ -1342,176 +1459,184 @@ export function createRunnerEngine(options = {}) {
       return `"${str.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
     };
 
-    let child;
-    try {
-      const spawnEnv = { ...process.env };
-      if (cli.env && typeof cli.env === 'object') {
-        for (const [key, value] of Object.entries(cli.env)) {
-          if (value === undefined || value === null) delete spawnEnv[key];
-          else spawnEnv[key] = String(value);
+    function spawnRunChild(ctx) {
+      const args =
+        ctx.useFallback && typeof providerImpl.buildFallbackArgs === 'function'
+          ? providerImpl.buildFallbackArgs(ctx)
+          : providerImpl.buildArgs(ctx);
+      const finalArgs = [...(Array.isArray(cli.argsPrefix) ? cli.argsPrefix : []), ...args];
+
+      let child;
+      try {
+        const spawnEnv = { ...process.env };
+        if (cli.env && typeof cli.env === 'object') {
+          for (const [key, value] of Object.entries(cli.env)) {
+            if (value === undefined || value === null) delete spawnEnv[key];
+            else spawnEnv[key] = String(value);
+          }
         }
-      }
-      const spawnOpts = {
-        cwd: resolvedCwd,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        env: spawnEnv,
-      };
-      if (process.platform === 'win32' && cli.useShell) {
-        const cmdLine = [
-          quoteWinCmdToken(cli.command, true),
-          ...finalArgs.map((a) => quoteWinCmdToken(a, false)),
-        ].join(' ');
-        child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${cmdLine}"`], {
-          ...spawnOpts,
-          shell: false,
-          windowsVerbatimArguments: true,
-        });
-      } else {
-        child = spawn(cli.command, finalArgs, {
-          ...spawnOpts,
-          shell: Boolean(cli.useShell),
-        });
-      }
-    } catch (err) {
-      run.status = 'failed';
-      run.isError = true;
-      run.error = `启动 ${meta.label} 失败: ${err.message}`;
-      run.liveStatus = '启动失败';
-      run.finishedAt = Date.now();
-      pushEvent(run, { kind: 'stderr', text: run.error });
-      persistRunNow(run);
-      notifyFinishWaiters(runId);
-      return run;
-    }
-
-    activeChildren.set(runId, child);
-
-    // Feed prompt via UTF-8 stdin cleanly. Providers using bidirectional stream-json
-    // (Claude Code) keep stdin open for interactive control responses; all others
-    // (Codex) keep the original one-shot behavior and close stdin immediately.
-    try {
-      child.stdin.on('error', () => {});
-    } catch {
-      // ignore
-    }
-    try {
-      if (providerImpl.usesStreamJsonInput) {
-        const line =
-          typeof providerImpl.formatStdinMessage === 'function'
-            ? providerImpl.formatStdinMessage(effectivePrompt)
-            : JSON.stringify({ type: 'user', message: { role: 'user', content: effectivePrompt } }) + '\n';
-        child.stdin.write(line, 'utf8');
-      } else {
-        child.stdin.write(effectivePrompt, 'utf8');
-        child.stdin.end();
-      }
-    } catch {
-      // ignore
-    }
-
-    let stdoutBuf = '';
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => {
-      stdoutBuf += chunk;
-      let idx;
-      while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
-        const line = stdoutBuf.slice(0, idx);
-        stdoutBuf = stdoutBuf.slice(idx + 1);
-        providerImpl.handleStreamLine(run, line);
-      }
-    });
-
-    let stderrBuf = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk) => {
-      stderrBuf += chunk;
-      let idx;
-      while ((idx = stderrBuf.indexOf('\n')) !== -1) {
-        const line = stderrBuf.slice(0, idx).trim();
-        stderrBuf = stderrBuf.slice(idx + 1);
-        if (!line) continue;
-        providerImpl.handleStderrLine(run, line);
-      }
-    });
-
-    child.on('error', (err) => {
-      activeChildren.delete(runId);
-      settleContextUsage(run);
-      if (run.status === 'running') {
-        const installHint =
-          err?.code === 'ENOENT'
-            ? `（未找到 ${meta.label} 可执行文件，请确认已安装：${meta.installCommand}）`
-            : '';
+        const spawnOpts = {
+          cwd: resolvedCwd,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          env: spawnEnv,
+        };
+        if (process.platform === 'win32' && cli.useShell) {
+          const cmdLine = [
+            quoteWinCmdToken(cli.command, true),
+            ...finalArgs.map((a) => quoteWinCmdToken(a, false)),
+          ].join(' ');
+          child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${cmdLine}"`], {
+            ...spawnOpts,
+            shell: false,
+            windowsVerbatimArguments: true,
+          });
+        } else {
+          child = spawn(cli.command, finalArgs, {
+            ...spawnOpts,
+            shell: Boolean(cli.useShell),
+          });
+        }
+      } catch (err) {
         run.status = 'failed';
         run.isError = true;
-        run.error = `进程异常: ${err.message}${installHint}`;
-        run.liveStatus = '进程异常';
+        run.error = `启动 ${meta.label} 失败: ${err.message}`;
+        run.liveStatus = '启动失败';
         run.finishedAt = Date.now();
-        run.durationMs = run.finishedAt - run.startedAt;
-        providerImpl.cleanupRunWatchers?.(run, { flush: false });
-        run.pendingInteractions = [];
         pushEvent(run, { kind: 'stderr', text: run.error });
         persistRunNow(run);
         notifyFinishWaiters(runId);
+        return false;
       }
-    });
 
-    child.on('close', (code) => {
-      activeChildren.delete(runId);
-      if (stdoutBuf.trim()) {
-        providerImpl.handleStreamLine(run, stdoutBuf);
-        stdoutBuf = '';
+      activeChildren.set(runId, child);
+
+      // Feed prompt via UTF-8 stdin cleanly. Providers with custom lifecycle (Codex app-server)
+      // or bidirectional stream-json (Claude Code) keep stdin open; one-shot providers close immediately.
+      try {
+        child.stdin.on('error', () => {});
+      } catch {
+        // ignore
       }
-      if (stderrBuf.trim()) {
-        const line = stderrBuf.trim();
-        stderrBuf = '';
-        providerImpl.handleStderrLine(run, line);
-      }
-      // Mark any open streaming blocks as done
-      for (const ev of run.events) {
-        if (ev.done === false) ev.done = true;
-      }
-      // Extract fallback resultText from last text event
-      if (!run.resultText) {
-        for (let i = run.events.length - 1; i >= 0; i--) {
-          if (run.events[i].kind === 'text' && run.events[i].text?.trim()) {
-            run.resultText = run.events[i].text.trim();
-            break;
+      const handledStdin =
+        !ctx.useFallback && typeof providerImpl.onChildStarted === 'function'
+          ? Boolean(providerImpl.onChildStarted(run, ctx))
+          : false;
+      if (!handledStdin) {
+        try {
+          if (providerImpl.usesStreamJsonInput) {
+            const line =
+              typeof providerImpl.formatStdinMessage === 'function'
+                ? providerImpl.formatStdinMessage(ctx.effectivePrompt)
+                : JSON.stringify({ type: 'user', message: { role: 'user', content: ctx.effectivePrompt } }) + '\n';
+            child.stdin.write(line, 'utf8');
+          } else {
+            child.stdin.write(ctx.effectivePrompt, 'utf8');
+            child.stdin.end();
           }
+        } catch {
+          // ignore
         }
       }
 
-      if (run.status === 'running') {
-        run.finishedAt = Date.now();
-        run.durationMs = run.durationMs || run.finishedAt - run.startedAt;
-        if (code === 0 && !run.isError) {
-          run.status = 'completed';
-          run.liveStatus = '已完成';
-        } else {
+      let stdoutBuf = '';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        if (activeChildren.get(runId) !== child) return;
+        stdoutBuf += chunk;
+        let idx;
+        while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+          const line = stdoutBuf.slice(0, idx);
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          providerImpl.handleStreamLine(run, line);
+        }
+      });
+
+      let stderrBuf = '';
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (chunk) => {
+        if (activeChildren.get(runId) !== child) return;
+        stderrBuf += chunk;
+        let idx;
+        while ((idx = stderrBuf.indexOf('\n')) !== -1) {
+          const line = stderrBuf.slice(0, idx).trim();
+          stderrBuf = stderrBuf.slice(idx + 1);
+          if (!line) continue;
+          providerImpl.handleStderrLine(run, line);
+        }
+      });
+
+      child.on('error', (err) => {
+        if (activeChildren.get(runId) === child) {
+          activeChildren.delete(runId);
+          clearGraceKillTimer(runId);
+        }
+        settleContextUsage(run);
+        if (run.status === 'running') {
+          const installHint =
+            err?.code === 'ENOENT'
+              ? `（未找到 ${meta.label} 可执行文件，请确认已安装：${meta.installCommand}）`
+              : '';
           run.status = 'failed';
           run.isError = true;
-          run.error = run.error || `${meta.label} 退出码 ${code}`;
-          run.liveStatus = `执行失败 (exit ${code})`;
+          run.error = `进程异常: ${err.message}${installHint}`;
+          run.liveStatus = '进程异常';
+          run.finishedAt = Date.now();
+          run.durationMs = run.finishedAt - run.startedAt;
+          providerImpl.cleanupRunWatchers?.(run, { flush: false });
+          run.pendingInteractions = [];
+          pushEvent(run, { kind: 'stderr', text: run.error });
+          persistRunNow(run);
+          notifyFinishWaiters(runId);
         }
-        pushEvent(run, {
-          kind: 'result',
-          isError: run.status !== 'completed',
-          numTurns: run.numTurns,
-          durationMs: run.durationMs,
-          text: run.status === 'completed' ? '任务执行完成' : run.error,
-        });
-      }
-      // Final watcher flush + converge unfinished subagents and clear pending interactions.
-      providerImpl.cleanupRunWatchers?.(run, { flush: true });
-      run.pendingInteractions = [];
-      // Flush any final usage event before settling the streaming-rate flag.
-      settleContextUsage(run);
-      bumpRevision(run);
-      persistRunNow(run);
-      notifyFinishWaiters(runId);
-    });
+      });
 
+      child.on('close', (code) => {
+        const isCurrent = activeChildren.get(runId) === child;
+        if (isCurrent) {
+          activeChildren.delete(runId);
+          clearGraceKillTimer(runId);
+        }
+        if (stdoutBuf.trim()) {
+          providerImpl.handleStreamLine(run, stdoutBuf);
+          stdoutBuf = '';
+        }
+        if (stderrBuf.trim()) {
+          const line = stderrBuf.trim();
+          stderrBuf = '';
+          providerImpl.handleStderrLine(run, line);
+        }
+
+        if (
+          isCurrent &&
+          !ctx.useFallback &&
+          run.status === 'running' &&
+          typeof providerImpl.shouldFallbackToExec === 'function' &&
+          providerImpl.shouldFallbackToExec(run, code)
+        ) {
+          providerImpl.resetForExecFallback?.(run);
+          pushEvent(run, {
+            kind: 'system',
+            text: `${meta.label} CLI 不支持 app-server 流式协议，已自动回退至 exec 模式`,
+          });
+          spawnRunChild({ ...ctx, useFallback: true });
+          return;
+        }
+
+        if (run.status === 'running') {
+          finalizeRun(run, {
+            status: code === 0 && !run.isError ? 'completed' : 'failed',
+            error: run.error || `${meta.label} 退出码 ${code}`,
+            exitCode: code,
+            closeGraceMs: 0,
+          });
+        }
+      });
+
+      return true;
+    }
+
+    spawnRunChild(launchCtx);
     return run;
   }
 
@@ -1532,20 +1657,14 @@ export function createRunnerEngine(options = {}) {
     pushEvent(run, { kind: 'system', text: '任务已被用户或编排器手动停止。' });
 
     if (child) {
-      activeChildren.delete(runId);
       try {
-        if (process.platform === 'win32' && child.pid) {
-          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
-        } else {
-          child.kill('SIGTERM');
-        }
+        providerFor(run.provider).onStopRun?.(run);
       } catch {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
+        // ignore interrupt errors
       }
+      clearGraceKillTimer(runId);
+      activeChildren.delete(runId);
+      killChildProcessTree(child);
     }
     bumpRevision(run);
     persistRunNow(run);
@@ -1559,6 +1678,7 @@ export function createRunnerEngine(options = {}) {
     if (run.status === 'running') {
       stopRun(runId);
     }
+    clearGraceKillTimer(runId);
     providerFor(run.provider).cleanupRunWatchers?.(run, { flush: false });
     if (Array.isArray(run.pendingInteractions)) run.pendingInteractions = [];
     const pendingSave = saveTimers.get(runId);
@@ -2027,16 +2147,25 @@ export function createRunnerEngine(options = {}) {
   }
 
   function waitSummary(run) {
-    const recentTools = run.events
-      .filter((e) => e.kind === 'tool_use')
+    const toolEvents = run.events.filter((e) => e.kind === 'tool_use');
+    const recentTools = toolEvents
       .slice(-8)
       .map((e) => `${e.name}: ${e.summary}`);
+    const lastToolEv = toolEvents.length ? toolEvents[toolEvents.length - 1] : null;
+    const lastTool = lastToolEv
+      ? { name: lastToolEv.name, summary: lastToolEv.summary, done: lastToolEv.done !== false }
+      : null;
+    const lastEventAt = run.events.length
+      ? run.events[run.events.length - 1].ts || run.startedAt
+      : run.startedAt;
+    const idleSinceLastEventSec = Math.max(0, Math.round((Date.now() - lastEventAt) / 1000));
 
     return {
       runId: run.id,
       provider: run.provider || 'claude',
       status: run.status,
       liveStatus: run.liveStatus,
+      transport: run._transport || null,
       sessionId: run.sessionId,
       model: run.model,
       effort: run.effort,
@@ -2045,6 +2174,9 @@ export function createRunnerEngine(options = {}) {
       elapsedMs: run.status === 'running' ? Date.now() - run.startedAt : run.durationMs,
       modifiedFiles: run.modifiedFiles,
       recentTools,
+      lastTool,
+      lastEventAt,
+      idleSinceLastEventSec,
       pendingInteractions: Array.isArray(run.pendingInteractions)
         ? run.pendingInteractions
         : [],
@@ -2840,17 +2972,13 @@ export function createRunnerEngine(options = {}) {
     for (const runId of Array.from(finishWaiters.keys())) {
       notifyFinishWaiters(runId);
     }
+    for (const t of graceKillTimers.values()) {
+      clearTimeout(t);
+    }
+    graceKillTimers.clear();
     for (const [runId, child] of Array.from(activeChildren.entries())) {
       activeChildren.delete(runId);
-      try {
-        if (process.platform === 'win32' && child.pid) {
-          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
-        } else {
-          child.kill('SIGTERM');
-        }
-      } catch {
-        // ignore
-      }
+      killChildProcessTree(child);
     }
     for (const t of saveTimers.values()) {
       clearTimeout(t);
