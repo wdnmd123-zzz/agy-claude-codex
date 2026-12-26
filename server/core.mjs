@@ -1974,7 +1974,7 @@ export function createRunnerEngine(options = {}) {
     } catch {
       // fall through to the inline error page
     }
-    return `<!doctype html><html><body style="font-family:sans-serif;padding:16px"><h3>agy-Claude/Codex UI 尚未构建</h3><p>缺少文件: ${target}</p></body></html>`;
+    return `<!doctype html><html><body style="font-family:sans-serif;padding:16px"><h3>agy-CC UI 尚未构建</h3><p>缺少文件: ${target}</p></body></html>`;
   }
 
   // Namespaced as <plugin>_<server> by the host; "runner" is the key in mcp_config.json.
@@ -2229,7 +2229,7 @@ export function createRunnerEngine(options = {}) {
       content: [
         {
           type: 'text',
-          text: `已派发任务给 ${label}（runId: ${run.id}，模型: ${run.model}，强度: ${effortDesc}，权限模式: ${run.permissionMode}，目录: ${run.cwd}）。用户可在 agy-Claude/Codex 侧边栏实时查看执行过程。请调用 ${waitTool}(runId="${run.id}") 等待完成。`,
+          text: `已派发任务给 ${label}（runId: ${run.id}，模型: ${run.model}，强度: ${effortDesc}，权限模式: ${run.permissionMode}，目录: ${run.cwd}）。用户可在 agy-CC 侧边栏实时查看执行过程。请调用 ${waitTool}(runId="${run.id}") 等待完成。`,
         },
       ],
       structuredContent: payload,
@@ -2282,7 +2282,7 @@ export function createRunnerEngine(options = {}) {
         content: [
           {
             type: 'text',
-            text: `agy-Claude/Codex 面板已就绪。引擎: ${label} | 模型: ${payload.config.model} | 强度: ${payload.config.effort}${payload.config.ultracode ? ' + Ultracode' : ''}${payload.config.fastMode ? ' · 1.5x 快速' : ''} | 权限模式: ${payload.config.permissionMode} | 目录: ${payload.config.effectiveCwd} | ${activeText}${cliHint}`,
+            text: `agy-CC 面板已就绪。引擎: ${label} | 模型: ${payload.config.model} | 强度: ${payload.config.effort}${payload.config.ultracode ? ' + Ultracode' : ''}${payload.config.fastMode ? ' · 1.5x 快速' : ''} | 权限模式: ${payload.config.permissionMode} | 目录: ${payload.config.effectiveCwd} | ${activeText}${cliHint}`,
           },
         ],
         structuredContent: payload,

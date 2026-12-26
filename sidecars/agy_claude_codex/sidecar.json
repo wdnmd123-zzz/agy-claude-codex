@@ -2,16 +2,16 @@
   "command": "node",
   "args": ["server.mjs"],
   "restart_policy": "always",
-  "display_name": "agy-Claude/Codex",
+  "display_name": "agy-CC",
   "description": "Claude Code 与 OpenAI Codex 双引擎实时协作控制与监控面板（本机 127.0.0.1 直连）。",
   "has_web_ui": true,
   "ui_config": {
-    "display_name": "agy-Claude/Codex",
+    "display_name": "agy-CC",
     "views": [
       {
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
         "path": "/",
-        "title": "agy-Claude/Codex"
+        "title": "agy-CC"
       }
     ]
   }

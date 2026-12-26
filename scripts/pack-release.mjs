@@ -263,7 +263,7 @@ fs.writeFileSync(
 
 const recentCommits = runGit(['log', '-10', '--pretty=format:- `%h` %s (%ad)', '--date=short']);
 const notes = [
-  `## agy-Claude/Codex v${version} (\`main @ ${shortSha}\`)`,
+  `## agy-CC v${version} (\`main @ ${shortSha}\`)`,
   '',
   commitMessage ? `**最新提交**：${commitMessage.trim()}` : '',
   `**构建时间**：${publishedAt}`,

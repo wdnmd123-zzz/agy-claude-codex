@@ -204,9 +204,9 @@ const CODEX_MODE_ENUM = Array.from(CODEX_VALID_MODES);
 const TOOLS = [
   {
     name: 'open_panel',
-    title: 'agy-Claude/Codex',
+    title: 'agy-CC',
     description:
-      'Open or focus the local agy-Claude/Codex sidebar panel. When the panel is already open it switches to the requested engine and focuses the given run on the next poll. All parameters are optional.',
+      'Open or focus the local agy-CC sidebar panel. When the panel is already open it switches to the requested engine and focuses the given run on the next poll. All parameters are optional.',
     inputSchema: {
       type: 'object',
       properties: {

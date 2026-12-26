@@ -1,4 +1,4 @@
-# agy-Claude/Codex
+# agy-CC
 
 Antigravity (AGY) 的 **Claude Code + OpenAI Codex 双引擎实时协作插件**：让 Antigravity 负责调研、规划、审查与验收，把具体编码任务派发给本机 Claude Code 或 Codex 执行，并在 Antigravity 侧边栏里像 VS Code 扩展一样实时可视、随时控制。
 
@@ -162,14 +162,14 @@ fi
 
 **6. 完成并交给用户（严格按步骤 5 的真实输出二选一）**：
 
-- **仅当步骤 5 真实输出 `HOT_RELOAD_OK`（Antigravity 自身会话内安装）**：后端 MCP 服务已热拉起并就绪，**无需退出重启软件**。请告知用户（可附上 `[agy-Claude/Codex](customization://agy-claude-codex)` 管理链接）：
+- **仅当步骤 5 真实输出 `HOT_RELOAD_OK`（Antigravity 自身会话内安装）**：后端 MCP 服务已热拉起并就绪，**无需退出重启软件**。请告知用户（可附上 `[agy-CC](customization://agy-claude-codex)` 管理链接）：
   1. **重载窗口**：按 **`Ctrl + R`**（Windows / Linux）或 **`Cmd + R`**（macOS）刷新前端插件列表与图标缓存；
-  2. 在 Antigravity 右侧辅助面板点 **`+` → `插件` → `agy-Claude/Codex`**（或从左侧边栏 **Plugins** 点击 `agy-Claude/Codex`）打开控制与监控面板；
+  2. 在 Antigravity 右侧辅助面板点 **`+` → `插件` → `agy-CC`**（或从左侧边栏 **Plugins** 点击 `agy-CC`）打开控制与监控面板；
   3. 在设置抽屉顶部的 `执行引擎` 里选择本次要用的引擎，并在新对话中使用 `/useClaude` 或 `/useCodex`。
 
 - **其余所有情况（步骤 5 输出 `EXTERNAL_SHELL`、使用非 Antigravity 的 AI/终端安装、或步骤 5 未返回 `HOT_RELOAD_OK`）**：运行中的 Antigravity 后端尚未拉起新的 MCP 服务。**严禁仅提示用户按 `Ctrl + R` / `Cmd + R` 重载窗口或去开关插件**（否则 MCP 标签页会一直 `Starting...` 转圈且右侧插件栏不出现）。请明确告知用户：
   1. **必须完全退出并重启 Antigravity**（重启时后端会自动扫描并拉起 `agy-claude-codex_runner`，同步图标与面板入口）；
-  2. 重启后从右侧辅助面板 **`+` → `插件` → `agy-Claude/Codex`**（或左侧边栏 **Plugins**）打开面板，选择引擎并在新对话中使用 `/useClaude` 或 `/useCodex`。
+  2. 重启后从右侧辅助面板 **`+` → `插件` → `agy-CC`**（或左侧边栏 **Plugins**）打开面板，选择引擎并在新对话中使用 `/useClaude` 或 `/useCodex`。
 
 ### 常见问题
 

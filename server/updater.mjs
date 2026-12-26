@@ -67,7 +67,7 @@ export function readPluginMeta(pluginRoot) {
 
   return {
     name: typeof raw.name === 'string' ? raw.name : DEFAULT_PLUGIN_SUBDIR,
-    displayName: typeof raw.displayName === 'string' ? raw.displayName : 'agy-Claude/Codex',
+    displayName: typeof raw.displayName === 'string' ? raw.displayName : 'agy-CC',
     version: typeof raw.version === 'string' ? raw.version : '',
     owner: slug.owner,
     repo: slug.repo,
